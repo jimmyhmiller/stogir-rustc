@@ -461,12 +461,15 @@ struct Import {
     }
     auto base = sg_data(h, storage, sect, bytes.data(), size, align);
     if (g.isConstant() && !g.isThreadLocal() && g.hasDefinitiveInitializer()) {
-      SmallVector<int64_t> addresses;
-      for (auto &r : rels)
+      llvm::sort(rels, [](auto &a, auto &b) { return a.off < b.off; });
+      SmallVector<int64_t> addresses, targets, plus;
+      for (auto &r : rels) {
         addresses.push_back(r.off);
-      llvm::sort(addresses);
+        targets.push_back(r.target);
+        plus.push_back(r.add);
+      }
       sg_constant(h, storage, bytes.data(), size, addresses.data(),
-                  addresses.size(),
+                  targets.data(), plus.data(), addresses.size(),
                   g.hasLocalLinkage() && !g.hasAtLeastLocalUnnamedAddr());
     }
     for (auto &r : rels)

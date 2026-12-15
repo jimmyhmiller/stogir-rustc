@@ -76,9 +76,9 @@
     (asm/sym-def! (a h) s sect off n) off))
 ;;; What never-written `s` holds, for the optimizer to read; `at` is where it
 ;;; has addresses, in order.
-(defn constant [(h u64) (s u32) (b (ptr u8)) (n i64) (at (ptr i64)) (count i64) (unique i32)] (-> void)
+(defn constant [(h u64) (s u32) (b (ptr u8)) (n i64) (at (ptr i64)) (to (ptr i64)) (plus (ptr i64)) (count i64) (unique i32)] (-> void)
   (when (>= (.level (u h)) 2)
-    (a64/module-constant! (.module (u h)) s b n at count (!= unique 0))))
+    (a64/module-constant! (.module (u h)) s b n at to plus count (!= unique 0))))
 (defn reloc [(h u64) (sect i64) (off i64) (target u32) (add i64)] (-> void)
   (asm/reloc! (a h) sect off target asm/R-ABS64 add))
 (defn begin [(h u64) (s u32)] (-> void)
