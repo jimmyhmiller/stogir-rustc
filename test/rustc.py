@@ -47,20 +47,21 @@ def execute(cmd, env, expect_failure=False):
     return p.stderr if expect_failure else p.stdout
 
 
-def check_rustc(tmp):
+def check_rustc(tmp, source):
+    """One program at every level: all of it native, and saying what stock rustc's says."""
     results = {}
     for level in ("0", "1", "2", "3", "s", "z"):
         flags = [
             "rustc",
             channel,
-            "examples/demo.rs",
+            source,
             "-Copt-level=" + level,
             "-o",
             str(tmp / "demo"),
         ]
         execute(flags, base)
         expected = execute([tmp / "demo"], base)
-        log = tmp / ("level-" + level)
+        log = tmp / (Path(source).stem + "-level-" + level)
         flags.append("-Zcodegen-backend=" + str(build / "night/libstogir.dylib"))
         env = dict(base, SG_LOG=str(log), SG_ONLY="1")
         execute(flags, env)
@@ -71,9 +72,9 @@ def check_rustc(tmp):
             or any(r[0] != "stogir" for r in rows)
             or execute([tmp / "demo"], env) != expected
         ):
-            raise SystemExit(f"Failed strict Rust level {level}")
-        results[level] = {"native": len(rows), "output": expected.strip()}
-    print("rustc controls", results, flush=True)
+            raise SystemExit(f"Failed strict Rust level {level} of {source}")
+        results[level] = {"native": len(rows), "output": expected.strip()[:200]}
+    print(source, results, flush=True)
     return results
 
 
@@ -380,7 +381,8 @@ with tempfile.TemporaryDirectory(prefix="rustc-test-", dir=build) as path:
     tmp = Path(path)
     report = {
         "compiler": execute(["rustc", channel, "-Vv"], base).splitlines(),
-        "rustc": check_rustc(tmp),
+        "rustc": check_rustc(tmp, "examples/demo.rs"),
+        "unwinding": check_rustc(tmp, "test/unwinding.rs"),
         "frames": check_frames(tmp),
         "scale": check_scale(tmp),
     }
