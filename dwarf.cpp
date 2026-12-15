@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <deque>
 #include <llvm/ADT/SmallString.h>
+#include <llvm/ADT/StringExtras.h>
 #include <llvm/ADT/StringMap.h>
 #include <llvm/BinaryFormat/Dwarf.h>
 #include <llvm/IR/Constants.h>
@@ -12,6 +13,7 @@
 #include <llvm/IR/DebugProgramInstruction.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
+#include <llvm/Support/Allocator.h>
 #include <llvm/Support/Path.h>
 #include <map>
 #include <stdexcept>
@@ -26,24 +28,28 @@ struct Reloc {
   bool text;
 };
 
-struct Bytes : std::vector<uint8_t> {
-  void byte(uint8_t n) { push_back(n); }
+// What writes the encodings DWARF is made of, onto the end of a buffer.
+template <unsigned Here> struct Writer : SmallVector<uint8_t, Here> {
+  void byte(uint8_t n) { this->push_back(n); }
+  void append(ArrayRef<uint8_t> b) {
+    SmallVector<uint8_t, Here>::append(b.begin(), b.end());
+  }
   void put(uint64_t n, unsigned width) {
-    for (unsigned i = 0; i < width; ++i) {
-      byte(n);
-      n >>= 8;
-    }
+    uint8_t b[16] = {};
+    for (unsigned i = 0; i < 8; ++i)
+      b[i] = n >> (8 * i);
+    append({b, width});
   }
   void patch(unsigned pos, uint32_t n) {
     for (unsigned i = 0; i < 4; ++i)
       (*this)[pos + i] = n >> (8 * i);
   }
   void uleb(uint64_t n) {
-    do {
-      uint8_t b = n & 127;
+    while (n > 127) {
+      byte(n | 128);
       n >>= 7;
-      byte(n ? b | 128 : b);
-    } while (n);
+    }
+    byte(n);
   }
   void sleb(int64_t n) {
     while (true) {
@@ -56,12 +62,15 @@ struct Bytes : std::vector<uint8_t> {
       byte(b | 128);
     }
   }
-  void append(ArrayRef<uint8_t> b) { insert(end(), b.begin(), b.end()); }
   void string(StringRef s) {
-    insert(end(), s.begin(), s.end());
+    append(arrayRefFromStringRef(s));
     byte(0);
   }
 };
+using Bytes = Writer<0>;
+// An expression is a few bytes, made and measured before it has a place.
+using Expression = Writer<32>;
+using Arena = BumpPtrAllocatorImpl<MallocAllocator, 65536>;
 
 struct Section : Bytes {
   std::vector<Reloc> relocs;
@@ -90,118 +99,137 @@ struct Section : Bytes {
 };
 
 struct Entry;
-struct AttributeValue {
-  unsigned name, form;
-  uint64_t value;
-  Entry *ref = nullptr;
-  Bytes expression;
-  uint32_t symbol = UINT32_MAX;
+struct Located {
+  ArrayRef<uint8_t> bytes;
+  uint32_t symbol;
 };
+struct AttributeValue {
+  uint16_t name, form;
+  uint32_t symbol = UINT32_MAX; // of DW_FORM_addr
+  union {
+    uint64_t value;
+    Entry *ref;             // of DW_FORM_ref4
+    Located *expression;    // of DW_FORM_exprloc
+  };
+  AttributeValue *next = nullptr;
+};
+// A DIE. It, its attributes and its children are chained in the order they
+// were added, and all of it lives in the tree's arena until the unit is done.
 struct Entry {
+  Arena &arena;
   unsigned tag, offset = 0;
-  std::vector<AttributeValue> attrs;
-  std::vector<Entry *> children;
-  explicit Entry(unsigned tag) : tag(tag) {}
-  void attr(unsigned name, unsigned form, uint64_t n = 0) {
-    attrs.push_back({name, form, n});
+  AttributeValue *attrs = nullptr, *lastAttr = nullptr;
+  Entry *children = nullptr, *lastChild = nullptr, *next = nullptr;
+  Entry(Arena &arena, unsigned tag) : arena(arena), tag(tag) {}
+  AttributeValue &attr(unsigned name, unsigned form, uint64_t n = 0) {
+    auto *a = new (arena) AttributeValue{uint16_t(name), uint16_t(form)};
+    a->value = n;
+    (lastAttr ? lastAttr->next : attrs) = a;
+    return *(lastAttr = a);
   }
   void number(unsigned name, uint64_t value) {
     attr(name, DW_FORM_udata, value);
   }
   void flag(unsigned name) { attr(name, DW_FORM_flag_present); }
   void ref(unsigned name, Entry *to) {
-    if (!to)
-      return;
-    attr(name, DW_FORM_ref4);
-    attrs.back().ref = to;
+    if (to)
+      attr(name, DW_FORM_ref4).ref = to;
   }
   void text(uint32_t symbol, uint64_t low, uint64_t high) {
-    attr(DW_AT_low_pc, DW_FORM_addr, low);
-    attrs.back().symbol = symbol;
+    attr(DW_AT_low_pc, DW_FORM_addr, low).symbol = symbol;
     attr(DW_AT_high_pc, DW_FORM_data4, high - low);
   }
-  void expr(unsigned name, Bytes b, uint32_t symbol = UINT32_MAX) {
-    attr(name, DW_FORM_exprloc);
-    attrs.back().expression = std::move(b);
-    attrs.back().symbol = symbol;
+  void expr(unsigned name, ArrayRef<uint8_t> b, uint32_t symbol = UINT32_MAX) {
+    attr(name, DW_FORM_exprloc).expression =
+        new (arena) Located{b.copy(arena), symbol};
   }
 };
 
 // All references are local to one compilation unit. Allocate DIEs before
 // walking their children so mutually recursive types can refer forward.
 struct Tree {
-  std::deque<Entry> arena;
-  Entry *root = &arena.emplace_back(DW_TAG_compile_unit);
+  Arena arena;
+  Entry *root = new (arena) Entry(arena, DW_TAG_compile_unit);
   Section info, abbrev, strings;
-  StringMap<uint32_t> offsets;
-  std::map<std::vector<unsigned>, unsigned> codes;
+  // The module's strings are each there once, so that one is its address.
+  DenseMap<const MDString *, uint32_t> offsets;
+  // By what an abbreviation says: the tag, whether there are children, and
+  // each attribute's name and form.
+  StringMap<unsigned> codes;
   std::vector<std::pair<unsigned, Entry *>> refs;
   Entry *child(Entry *parent, unsigned tag) {
-    auto *e = &arena.emplace_back(tag);
-    parent->children.push_back(e);
-    return e;
+    auto *e = new (arena) Entry(arena, tag);
+    (parent->lastChild ? parent->lastChild->next : parent->children) = e;
+    return parent->lastChild = e;
   }
-  void string(Entry *e, unsigned name, StringRef s) {
-    if (s.empty())
+  void string(Entry *e, unsigned name, const MDString *s) {
+    if (!s || s->getString().empty())
       return;
     auto [it, added] = offsets.try_emplace(s, strings.size());
     if (added)
-      strings.string(s);
+      strings.string(s->getString());
     e->attr(name, DW_FORM_strp, it->second);
   }
-  void emit(Entry *e) {
-    e->offset = info.size();
-    std::vector<unsigned> key{e->tag, !e->children.empty()};
-    for (const auto &a : e->attrs) {
-      key.push_back(a.name);
-      key.push_back(a.form);
+  unsigned code(const Entry *e) {
+    SmallVector<uint16_t, 48> key{uint16_t(e->tag), e->children != nullptr};
+    for (auto *a = e->attrs; a; a = a->next) {
+      key.push_back(a->name);
+      key.push_back(a->form);
     }
-    auto [it, added] = codes.try_emplace(std::move(key), codes.size() + 1);
+    StringRef text(reinterpret_cast<const char *>(key.data()),
+                   key.size() * sizeof(key[0]));
+    auto [it, added] = codes.try_emplace(text, codes.size() + 1);
     if (added) {
       abbrev.uleb(it->second);
-      for (auto x : it->first)
+      for (auto x : key)
         abbrev.uleb(x);
       abbrev.put(0, 2);
     }
-    info.uleb(it->second);
-    for (const auto &a : e->attrs) {
-      switch (a.form) {
+    return it->second;
+  }
+  void emit(Entry *e) {
+    e->offset = info.size();
+    info.uleb(code(e));
+    for (auto *a = e->attrs; a; a = a->next) {
+      switch (a->form) {
       case DW_FORM_flag_present:
         break;
       case DW_FORM_addr:
-        info.address(a.symbol, a.value);
+        info.address(a->symbol, a->value);
         break;
       case DW_FORM_ref4:
-        refs.emplace_back(info.size(), a.ref);
+        refs.emplace_back(info.size(), a->ref);
         info.put(0, 4);
         break;
       case DW_FORM_strp:
       case DW_FORM_sec_offset:
       case DW_FORM_data4:
-        info.put(a.value, 4);
+        info.put(a->value, 4);
         break;
       case DW_FORM_data2:
-        info.put(a.value, 2);
+        info.put(a->value, 2);
         break;
       case DW_FORM_sdata:
-        info.sleb(a.value);
+        info.sleb(a->value);
         break;
       case DW_FORM_udata:
-        info.uleb(a.value);
+        info.uleb(a->value);
         break;
-      case DW_FORM_exprloc:
-        info.uleb(a.expression.size());
-        if (a.symbol != UINT32_MAX)
-          info.relocs.push_back({uint32_t(info.size() + 1), a.symbol, false});
-        info.append(a.expression);
+      case DW_FORM_exprloc: {
+        auto [bytes, symbol] = *a->expression;
+        info.uleb(bytes.size());
+        if (symbol != UINT32_MAX)
+          info.relocs.push_back({uint32_t(info.size() + 1), symbol, false});
+        info.append(bytes);
         break;
+      }
       default:
         throw std::logic_error("unknown DWARF attribute form");
       }
     }
-    for (auto *c : e->children)
+    for (auto *c = e->children; c; c = c->next)
       emit(c);
-    if (!e->children.empty())
+    if (e->children)
       info.byte(0);
   }
   void publish(uint64_t h) {
@@ -226,8 +254,18 @@ struct Tree {
 struct FileTable {
   std::vector<std::string> files;
   StringMap<unsigned> indices;
+  DenseMap<const DIFile *, unsigned> known;
   unsigned index(const DIFile *file) {
-    if (!file || file->getFilename().empty())
+    if (!file)
+      return 0;
+    auto [it, added] = known.try_emplace(file);
+    if (added)
+      it->second = find(file);
+    return it->second;
+  }
+  // Two files of the module may be one path.
+  unsigned find(const DIFile *file) {
+    if (file->getFilename().empty())
       return 0;
     SmallString<128> path;
     if (!sys::path::is_absolute(file->getFilename()))
@@ -339,7 +377,7 @@ struct Types : Tree {
     if (auto *ns = dyn_cast<DINamespace>(s)) {
       auto *e = child(space(ns->getScope()), DW_TAG_namespace);
       entries[ns] = e;
-      string(e, DW_AT_name, ns->getName());
+      string(e, DW_AT_name, ns->getRawName());
       return e;
     }
     if (auto *t = dyn_cast<DIType>(s))
@@ -352,7 +390,7 @@ struct Types : Tree {
       if (!p)
         continue;
       auto *a = child(e, p->getTag());
-      string(a, DW_AT_name, p->getName());
+      string(a, DW_AT_name, p->getRawName());
       a->ref(DW_AT_type, type(p->getType()));
       if (auto *v = dyn_cast<DITemplateValueParameter>(p))
         if (auto *c = mdconst::dyn_extract_or_null<ConstantInt>(v->getValue()))
@@ -372,7 +410,7 @@ struct Types : Tree {
 
   Entry *member(Entry *p, const DIDerivedType *m) {
     auto *e = child(p, DW_TAG_member);
-    string(e, DW_AT_name, m->getName());
+    string(e, DW_AT_name, m->getRawName());
     lines.decl(e, m->getFile(), m->getLine());
     if (m->isArtificial())
       e->flag(DW_AT_artificial);
@@ -400,7 +438,7 @@ struct Types : Tree {
         member(p, m);
       } else if (auto *v = dyn_cast<DIEnumerator>(element)) {
         auto *a = child(e, DW_TAG_enumerator);
-        string(a, DW_AT_name, v->getName());
+        string(a, DW_AT_name, v->getRawName());
         constant(a, DW_AT_const_value, v->getValue(), v->isUnsigned());
       } else if (auto *r = dyn_cast<DISubrange>(element)) {
         auto *a = child(e, DW_TAG_subrange_type);
@@ -430,7 +468,7 @@ struct Types : Tree {
       return known;
     auto *e = child(parent, t->getTag());
     entries[t] = e;
-    string(e, DW_AT_name, t->getName());
+    string(e, DW_AT_name, t->getRawName());
     lines.decl(e, t->getFile(), t->getLine());
     if (t->isForwardDecl())
       e->flag(DW_AT_declaration);
@@ -468,8 +506,8 @@ struct Types : Tree {
       e->number(DW_AT_inline, DW_INL_inlined);
       entries[sp] = e;
     }
-    string(e, DW_AT_name, sp->getName());
-    string(e, DW_AT_linkage_name, sp->getLinkageName());
+    string(e, DW_AT_name, sp->getRawName());
+    string(e, DW_AT_linkage_name, sp->getRawLinkageName());
     lines.decl(e, sp->getFile(), sp->getLine());
     if (!sp->isLocalToUnit())
       e->flag(DW_AT_external);
@@ -578,10 +616,10 @@ struct DebugWriter::Unit : Types {
     if (cu->isNoDebug() || cu->isDebugDirectivesOnly() || !cu->getFile())
       throw std::runtime_error("unsupported DWARF emission kind");
     sg_enable_debug(h);
-    string(root, DW_AT_producer, cu->getProducer());
+    string(root, DW_AT_producer, cu->getRawProducer());
     root->attr(DW_AT_language, DW_FORM_data2, DW_LANG_Rust);
-    string(root, DW_AT_name, cu->getFile()->getFilename());
-    string(root, DW_AT_comp_dir, cu->getFile()->getDirectory());
+    string(root, DW_AT_name, cu->getFile()->getRawFilename());
+    string(root, DW_AT_comp_dir, cu->getFile()->getRawDirectory());
     lines.index(cu->getFile());
     root->attr(DW_AT_stmt_list, DW_FORM_sec_offset, 0);
     for (auto *t : cu->getEnumTypes())
@@ -624,14 +662,14 @@ struct DebugWriter::Unit : Types {
         }
   }
 
-  static void fbreg(Bytes &b, int64_t offset) {
+  static void fbreg(Expression &b, int64_t offset) {
     b.byte(DW_OP_fbreg);
     b.sleb(offset);
   }
   // A declare record describes an address. A value record describes
   // the value itself, which may in turn be a pointer to a frame object.
-  Bytes expression(const Place &p, uint64_t where = 0) {
-    Bytes b;
+  Expression expression(const Place &p, uint64_t where = 0) {
+    Expression b;
     bool value = p.record->isDbgValue();
     auto ops = p.record->getExpression()->getElements();
     if (!ops.empty() && ops.front() == DW_OP_LLVM_fragment)
@@ -722,7 +760,7 @@ struct DebugWriter::Unit : Types {
     auto locStart = locations.size();
     for (size_t i = 0; i + 1 < points.size(); ++i) {
       uint32_t start = points[i], stop = points[i + 1];
-      Bytes b;
+      Expression b;
       bool available = false;
       uint64_t pos = 0;
       for (auto *p : pieces) {
@@ -755,7 +793,7 @@ struct DebugWriter::Unit : Types {
       if (!available)
         continue;
       if (points.size() == 2) {
-        e->expr(DW_AT_location, std::move(b));
+        e->expr(DW_AT_location, b);
         return;
       }
       if (splitText && locations.size() == locStart)
@@ -807,7 +845,7 @@ struct DebugWriter::Unit : Types {
         continue;
       auto *e = child(b->entry,
                       v->getArg() ? DW_TAG_formal_parameter : DW_TAG_variable);
-      string(e, DW_AT_name, v->getName());
+      string(e, DW_AT_name, v->getRawName());
       lines.decl(e, v->getFile(), v->getLine());
       if (v->isArtificial())
         e->flag(DW_AT_artificial);
@@ -831,9 +869,7 @@ struct DebugWriter::Unit : Types {
       return;
     auto *e = subprogram(sp, false);
     e->text(symbol, offset, end);
-    Bytes frame;
-    frame.byte(DW_OP_reg29);
-    e->expr(DW_AT_frame_base, std::move(frame));
+    e->expr(DW_AT_frame_base, uint8_t(DW_OP_reg29));
     Scopes scopes(*this, sp, e);
     lines.begin(symbol, offset);
     int64_t count;
@@ -923,18 +959,18 @@ struct DebugWriter::Unit : Types {
           throw std::runtime_error("nontrivial Rust global debug expression");
         auto *v = expr->getVariable();
         auto *e = child(space(v->getScope()), DW_TAG_variable);
-        string(e, DW_AT_name, v->getName());
-        string(e, DW_AT_linkage_name, v->getLinkageName());
+        string(e, DW_AT_name, v->getRawName());
+        string(e, DW_AT_linkage_name, v->getRawLinkageName());
         lines.decl(e, v->getFile(), v->getLine());
         if (!v->isLocalToUnit())
           e->flag(DW_AT_external);
         e->ref(DW_AT_type, type(v->getType()));
-        Bytes addr;
+        Expression addr;
         addr.byte(global.isThreadLocal() ? DW_OP_const8u : DW_OP_addr);
         addr.put(0, 8);
         if (global.isThreadLocal())
           addr.byte(DW_OP_form_tls_address);
-        e->expr(DW_AT_location, std::move(addr), globals.at(&global));
+        e->expr(DW_AT_location, addr, globals.at(&global));
       }
     }
     Tree::publish(h);
