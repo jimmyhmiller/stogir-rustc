@@ -1000,8 +1000,9 @@ struct Import {
         }
       }
       if (tiedBarrier(c)) {
-        emit(OP_FENCE, T_VOID);
-        return val(c.getArgOperand(0));
+        Id seen = emit(OP_OBSERVE, T_I64, val(c.getArgOperand(0)));
+        emit(OP_ORDER, T_VOID);
+        return seen;
       }
       return armAssembly(c, *ia);
     }
@@ -1817,7 +1818,7 @@ struct Import {
         unsupported("vector call bundle", &i);
       auto id = call.getIntrinsicID();
       if (tiedBarrier(call)) {
-        emit(OP_FENCE, T_VOID);
+        emit(OP_ORDER, T_VOID);
         r = lanes(call.getArgOperand(0));
         break;
       }
@@ -1940,6 +1941,16 @@ struct Import {
 
   // Both Arm64 selectors use acquire/release LSE updates, including for
   // relaxed Rust operations. A successful strong CAS also satisfies weak CAS.
+  // What an operation of this ordering does not promise: 1 acquiring, 2
+  // releasing, 4 the single order of sequentially consistent operations.
+  static unsigned lacks(AtomicOrdering o) {
+    return (isAcquireOrStronger(o) ? 0 : 1) | (isReleaseOrStronger(o) ? 0 : 2) |
+           (o == AtomicOrdering::SequentiallyConsistent ? 0 : 4);
+  }
+  // Relaxed: one access that happens as written, in no order with others.
+  static bool unordered(AtomicOrdering o) {
+    return !isAcquireOrStronger(o) && !isReleaseOrStronger(o);
+  }
   template <class T> unsigned atomicWidth(T &inst, Type *t) {
     auto w = bits(t);
     if (inst.getPointerAddressSpace() || ty(t) != T_I64 ||
@@ -2029,8 +2040,13 @@ struct Import {
         return simpleLoad(p, 0, ty(t), w / 8);
       if (w != 8 && w != 16 && w != 32 && w != 64)
         unsupported("load width", &i);
-      if (l.isAtomic())
-        return emit(OP_ATOMIC_LOAD, T_I64, p, none, none, 0, atomicWidth(l, t));
+      if (l.isAtomic()) {
+        auto bytes = atomicWidth(l, t);
+        return unordered(l.getOrdering())
+                   ? sg_loadmem(h, T_I64, p, 0, bytes, 1)
+                   : emit(OP_ATOMIC_LOAD, T_I64, p, none, none,
+                          lacks(l.getOrdering()), bytes);
+      }
       return sg_loadmem(h, ty(t), p, 0, w / 8, l.isVolatile());
     }
     case Instruction::Store: {
@@ -2066,9 +2082,14 @@ struct Import {
       }
       if (w != 8 && w != 16 && w != 32 && w != 64)
         unsupported("store width", &i);
-      if (st.isAtomic())
-        return emit(OP_ATOMIC_STORE, T_VOID, p, x, none, 0,
-                    atomicWidth(st, source()));
+      if (st.isAtomic()) {
+        auto bytes = atomicWidth(st, source());
+        if (!unordered(st.getOrdering()))
+          return emit(OP_ATOMIC_STORE, T_VOID, p, x, none,
+                      lacks(st.getOrdering()), bytes);
+        sg_storemem(h, p, x, 0, bytes, 1);
+        return none;
+      }
       sg_storemem(h, p, x, 0, w / 8, st.isVolatile());
       return none;
     }
@@ -2119,7 +2140,8 @@ struct Import {
       default:
         unsupported("atomic operation", &i);
       }
-      return emit(OP_ATOMIC_RMW, T_I64, a(), b(), none, how,
+      return emit(OP_ATOMIC_RMW, T_I64, a(), b(), none,
+                  how + 16 * lacks(op.getOrdering()),
                   atomicWidth(op, t));
     }
     case Instruction::AtomicCmpXchg: {
@@ -2127,12 +2149,17 @@ struct Import {
       auto bytes = atomicWidth(op, op.getCompareOperand()->getType());
       Id expected = b();
       Id old = emit(OP_CMPXCHG, T_I64, a(), expected,
-                    val(op.getNewValOperand()), 0, bytes);
+                    val(op.getNewValOperand()), lacks(op.getMergedOrdering()), bytes);
       high[&i] = emit(OP_ICMP, T_I64, old, expected, none, 0);
       return old;
     }
-    case Instruction::Fence:
-      return emit(OP_FENCE, T_VOID);
+    case Instruction::Fence: {
+      auto &fence = cast<FenceInst>(i);
+      // Between a thread and its own signal handlers the compiler's order is enough.
+      if (fence.getSyncScopeID() == SyncScope::SingleThread)
+        return emit(OP_ORDER, T_VOID);
+      return emit(OP_FENCE, T_VOID, none, none, none, lacks(fence.getOrdering()));
+    }
     case Instruction::ICmp: {
       static const unsigned pred[] = {0, 1, 8, 9, 6, 7, 4, 5, 2, 3};
       auto &cmp = cast<ICmpInst>(i);
