@@ -12,6 +12,15 @@ elif [[ -n ${SG_FORCE_LLVM+x} ]]; then
     mode=llvm
 fi
 config="$build/$mode.toml"
+options=(--config "$config")
+if [[ -n ${SG_HOST+x} ]]; then
+    host="$build/host-$mode.toml"
+    if [[ ! -f $host ]]; then
+        echo "Rebuild with $root/build.sh to enable host compilation" >&2
+        exit 1
+    fi
+    options+=(-Zhost-config -Ztarget-applies-to-host --config "$host")
+fi
 if [[ ! -f $config || ! -f $build/paths ]]; then
     echo "Build the backend with $root/build.sh first" >&2
     exit 1
@@ -40,4 +49,4 @@ if [[ -n ${CARGO_ENCODED_RUSTFLAGS+x} || -n ${RUSTFLAGS+x} ]]; then
     unset RUSTFLAGS
 fi
 # rustup supplies the sysroot library path needed by rust-objcopy.
-exec rustup run "$toolchain" "$sys/bin/cargo" --config "$config" "$@"
+exec rustup run "$toolchain" "$sys/bin/cargo" "${options[@]}" "$@"

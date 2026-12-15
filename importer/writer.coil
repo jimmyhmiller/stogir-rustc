@@ -89,14 +89,22 @@
         (buf/align-to! strp 8)
         ;; Group relocations per active section and patch inline addends for R-ABS64
         (let [nsects (len active)
+              (mut sec-vmaddr) (ArrayList::new [i64] (malloc-allocator))
+              (mut sec-size) (ArrayList::new [i64] (malloc-allocator))
+              (mut vm) 0
               (mut sec-data) (ArrayList::new [buf/Buf] (malloc-allocator))
               (mut sec-relocs) (ArrayList::new [buf/Buf] (malloc-allocator))
               (mut sec-nrelocs) (ArrayList::new [i64] (malloc-allocator))]
           (for k (range 0 nsects)
             (let [s (get active k)
                   sec (asm/sect-at a s)
+                  sz (if (= s asm/SEC-BSS) (.zsize sec) (.len (.data sec)))
                   (mut dcopy) (buf/Buf::new)
                   dcp (primitive/cast (ptr buf/Buf) (mut dcopy))]
+              (set! vm (align-up vm (<< 1 (.align sec))))
+              (push! (mut sec-vmaddr) vm)
+              (push! (mut sec-size) sz)
+              (set! vm (+ vm sz))
               (when (and (!= s asm/SEC-BSS) (> (.len (.data sec)) 0))
                 (buf/emit-bytes! dcp (.data (.data sec)) (.len (.data sec))))
               (push! (mut sec-data) dcopy)
@@ -132,6 +140,7 @@
                                     (= kind asm/R-GOT-PAGE21) (: 1 u32)
                                     :else (: 0 u32))
                         local-text (= kind unwind/R-TEXT64)
+                        target (if local-text (get sect-ord (.sect (asm/sym-at a (.sym r)))) sym-i)
                         rlen (if (or (= kind asm/R-ABS64) local-text (= kind unwind/R-SUB64)) (: 3 u32) (: 2 u32))
                         ;; A Darwin thread-local variable uses the same two
                         ;; instructions as a GOT load, with its own relocations.
@@ -145,11 +154,16 @@
                                     (= kind unwind/R-SUB64) (: 1 u32)
                                     (or (= kind asm/R-ABS64) local-text) (: 0 u32)
                                     :else (panic "unknown Mach-O relocation {}" kind))
-                        word (| (cast u32 (if local-text (get sect-ord asm/SEC-TEXT) sym-i))
+                        word (| (cast u32 target)
                                 (| (<< pcrel 24)
                                    (| (<< rlen 25)
                                       (| (if local-text (: 0 u32) (<< (: 1 u32) 27))
                                          (<< rtype 28)))))]
+                    ;; A local relocation refers to a section by ordinal.
+                    ;; Its address includes that section's input VM address.
+                    (when (and local-text (> target 1))
+                      (let [base (get sec-vmaddr (- target 1))]
+                        (buf/patch64! db (.off r) (+ (buf/read64 db (.off r)) (cast u64 base)))))
                     (buf/emit32! rb word)
                     (set! (mut sec-nrelocs) k (+ (get sec-nrelocs k) 1)))))))
           ;; Align the beginning of the file-backed segment to the strictest
@@ -163,27 +177,18 @@
                                    (let [al (<< 1 (.align (asm/sect-at a s)))]
                                      (when (> al segment-align) (set! segment-align al)))))
                                (align-up (+ 32 sizeofcmds) segment-align))
-                (mut sec-vmaddr) (ArrayList::new [i64] (malloc-allocator))
                 (mut sec-fileoff) (ArrayList::new [i64] (malloc-allocator))
-                (mut sec-size) (ArrayList::new [i64] (malloc-allocator))
-                (mut vm) 0
                 (mut foff) data-start]
             ;; Non-BSS sections first for file layout; BSS gets vmaddr at end
             (for k (range 0 nsects)
               (let [s (get active k)
-                    sec (asm/sect-at a s)
-                    al (<< 1 (.align sec))
-                    sz (if (= s asm/SEC-BSS) (.zsize sec) (.len (get sec-data k)))]
-                (set! vm (align-up vm al))
-                (push! (mut sec-vmaddr) vm)
-                (push! (mut sec-size) sz)
+                    sz (get sec-size k)]
                 (if (= s asm/SEC-BSS)
                     (push! (mut sec-fileoff) 0)
                     (do
-                      (set! foff (+ data-start vm))
+                      (set! foff (+ data-start (get sec-vmaddr k)))
                       (push! (mut sec-fileoff) foff)
-                      (set! foff (+ foff sz))))
-                (set! vm (+ vm sz))))
+                      (set! foff (+ foff sz))))))
             (let [filesize (- foff data-start)
                   vmsize vm
                   (mut rel-cursor) (align-up foff 8)

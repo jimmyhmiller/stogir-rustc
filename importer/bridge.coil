@@ -8,26 +8,39 @@
 (import "native.cir-ops" :as op)
 (import "native.asm" :as asm)
 (import "native-backend.machine-a64" :as a64)
+(import "native-backend.a64.target" :as isa)
 (import "rustc.writer" :as writer)
 (import "rustc.unwind" :as unwind)
+(defstruct FunctionInfo [(personality u32) (text i64)])
 (defstruct Unit
   [(ta asm/Asm) (level i32) (work (ptr a64/Work)) (func cir/Func)
-   (module (ptr a64/Module)) (personalities (ArrayList u32)) (debug bool)
+   (module (ptr a64/Module)) (functions (ArrayList FunctionInfo)) (debug bool)
    (vis (ArrayList u8)) (out buf/Buf) (eh unwind/State)])
 (defn u :inline (Always) [(h u64)] (-> (ptr Unit)) (p/cast (ptr Unit) h))
 (defn f :inline (Always) [(h u64)] (-> (ptr cir/Func)) (field (u h) func))
 (defn a :inline (Always) [(h u64)] (-> (ptr asm/Asm)) (field (u h) ta))
 
-(defn create [(level i32)] (-> u64)
+(defn create [(level i32) (size i32)] (-> u64)
   (let [unit (box! (malloc-allocator) Unit
                (Unit :ta (asm/Asm::new) :level level :func (cir/Func::new)
                      :work (if (< level 2) (a64/work-create) (p/cast (ptr a64/Work) 0))
                      :module (if (< level 2) (p/cast (ptr a64/Module) 0)
                                  (box! (malloc-allocator) a64/Module (a64/module-create)))
-                     :personalities (ArrayList::new [u32] (malloc-allocator)) :debug false
+                     :functions (ArrayList::new [FunctionInfo] (malloc-allocator)) :debug false
                      :vis (ArrayList::new [u8] (malloc-allocator)) :out (buf/Buf::new) :eh (unwind/state)))]
+    ;; Keep the full optimizing pipeline for -Os and -Oz. At -Os only
+    ;; duplicate tiny accessors. At -Oz allow single-use and explicit
+    ;; inlining only, so ordinary calls never duplicate a function body.
+    (when (> size 0)
+      (let [settings (field (.module unit) settings)
+            limit (if (= size 1) 12 0)]
+        (when (> (.small settings) limit) (set! (.small settings) limit))))
     (unwind/init! (field unit ta))
     (p/cast u64 unit)))
+;;; The importer expands calls with an exceptional edge before the module
+;;; inliner runs. Both must respect the same ordinary-call size budget.
+(defn inline-limit [(h u64)] (-> i64)
+  (if (< (.level (u h)) 2) 0 (.small (.settings (.module (u h))))))
 (defn release [(h u64)] (-> void)
   (if (< (.level (u h)) 2)
       (a64/work-free! (.work (u h)))
@@ -38,7 +51,7 @@
             (alloc/destroy [cir/Func] (malloc-allocator) saved)))
         (a64/module-free! m)
         (alloc/destroy [a64/Module] (malloc-allocator) m)))
-  (free! (field (u h) personalities))
+  (free! (field (u h) functions))
   (cir/func-free! (f h))
   (asm/asm-free! (a h))
   (free! (field (u h) vis))
@@ -67,19 +80,19 @@
 (defn reloc [(h u64) (sect i64) (off i64) (target u32) (add i64)] (-> void)
   (asm/reloc! (a h) sect off target asm/R-ABS64 add))
 (defn begin [(h u64) (s u32)] (-> void)
-  (when (.debug (u h)) (clear! (mut (.track (.work (u h))))))
+  (when (and (.debug (u h)) (< (.level (u h)) 2)) (clear! (mut (.track (.work (u h))))))
   (cir/reset! (f h) (.name (asm/sym-at (a h) s))))
-(defn finish-function [(h u64) (s u32) (personality u32) (never i32) (always i32) (private i32)] (-> void)
+(defn finish-function [(h u64) (s u32) (personality u32) (never i32) (always i32) (private i32) (text i64)] (-> void)
   (cir/finish! (f h))
   (if (< (.level (u h)) 2)
-      (do (a64/compile-one! (f h) (a h) s (.level (u h)) (.debug (u h)) (.work (u h)))
+      (do (a64/compile-one-in! (f h) (a h) s (.level (u h)) (.debug (u h)) (.work (u h)) text)
           (unwind/record! (a h) s (field (u h) eh) personality (.unwind (.out (.work (u h))))))
       ; Keep a compact, immutable body for the inliner. The builder's
       ; scratch lists can be reused immediately by the next function.
       (let [saved (box! (malloc-allocator) cir/Func (zeroed cir/Func))]
         (cir/copy-finished! saved (f h))
         (a64/module-add! (.module (u h)) saved s (!= never 0) (!= always 0) (!= private 0))
-        (push! (mut (field (u h) personalities)) personality))))
+        (push! (mut (field (u h) functions)) (FunctionInfo :personality personality :text text)))))
 
 ;;; rustc already parallelizes units. Compile one wave at a time inside
 ;;; this worker, following the actual references left after inlining.
@@ -114,9 +127,9 @@
           (let [i (cast i64 s)]
             (when (get live i)
               (let [body (elem (mut (.compiled m)) i)
-                    personality (get (.personalities (u h)) (get (.position m) i))]
-                (a64/place-code! (a h) s body)
-                (unwind/record! (a h) s (field (u h) eh) personality (.unwind body))))))
+                    info (get (.functions (u h)) (get (.position m) i))]
+                (a64/place-code-in! (a h) s body (.text info))
+                (unwind/record! (a h) s (field (u h) eh) (.personality info) (.unwind body))))))
         (free! (mut live))
         (free! (mut wave))
         (free! (mut refs))
@@ -165,6 +178,7 @@
       (set! (.imm2 (cir/val (f h) v)) action)
       (free! (mut vs)) (free! (mut fs)) (free! (mut rs)) v)))
 (export-c [create :as "sg_create"])
+(export-c [inline-limit :as "sg_inline_limit"])
 (export-c [release :as "sg_release"])
 (export-c [sym :as "sg_sym"])
 (export-c [section :as "sg_section"])
@@ -197,6 +211,50 @@
 (export-c [switchbr :as "sg_switchbr"])
 (export-c [call :as "sg_call"])
 
+;;; Inline instruction sequences with fixed registers. The allocator
+;;; places the inputs in x0..xN and takes the result from x0. A non-returning
+;;; transfer has no live outputs or continuation in this frame.
+(defn pinned [(h u64) (args (mut (ArrayList u32))) (code (slice u8)) (writes u64) (returns bool)] (-> u32)
+  (let [(mut regs) (ArrayList::new [u32] (malloc-allocator))]
+    (for i (range 0 (len args)) (push! (mut regs) (cast u32 i)))
+    (let [result (cir/shimcall! (f h) (cir/none) (p/cast (ptr (ArrayList u32)) args)
+                                (p/cast (ptr (ArrayList u32)) (mut regs))
+                                (if returns (: 0 u32) (: 255 u32)) writes code
+                                (if returns op/T-I64 op/T-VOID))]
+      (free! (mut regs))
+      result)))
+(defn stack-pointer [(h u64)] (-> u32)
+  (let [(mut args) (ArrayList::new [u32] (malloc-allocator))
+        (mut code) (ArrayList::new [u8] (malloc-allocator))]
+    (isa/encode! (mut code) isa/ADD-IMM 1 0 31 0 0)
+    (let [v (pinned h (mut args) (slice code) (: 1 u64) true)]
+      (free! (mut args)) (free! (mut code)) v)))
+(defn strip-return-address [(h u64) (pc u32)] (-> u32)
+  (let [(mut args) (ArrayList::new [u32] (malloc-allocator))
+        (mut code) (ArrayList::new [u8] (malloc-allocator))]
+    (push! (mut args) pc)
+    ;; XPACLRI only operates on LR. Keep the function return address in
+    ;; x16 for the duration of the sequence, including in leaf functions.
+    (isa/encode! (mut code) isa/ORR 1 16 31 30 0)
+    (isa/encode! (mut code) isa/ORR 1 30 31 0 0)
+    (isa/encode! (mut code) isa/XPACLRI 0 0 0 0 0)
+    (isa/encode! (mut code) isa/ORR 1 0 31 30 0)
+    (isa/encode! (mut code) isa/ORR 1 30 31 16 0)
+    (let [v (pinned h (mut args) (slice code) (: 0x10001 u64) true)]
+      (free! (mut args)) (free! (mut code)) v)))
+(defn resume-frame [(h u64) (values (ptr u32))] (-> void)
+  (let [(mut args) (ArrayList::new [u32] (malloc-allocator))
+        (mut code) (ArrayList::new [u8] (malloc-allocator))]
+    (for i (range 0 5) (push! (mut args) (p/load (p/index values i))))
+    (isa/encode! (mut code) isa/ADD-IMM 1 31 2 0 0)
+    (isa/encode! (mut code) isa/ORR 1 29 31 3 0)
+    (isa/encode! (mut code) isa/BR 4 0 0 0 0)
+    (pinned h (mut args) (slice code) (: 0 u64) false)
+    (free! (mut args)) (free! (mut code)) (do)))
+(export-c [stack-pointer :as "sg_stack_pointer"])
+(export-c [strip-return-address :as "sg_strip_return_address"])
+(export-c [resume-frame :as "sg_resume_frame"])
+
 (defn retpair [(h u64) (lo u32) (hi u32)] (-> void)
   (let [(mut vs) (ArrayList::new [u32] (malloc-allocator))]
     (push! (mut vs) lo) (push! (mut vs) hi)
@@ -220,9 +278,13 @@
 (export-c [define-alias :as "sg_define_alias"])
 
 ;;; The direct compiler keeps debug rows, frame offsets and tracked values
-;;; until the next function. Source locations are opaque to the backend.
+;;; until the next function. The optimizing compiler saves line rows with
+;;; each emitted body until the end of the module.
 (defn enable-debug [(h u64)] (-> void)
-  (set! (.debug (u h)) true))
+  (set! (.debug (u h)) true)
+  (when (>= (.level (u h)) 2)
+    (set! (.debug-lines (.module (u h))) true)
+    (set! (.optimize-debug (a h)) true)))
 (defn set-location [(h u64) (token u64)] (-> void)
   (cir/set-loc! (f h) token))
 (defn track [(h u64) (value u32)] (-> void)
@@ -233,8 +295,9 @@
   (let [slot (cir/val (f h) value)]
     (if (= (cast i64 (.op slot)) op/OP-ALLOCA)
         (get (.objects (.out (.work (u h)))) (cast i64 (.next slot))) 0)))
-(defn debug-data [(h u64) (locations i32) (count (ptr i64))] (-> (ptr u64))
-  (let [out (field (.work (u h)) out)
+(defn debug-data [(h u64) (symbol u32) (locations i32) (count (ptr i64))] (-> (ptr u64))
+  (let [out (if (< (.level (u h)) 2) (field (.work (u h)) out)
+                (elem (mut (.compiled (.module (u h)))) (cast i64 symbol)))
         rows (if (= locations 0) (field out rows) (field out locs))
         n (len (p/load rows))]
     (p/store! count n)

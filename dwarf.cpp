@@ -69,6 +69,12 @@ struct Section : Bytes {
     relocs.push_back({uint32_t(size()), symbol, true});
     put(offset, 8);
   }
+  void selectBase(uint32_t symbol, uint64_t offset) {
+    // DWARF 4 range and location lists use this pair to switch the base
+    // address. Separate text sections can move independently at link time.
+    put(UINT64_MAX, 8);
+    address(symbol, offset);
+  }
   // Names are string literals. The assembler borrows them until publication.
   void write(uint64_t h, const char *name) {
     if (empty())
@@ -547,6 +553,11 @@ struct DebugWriter::Unit : Types {
   uint64_t h;
   DICompileUnit *cu;
   uint32_t first = UINT32_MAX, base = 0, end = 0;
+  bool splitText = false;
+  struct CodeRange {
+    uint32_t symbol, offset, size;
+  };
+  SmallVector<CodeRange, 4> code;
   Section ranges, locations;
   std::vector<Place> variables;
   DenseMap<uint32_t, unsigned> tracked;
@@ -555,6 +566,11 @@ struct DebugWriter::Unit : Types {
   std::vector<Changes> changes;
 
   Unit(Module &m, uint64_t h) : module(m), h(h) {
+    for (auto &fn : m)
+      if (fn.hasSection() && !fn.isDeclaration()) {
+        splitText = true;
+        break;
+      }
     auto *units = m.getNamedMetadata("llvm.dbg.cu");
     if (!units || units->getNumOperands() != 1)
       throw std::runtime_error("expected one Rust DWARF compile unit");
@@ -742,6 +758,8 @@ struct DebugWriter::Unit : Types {
         e->expr(DW_AT_location, std::move(b));
         return;
       }
+      if (splitText && locations.size() == locStart)
+        locations.selectBase(first, base);
       locations.put(offset - base + start, 8);
       locations.put(offset - base + stop, 8);
       locations.put(b.size(), 2);
@@ -753,10 +771,10 @@ struct DebugWriter::Unit : Types {
     }
   }
 
-  void locals(Scopes &scopes, uint32_t offset, uint32_t size) {
+  void locals(Scopes &scopes, uint32_t symbol, uint32_t offset, uint32_t size) {
     changes.resize(tracked.size());
     int64_t count;
-    auto *data = sg_debug_data(h, 1, &count);
+    auto *data = sg_debug_data(h, symbol, 1, &count);
     for (int64_t i = 0; i < count; i += 3)
       changes.at(data[i]).emplace_back(data[i + 1], data[i + 2]);
     using Key = std::pair<const DILocalVariable *, const DILocation *>;
@@ -801,7 +819,9 @@ struct DebugWriter::Unit : Types {
   void finish(Function &fn, uint32_t symbol) {
     uint32_t offset = sg_symbol_offset(h, symbol),
              size = sg_symbol_size(h, symbol);
-    if (first == UINT32_MAX) {
+    if (splitText)
+      code.push_back({symbol, offset, size});
+    if (first == UINT32_MAX || splitText) {
       first = symbol;
       base = offset;
     }
@@ -817,7 +837,7 @@ struct DebugWriter::Unit : Types {
     Scopes scopes(*this, sp, e);
     lines.begin(symbol, offset);
     int64_t count;
-    auto *rows = sg_debug_data(h, 0, &count);
+    auto *rows = sg_debug_data(h, symbol, 0, &count);
     if (!count || rows[0])
       lines.row(0, sp->getFile(), sp->getLine(), 0, false);
     for (int64_t i = 0; i < count; i += 2) {
@@ -838,6 +858,8 @@ struct DebugWriter::Unit : Types {
         b.entry->text(symbol, r.start, r.end);
       } else {
         b.entry->attr(DW_AT_ranges, DW_FORM_sec_offset, ranges.size());
+        if (splitText)
+          ranges.selectBase(first, base);
         for (auto r : b.ranges) {
           ranges.put(r.start - base, 8);
           ranges.put(r.end - base, 8);
@@ -845,11 +867,20 @@ struct DebugWriter::Unit : Types {
         ranges.put(0, 16);
       }
     }
-    locals(scopes, offset, size);
+    if (cu->getEmissionKind() != DICompileUnit::LineTablesOnly)
+      locals(scopes, symbol, offset, size);
   }
 
   void publish(const DenseMap<const GlobalValue *, uint32_t> &globals) {
-    if (first != UINT32_MAX)
+    if (!code.empty()) {
+      root->attr(DW_AT_ranges, DW_FORM_sec_offset, ranges.size());
+      for (auto &r : code) {
+        ranges.selectBase(r.symbol, r.offset);
+        ranges.put(0, 8);
+        ranges.put(r.size, 8);
+      }
+      ranges.put(0, 16);
+    } else if (first != UINT32_MAX)
       root->text(first, base, end);
     for (auto &global : module.globals()) {
       if (global.isDeclaration())

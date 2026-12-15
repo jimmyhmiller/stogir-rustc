@@ -39,6 +39,15 @@ rustflags = [{json.dumps("-Zcodegen-backend=" + str(path))}]
     tmp = root / (mode + ".toml.tmp")
     tmp.write_text(text)
     tmp.replace(root / (mode + ".toml"))
+    # A separate host configuration avoids passing the workspace's target
+    # linker, cfg or CPU flags to procedural macros and build scripts.
+    host = f"""target-applies-to-host = false
+[host]
+rustflags = [{json.dumps("-Zcodegen-backend=" + str(path))}]
+"""
+    tmp = root / ("host-" + mode + ".toml.tmp")
+    tmp.write_text(host)
+    tmp.replace(root / ("host-" + mode + ".toml"))
 
 # These paths are fixed for this build. Save them after publishing the
 # config files so the launcher needs neither rustc nor Python to find them.

@@ -27,12 +27,10 @@ pub(crate) fn llvm_reason(sess: &Session) -> Option<&'static CStr> {
         || opts.output_types.contains_key(&OutputType::ThinLinkBitcode)
     {
         Some(c"explicit LLVM LTO")
-    } else if opts.debuginfo != DebugInfo::None
+    } else if !matches!(opts.debuginfo, DebugInfo::None | DebugInfo::LineTablesOnly)
         && !matches!(opts.optimize, OptLevel::No | OptLevel::Less)
     {
         Some(c"optimized DWARF debug info")
-    } else if matches!(opts.optimize, OptLevel::Size | OptLevel::SizeMin) {
-        Some(c"size optimization")
     } else if opts.output_types.contains_key(&OutputType::Assembly) {
         Some(c"assembly output")
     } else if sess.instrument_coverage()

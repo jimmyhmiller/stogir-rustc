@@ -1,5 +1,6 @@
 //! Operations used by the Tokio and Turbopack graphs, with no external dependencies.
 #![feature(used_with_arg)]
+mod arm64;
 use std::cell::Cell;
 use std::hint::black_box;
 use std::sync::atomic::{
@@ -108,6 +109,7 @@ fn switch(x: u128) -> u64 {
 }
 
 fn main() {
+    arm64::check();
     unsafe {
         let ptr = &raw const FIRST;
         assert_eq!((&raw const END).addr() - ptr.addr(), 16);
@@ -205,4 +207,5 @@ fn main() {
     add(x.powf(black_box(1.5)).to_bits() as u128);
     add(x.log2().to_bits() as u128);
     println!("{digest}");
+    arm64::transfer();
 }

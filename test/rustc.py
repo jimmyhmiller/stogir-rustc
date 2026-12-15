@@ -63,12 +63,6 @@ def check_rustc(tmp):
         log = tmp / ("level-" + level)
         flags.append("-Zcodegen-backend=" + str(build / "night/libstogir.dylib"))
         env = dict(base, SG_LOG=str(log), SG_ONLY="1")
-        if level in ("s", "z"):
-            err = execute(flags, env, expect_failure=True)
-            if "size optimization" not in err:
-                raise SystemExit("Unsupported size policy escaped strict rejection")
-            results[level] = "strict rejection"
-            continue
         execute(flags, env)
         rows = [line.split("\t") for line in log.read_text().splitlines()]
         if (
@@ -202,7 +196,8 @@ def check_frames(tmp):
 def check_scale(tmp):
     """Compare the codes and results exercised by the larger graphs."""
     results = {}
-    for level in range(4):
+    for level in ("0", "1", "2", "3", "s", "z"):
+        debug = level in ("0", "1")
         flags = [
             "rustc",
             channel,
@@ -211,7 +206,8 @@ def check_scale(tmp):
             "-Ccodegen-units=4",
             "-Cembed-bitcode=no",
             f"-Copt-level={level}",
-            *(["-g", "-Csplit-debuginfo=unpacked"] if level < 2 else []),
+            "-g" if debug else "-Cdebuginfo=line-tables-only",
+            "-Csplit-debuginfo=unpacked",
         ]
         folder = tmp / f"scale-{level}"
         folder.mkdir()
@@ -237,6 +233,7 @@ def check_scale(tmp):
             not objects
             or {Path(r[1]) for r in rows} != set(objects)
             or any(r[0] != "stogir" for r in rows)
+            or not any(r[5] == level for r in rows)
         ):
             raise SystemExit("Missing target objects from the scale test")
         disassembly = execute(["llvm-objdump", "-dr", *objects], base)
@@ -246,14 +243,28 @@ def check_scale(tmp):
             "casal",
             "ldaddal",
             "isb",
+            "xpaclri",
+            "crc32b",
+            "crc32x",
+            "crc32cx",
+            "frintn",
+            "fsqrt",
+            "fmadd",
         ):
             if not re.search(rf"\b{token}\b", disassembly):
                 raise SystemExit(f"Missing {token} at -O{level}")
-        if level < 2:
-            execute(["llvm-dwarfdump", "--verify", *objects], base)
-            dwarf = execute(["llvm-dwarfdump", "--debug-info", *objects], base)
-            if "DW_OP_form_tls_address" not in dwarf:
-                raise SystemExit("Missing Darwin TLS debug location")
+        sections = execute(["llvm-objdump", "--section-headers", *objects], base)
+        if "__text_startup" not in sections or "__mod_init_func" not in sections:
+            raise SystemExit("Missing startup sections")
+        execute(["llvm-dwarfdump", "--verify", *objects], base)
+        lines = execute(["llvm-dwarfdump", "--debug-line", *objects], base)
+        if not all(f'{name}.rs"' in lines for name in ("scale", "arm64")):
+            raise SystemExit(f"Missing Rust source lines at -O{level}")
+        dwarf = execute(["llvm-dwarfdump", "--debug-info", *objects], base)
+        if debug and "DW_OP_form_tls_address" not in dwarf:
+            raise SystemExit("Missing Darwin TLS debug location")
+        if not debug and "DW_TAG_inlined_subroutine" not in dwarf:
+            raise SystemExit(f"Missing optimized inline scopes at -O{level}")
         for _ in range(3):
             if not expected.strip() or expected != execute([folder / "scale"], base):
                 raise SystemExit(f"Scale test result differs from stock at -O{level}")

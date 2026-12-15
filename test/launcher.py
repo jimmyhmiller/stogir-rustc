@@ -48,6 +48,34 @@ def verify(rows, backend, level=None):
         raise SystemExit("the caller's optimization level was lost")
 
 
+def check_host(folder, level):
+    log = folder / f"host-{level}.tsv"
+    target = folder / "host-target"
+    env = dict(base, CARGO_TARGET_DIR=str(target), SG_LOG=str(log), SG_HOST="1", SG_ONLY="1")
+    cmd = [root / "cargo-stogir", "run", "--quiet", "--offline", "--locked"]
+    if level == "release":
+        cmd.append("--release")
+    output = subprocess.check_output(cmd, cwd=root / "examples/tokio", env=env, text=True)
+    if output.strip() != "262144 frames, 67108864 bytes, sum 34359607296":
+        raise SystemExit("Incorrect Tokio output")
+    records = [line.split("\t") for line in log.read_text().splitlines()]
+    verify(records, "stogir")
+    objects = [Path(r[1]) for r in records]
+    host = [p.name for p in objects if p.is_relative_to(target / level)]
+    for prefix in ("build_script_build", "tokio_macros"):
+        if not any(name.startswith(prefix) for name in host):
+            raise SystemExit(f"Missing {level} host compilation of {prefix}")
+    if not any(
+        p.is_relative_to(target / "aarch64-apple-darwin" / level)
+        and p.name.startswith("check_tokio")
+        for p in objects
+    ):
+        raise SystemExit("Missing Tokio target compilation")
+    print(
+        level, len(host), "host objects and", len(objects) - len(host), "target objects", flush=True
+    )
+
+
 def check_decline(folder, level):
     # An executable inline assembly instruction is outside the CIR subset.
     # Check the original module still reaches LLVM on a normal decline,
@@ -110,9 +138,20 @@ with tempfile.TemporaryDirectory(prefix="stogir-launch-") as tmp:
     if run("cached", SG_ONLY="1"):
         raise SystemExit("fresh objects in an unchanged build")
     verify(run("flags", SG_ONLY="1", RUSTFLAGS="-Copt-level=2"), "stogir", 2)
+    for level in ("s", "z"):
+        verify(
+            run("size-" + level, SG_ONLY="1", CARGO_PROFILE_RELEASE_OPT_LEVEL=level),
+            "stogir",
+            level,
+        )
     verify(run("encoded", SG_ONLY="1", CARGO_ENCODED_RUSTFLAGS="-C\x1fopt-level=1"), "stogir", 1)
     verify(run("debug", release=False), "stogir", 0)
     verify(run("debug-strict", release=False, SG_ONLY="1"), "stogir", 0)
+    verify(
+        run("optimized-lines", CARGO_PROFILE_RELEASE_DEBUG="line-tables-only", SG_ONLY="1"),
+        "stogir",
+        3,
+    )
     verify(run("optimized-debug", CARGO_PROFILE_RELEASE_DEBUG="2"), "llvm", 3)
     run(
         "optimized-strict",
@@ -121,3 +160,5 @@ with tempfile.TemporaryDirectory(prefix="stogir-launch-") as tmp:
         refusal="optimized DWARF debug info",
     )
     run("thinlto", SG_ONLY="1", CARGO_PROFILE_RELEASE_LTO="thin", refusal="explicit LLVM LTO")
+    for profile in ("debug", "release"):
+        check_host(folder, profile)

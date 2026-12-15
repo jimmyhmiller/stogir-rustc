@@ -9,7 +9,8 @@
 #include <string>
 #include <unistd.h>
 
-extern "C" bool sg_try_llvm(LLVMModuleRef, LLVMMemoryBufferRef *, char **, int);
+extern "C" bool sg_try_llvm(LLVMModuleRef, LLVMMemoryBufferRef *, char **, int,
+                            int);
 
 namespace {
 // Stage next to rustc's destination so a failed write cannot publish a partial
@@ -86,12 +87,13 @@ extern "C" int sg_rust_emit(LLVMModuleRef module, const char *path, bool verify,
   LLVMMemoryBufferRef obj = nullptr;
   char *message = nullptr;
   auto start = std::chrono::steady_clock::now();
-  if (!unsupported && (strlen(level) != 1 || *level < '0' || *level > '3')) {
+  int size = *level == 's' ? 1 : *level == 'z' ? 2 : 0;
+  if (strlen(level) != 1 || (!size && (*level < '0' || *level > '3'))) {
     fprintf(stderr, "Unknown rustc optimization level %s\n", level);
     return -1;
   }
-  bool success =
-      !unsupported && sg_try_llvm(module, &obj, &message, *level - '0');
+  bool success = !unsupported && sg_try_llvm(module, &obj, &message,
+                                             size ? 2 : *level - '0', size);
   double ms = std::chrono::duration<double, std::milli>(
                   std::chrono::steady_clock::now() - start)
                   .count();
