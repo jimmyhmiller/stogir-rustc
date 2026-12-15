@@ -199,6 +199,71 @@ def check_frames(tmp):
     return results
 
 
+def check_scale(tmp):
+    """Compare the codes and results exercised by the larger graphs."""
+    results = {}
+    for level in range(4):
+        flags = [
+            "rustc",
+            channel,
+            "--edition=2021",
+            "test/scale.rs",
+            "-Ccodegen-units=4",
+            "-Cembed-bitcode=no",
+            f"-Copt-level={level}",
+            *(["-g", "-Csplit-debuginfo=unpacked"] if level < 2 else []),
+        ]
+        folder = tmp / f"scale-{level}"
+        folder.mkdir()
+        # Unpacked debug builds keep a set of objects for each compiler.
+        stock = folder / "stock"
+        stock.mkdir()
+        execute([*flags, "--out-dir", stock], base)
+        expected = execute([stock / "scale"], base)
+        log = folder / "trace.tsv"
+        execute(
+            [
+                *flags,
+                "-Zcodegen-backend=" + str(build / "night/libstogir.dylib"),
+                "-Csave-temps",
+                "--out-dir",
+                folder,
+            ],
+            dict(base, SG_ONLY="1", SG_LOG=str(log)),
+        )
+        objects = list(folder.glob("*.rcgu.o"))
+        rows = [line.split("\t") for line in log.read_text().splitlines()]
+        if (
+            not objects
+            or {Path(r[1]) for r in rows} != set(objects)
+            or any(r[0] != "stogir" for r in rows)
+        ):
+            raise SystemExit("Missing target objects from the scale test")
+        disassembly = execute(["llvm-objdump", "-dr", *objects], base)
+        for token in (
+            "ARM64_RELOC_TLVP_LOAD_PAGE21",
+            "ARM64_RELOC_TLVP_LOAD_PAGEOFF12",
+            "casal",
+            "ldaddal",
+            "isb",
+        ):
+            if not re.search(rf"\b{token}\b", disassembly):
+                raise SystemExit(f"Missing {token} at -O{level}")
+        if level < 2:
+            execute(["llvm-dwarfdump", "--verify", *objects], base)
+            dwarf = execute(["llvm-dwarfdump", "--debug-info", *objects], base)
+            if "DW_OP_form_tls_address" not in dwarf:
+                raise SystemExit("Missing Darwin TLS debug location")
+        for _ in range(3):
+            if not expected.strip() or expected != execute([folder / "scale"], base):
+                raise SystemExit(f"Scale test result differs from stock at -O{level}")
+        results[str(level)] = expected.strip()
+        print(
+            f"concurrency, registration and numeric checks O{level}", expected.strip(), flush=True
+        )
+    return results
+
+
 def check_original_ir(directory, objects):
     # Final bitcode carries a module summary and GUIDs which renumber
     # metadata. Compare the instruction lines, including debug records,
@@ -266,6 +331,7 @@ def check_cargo(tmp, name, crate, release, level=None):
                 "brotli": "check-brotli",
                 "corpus": "roundtrip",
                 "regex": "check-regex",
+                "tokio": "check-tokio",
             }[crate]
             outputs.append(execute([artifact / program], env).splitlines())
     if not outputs[0] or outputs[0] != outputs[1]:
@@ -305,6 +371,7 @@ with tempfile.TemporaryDirectory(prefix="rustc-test-", dir=build) as path:
         "compiler": execute(["rustc", channel, "-Vv"], base).splitlines(),
         "rustc": check_rustc(tmp),
         "frames": check_frames(tmp),
+        "scale": check_scale(tmp),
     }
     for name, crate in [
         ("demo", "cargo-demo"),
@@ -312,6 +379,7 @@ with tempfile.TemporaryDirectory(prefix="rustc-test-", dir=build) as path:
         ("brotli", "brotli"),
         ("json", "corpus"),
         ("regex", "regex"),
+        ("tokio", "tokio"),
     ]:
         for level in (None, 2):
             key = name + ("-release" if level is None else "-O2")

@@ -868,8 +868,10 @@ struct DebugWriter::Unit : Types {
           e->flag(DW_AT_external);
         e->ref(DW_AT_type, type(v->getType()));
         Bytes addr;
-        addr.byte(DW_OP_addr);
+        addr.byte(global.isThreadLocal() ? DW_OP_const8u : DW_OP_addr);
         addr.put(0, 8);
+        if (global.isThreadLocal())
+          addr.byte(DW_OP_form_tls_address);
         e->expr(DW_AT_location, std::move(addr), globals.at(&global));
       }
     }

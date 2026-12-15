@@ -22,8 +22,10 @@
     (for i (range 0 (len bs)) (buf/emit8! b (get bs i)))
     (buf/emit8! b (: 0 u8))))
 
-(defn sym-vis [(vis (ArrayList u8)) (i i64)] (-> u8)
+(defn sym-flags [(vis (ArrayList u8)) (i i64)] (-> u8)
   (if (< i (len vis)) (get vis i) (: 0 u8)))
+(defn sym-vis [(vis (ArrayList u8)) (i i64)] (-> u8)
+  (& (sym-flags vis i) (: 3 u8)))
 
 (defn emit-macho! [(a (ptr asm/Asm)) (vis (ArrayList u8)) ] (-> buf/Buf)
   (let [nsyms (cast i64 (asm/sym-count a))
@@ -81,7 +83,9 @@
             ;; Darwin's lowercase l prefix preserves an atom boundary for
             ;; dead stripping without exporting the label into the image.
             (when (= (sym-vis vis orig) (: 3 u8)) (buf/emit8! strp (: 108 u8)))
-            (buf/emit8! strp (: 95 u8)) (emit-cstr! strp nm)))
+            (when (= (& (sym-flags vis orig) (: 8 u8)) (: 0 u8))
+              (buf/emit8! strp (: 95 u8)))
+            (emit-cstr! strp nm)))
         (buf/align-to! strp 8)
         ;; Group relocations per active section and patch inline addends for R-ABS64
         (let [nsects (len active)
@@ -129,12 +133,15 @@
                                     :else (: 0 u32))
                         local-text (= kind unwind/R-TEXT64)
                         rlen (if (or (= kind asm/R-ABS64) local-text (= kind unwind/R-SUB64)) (: 3 u32) (: 2 u32))
+                        ;; A Darwin thread-local variable uses the same two
+                        ;; instructions as a GOT load, with its own relocations.
+                        tlv (!= (& (sym-flags vis (cast i64 (.sym r))) (: 4 u8)) (: 0 u8))
                         rtype (cond (= kind unwind/R-GOT-PC32) (: 7 u32)
                                     (= kind asm/R-BRANCH26) (: 2 u32)
                                     (= kind asm/R-PAGE21) (: 3 u32)
                                     (= kind asm/R-PAGEOFF12) (: 4 u32)
-                                    (= kind asm/R-GOT-PAGE21) (: 5 u32)
-                                    (= kind asm/R-GOT-PAGEOFF12) (: 6 u32)
+                                    (= kind asm/R-GOT-PAGE21) (if tlv (: 8 u32) (: 5 u32))
+                                    (= kind asm/R-GOT-PAGEOFF12) (if tlv (: 9 u32) (: 6 u32))
                                     (= kind unwind/R-SUB64) (: 1 u32)
                                     (or (= kind asm/R-ABS64) local-text) (: 0 u32)
                                     :else (panic "unknown Mach-O relocation {}" kind))
@@ -284,7 +291,9 @@
                         v (sym-vis vis orig)
                         pext (if (or (= v (: 1 u8)) (= v (: 2 u8))) (: 0x10 u8) (: 0 u8))
                         n-type (if (not is-def) (: 0x01 u8) (if is-local (: 0x0e u8) (| (: 0x0f u8) pext)))
-                        n-desc (if (and is-def is-weak) (: 0x0080 u16) (: 0 u16))
+                        keep (!= (& (sym-flags vis orig) (: 16 u8)) (: 0 u8))
+                        n-desc (| (if (and is-def is-weak) (: 0x0080 u16) (: 0 u16))
+                                  (if keep (: 0x0020 u16) (: 0 u16)))
                         n-val (if is-def (+ (get sec-vmaddr (- ord 1)) (.off s)) 0)]
                     (buf/emit32! op (cast u32 (get str-offs i)))
                     (buf/emit8! op n-type)

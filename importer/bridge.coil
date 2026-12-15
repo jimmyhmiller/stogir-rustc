@@ -45,8 +45,16 @@
   (buf/buf-free! (field (u h) out))
   (alloc/destroy [Unit] (malloc-allocator) (u h)))
 (defn sym [(h u64) (name (ptr i8)) (binding u8) (vis u8)] (-> u32)
+  ;; The assembler may have interned runtime symbols since the last declaration.
+  (while (< (len (.vis (u h))) (cast i64 (asm/sym-count (a h))))
+    (push! (mut (field (u h) vis)) (: 0 u8)))
   (push! (mut (field (u h) vis)) vis)
   (asm/sym-add-undef! (a h) (str/from-cstr name) binding))
+(defn section [(h u64) (segment (ptr i8)) (name (ptr i8)) (flags u32)] (-> i64)
+  (let [id (len (.sects (a h)))]
+    (push! (mut (.sects (a h)))
+      (asm/mk-section (str/from-cstr segment) (str/from-cstr name) 0 flags))
+    id))
 (defn memory-routine [(h u64) (code i64)] (-> u32)
   (asm/runtime-sym! (a h)
     (cond (= code op/OP-MEMCPYV) "memcpy"
@@ -159,6 +167,7 @@
 (export-c [create :as "sg_create"])
 (export-c [release :as "sg_release"])
 (export-c [sym :as "sg_sym"])
+(export-c [section :as "sg_section"])
 (export-c [memory-routine :as "sg_memory_routine"])
 (export-c [data :as "sg_data"])
 (export-c [reloc :as "sg_reloc"])
