@@ -11,7 +11,7 @@ import tempfile
 from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
-build = root.parent / "out" / "rustc"
+build = Path(os.environ.get("SG_OUT", root.parent / "out/rustc"))
 target = "aarch64-apple-darwin"
 channel = "+nightly-2026-08-20"
 parser = argparse.ArgumentParser()

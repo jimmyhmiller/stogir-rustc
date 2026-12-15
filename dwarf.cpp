@@ -838,13 +838,44 @@ struct DebugWriter::Unit : Types {
     lines.begin(symbol, offset);
     int64_t count;
     auto *rows = sg_debug_data(h, symbol, 0, &count);
+    // What the optimizer put in place of a call is a place and the call's
+    // own place: LLVM's location inlined at the call's.
+    int64_t pairCount;
+    auto *pairs = sg_inlined_places(h, symbol, &pairCount);
+    constexpr uint64_t Inlined = uint64_t(1) << 63;
+    DenseMap<uint64_t, const DILocation *> made;
+    // What a place there was inlined at already, per call it is now under.
+    std::map<const DILocation *, DenseMap<const MDNode *, MDNode *>> chains;
+    auto location = [&](auto &self, uint64_t place) -> const DILocation * {
+      if (!(place & Inlined))
+        return reinterpret_cast<const DILocation *>(place);
+      uint64_t index = place & ~Inlined;
+      if (index >= uint64_t(pairCount))
+        report_fatal_error("stogir: a line row names no inlined place");
+      if (auto found = made.find(place); found != made.end())
+        return found->second;
+      auto *there = reinterpret_cast<const DILocation *>(pairs[2 * index]);
+      auto *call = self(self, pairs[2 * index + 1]);
+      const DILocation *result = there ? there : call;
+      if (there && call) {
+        auto &ctx = fn.getContext();
+        DebugLoc at = DebugLoc::appendInlinedAt(
+            DebugLoc(there), const_cast<DILocation *>(call), ctx,
+            chains[call]);
+        result = DILocation::get(ctx, there->getLine(), there->getColumn(),
+                                 there->getScope(), at.get());
+      }
+      return made[place] = result;
+    };
     if (!count || rows[0])
       lines.row(0, sp->getFile(), sp->getLine(), 0, false);
     for (int64_t i = 0; i < count; i += 2) {
       uint32_t start = rows[i], stop = i + 2 < count ? rows[i + 2] : size;
       if (start == stop)
         continue;
-      auto *loc = reinterpret_cast<const DILocation *>(rows[i + 1]);
+      auto *loc = location(location, rows[i + 1]);
+      if (!loc)
+        continue;
       lines.row(start, loc->getFile(), loc->getLine(), loc->getColumn(), true);
       auto *b = scopes.get(Scopes::key(loc->getScope(), loc->getInlinedAt()));
       b->include(offset + start, offset + stop);

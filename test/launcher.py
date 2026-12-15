@@ -9,7 +9,7 @@ root = Path(__file__).resolve().parents[1]
 base = {
     k: v
     for k, v in os.environ.items()
-    if not k.startswith(("SG_", "CARGO_PROFILE_", "DECLARATIVE_"))
+    if k == "SG_OUT" or not k.startswith(("SG_", "CARGO_PROFILE_", "DECLARATIVE_"))
 }
 for key in (
     "RUSTFLAGS",
@@ -82,7 +82,7 @@ def check_decline(folder, level):
     # and the strict route fails before the LLVM optimizer can run.
     source = folder / "fallback.rs"
     source.write_text('fn main() { unsafe { core::arch::asm!("nop"); } println!("ok"); }\n')
-    backend = root.parent / "out/rustc/night/libstogir.dylib"
+    backend = Path(os.environ.get("SG_OUT", root.parent / "out/rustc")) / "night/libstogir.dylib"
     sdk = subprocess.check_output([root / "tools/sdk.sh"], text=True).strip()
     for strict in (False, True):
         out = folder / f"decline-{level}-{strict}"

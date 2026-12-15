@@ -135,11 +135,13 @@ struct Fixup {
   Id target;
   int64_t add;
 };
+// What a call's action says to the optimizer besides its landing pad's
+// (cir/cir.ops): it cannot throw; it throws on from a cleanup.
+constexpr unsigned CallQuiet = 8, CallResumes = 16;
 struct Import {
   const DataLayout &dl;
   uint64_t h;
   int level;
-  int64_t inlineLimit;
   std::deque<std::string> names;
   DenseMap<const GlobalValue *, Id> globals;
   StringMap<Id> libCalls;
@@ -161,8 +163,7 @@ struct Import {
   uint64_t nfun = 0, ninst = 0;
   double gen = 0;
   Import(Module &m, int l, int size)
-      : dl(m.getDataLayout()), h(sg_create(l, size)), level(l),
-        inlineLimit(sg_inline_limit(h)) {}
+      : dl(m.getDataLayout()), h(sg_create(l, size)), level(l) {}
   ~Import() { sg_release(h); }
 
   // Rust often attaches a personality even to a leaf with no exception
@@ -785,37 +786,7 @@ struct Import {
            constraints == "=&r,0,~{cc},~{memory}";
   }
 
-  // An invoke has an additional exceptional result and a second control
-  // edge. An ordinary inliner cannot just splice in the callee's returns.
-  // While importing small local callees without their own handlers, route
-  // every potentially throwing call to the original Rust cleanup.
-  struct Handler {
-    Id block, exception;
-    unsigned action;
-  };
-  struct Expansion {
-    Function *callee;
-    Handler handler;
-    Id join, lo = none, hi = none;
-    Expansion *parent;
-    DILocation *site;
-    DenseMap<const MDNode *, MDNode *> locations{};
-  };
   Id current = none;
-  Expansion *enclosing = nullptr;
-  unsigned expanded = 0;
-  // Expand the source scopes along with the control flow. Each expansion
-  // gets its own cache because the same body can appear at many call sites.
-  DILocation *location(Instruction &i) {
-    auto &loc = i.getDebugLoc();
-    if (!enclosing)
-      return loc.get();
-    if (!loc || !enclosing->site)
-      return enclosing->site;
-    return DebugLoc::appendInlinedAt(loc, enclosing->site, i.getContext(),
-                                     enclosing->locations)
-        .get();
-  }
   void position(Id block) {
     current = block;
     sg_position(h, block);
@@ -857,83 +828,6 @@ struct Import {
     // entry in the builder would discard its instruction range.
     current = entry;
   }
-  bool expandInvoke(CallBase &c, Function *fn) {
-    if (level < 2 || !fn || !fn->hasLocalLinkage() || fn->isDeclaration() ||
-        fn->hasPersonalityFn() || fn->isVarArg() ||
-        fn->getFunctionType() != c.getFunctionType() ||
-        c.hasFnAttr(Attribute::NoInline) ||
-        fn->hasFnAttribute(Attribute::NoInline) ||
-        fn->hasFnAttribute(Attribute::OptimizeNone) ||
-        fn->hasFnAttribute(Attribute::ReturnsTwice) || fn->doesNotReturn())
-      return false;
-    // A landing pad with incoming PHIs would need every new exceptional
-    // predecessor recorded. Retain the original invoke in that case.
-    if (auto *i = dyn_cast<InvokeInst>(&c);
-        i && !i->getUnwindDest()->phis().empty())
-      return false;
-    unsigned depth = 0;
-    for (auto *e = enclosing; e; e = e->parent)
-      if (fn == e->callee || ++depth >= 5)
-        return false;
-    unsigned size = fn->getInstructionCount();
-    if (size > 1200 - expanded ||
-        !(fn->hasFnAttribute(Attribute::AlwaysInline) ||
-          (fn->hasOneUse() && size <= 300) || size <= inlineLimit))
-      return false;
-    for (auto *block : ReversePostOrderTraversal<Function *>(fn))
-      if (isa<ReturnInst>(block->getTerminator())) {
-        expanded += size;
-        return true;
-      }
-    return false;
-  }
-  Id expand(CallBase &site, Function &fn, Handler handler) {
-    Expansion inner{&fn,
-                    handler,
-                    sg_block(h),
-                    none,
-                    none,
-                    enclosing,
-                    debug ? location(site) : nullptr};
-    auto *type = site.getType();
-    if (resultPair(type)) {
-      inner.lo = sg_variable(h, ty(pairElement(type, 0)));
-      inner.hi = sg_variable(h, ty(pairElement(type, 1)));
-    } else if (!type->isVoidTy())
-      inner.lo = sg_variable(h, ty(type));
-    // Keep the caller's SSA namespace intact. Nested or repeated expansions
-    // of the same definition must each build fresh CIR values and blocks.
-    decltype(vals) args, more;
-    for (auto &a : fn.args()) {
-      auto *operand = site.getArgOperand(a.getArgNo());
-      args[&a] = val(operand);
-      if (pairTy(a.getType()))
-        more[&a] = upper(operand);
-    }
-    decltype(blocks) savedBlocks;
-    decltype(vectors) savedVectors;
-    vals.swap(args);
-    high.swap(more);
-    blocks.swap(savedBlocks);
-    vectors.swap(savedVectors);
-    enclosing = &inner;
-    body(fn, none);
-    enclosing = inner.parent;
-    if (debug)
-      sg_set_location(h, reinterpret_cast<uintptr_t>(inner.site));
-    vals.swap(args);
-    high.swap(more);
-    blocks.swap(savedBlocks);
-    vectors.swap(savedVectors);
-    position(inner.join);
-    auto lo = inner.lo == none ? none : sg_varread(h, inner.lo);
-    if (inner.hi != none)
-      high[&site] = sg_varread(h, inner.hi);
-    if (auto *invoke = dyn_cast<InvokeInst>(&site))
-      sg_branch(h, blocks.at(invoke->getNormalDest()));
-    return lo;
-  }
-
   Id librarySymbol(Module &m, StringRef name) {
     if (auto *fn = m.getNamedValue(name)) {
       if (!isa<Function>(fn) || !fn->isDeclaration() ||
@@ -1490,15 +1384,7 @@ struct Import {
         unsupported("intrinsic", &c);
       }
     }
-    std::optional<Handler> handler;
-    if (invoke) {
-      auto *pad = invoke->getUnwindDest();
-      handler = Handler{blocks.at(pad), exceptionVars.at(pad),
-                        ehAction(*invoke->getLandingPadInst())};
-    } else if (enclosing && !cannotUnwind(c))
-      handler = enclosing->handler;
-    if (handler && expandInvoke(c, fn))
-      return expand(c, *fn, *handler);
+    auto *pad = invoke ? invoke->getUnwindDest() : nullptr;
     unsigned nr = c.getFunctionType()->getNumParams();
     SmallVector<Id, 12> values, flags;
     for (unsigned i = 0; i < c.arg_size(); i++) {
@@ -1526,8 +1412,8 @@ struct Import {
     bool pair = resultPair(rt);
     SmallVector<uint8_t, 4> results;
     unsigned action = 0;
-    if (handler) {
-      action = handler->action;
+    if (pad) {
+      action = ehAction(*invoke->getLandingPadInst());
       // x0 carries the normal result or the exception, x1 distinguishes
       // the two edges. A normal second integer word is moved to x2.
       results.append({T_I64, T_I64});
@@ -1535,7 +1421,7 @@ struct Import {
     unsigned ints = 0;
     auto addResult = [&](Type *t) -> unsigned {
       unsigned kind = ty(t);
-      if (handler && kind == T_I64) {
+      if (pad && kind == T_I64) {
         if (ints++ == 0)
           return 0;
         action |= 4;
@@ -1547,12 +1433,14 @@ struct Import {
     if (pair) {
       lo = addResult(pairElement(rt, 0));
       hi = addResult(pairElement(rt, 1));
-    } else if (handler && rt->isIntegerTy(128)) {
+    } else if (pad && rt->isIntegerTy(128)) {
       action |= 4;
       hi = results.size();
       results.push_back(T_I64);
     } else if (!rt->isVoidTy())
       lo = addResult(rt);
+    if (!pad && level >= 2 && cannotUnwind(c))
+      action = CallQuiet;
     Id raw =
         sg_call(h, fn ? sym(fn) : none, fn ? none : val(c.getCalledOperand()),
                 action, results.size(), results.data(), values.size(),
@@ -1566,18 +1454,18 @@ struct Import {
       };
       result = word(0, lo);
       high[&c] = word(1, hi);
-    } else if (handler && rt->isIntegerTy(128))
+    } else if (pad && rt->isIntegerTy(128))
       result = emit(OP_PAIR, T_I128, raw, get(hi));
     else if (!rt->isVoidTy())
       result = rt->isIntegerTy() && !rt->isIntegerTy(128)
                    ? norm(get(lo), bits(rt))
                    : get(lo);
-    if (handler) {
-      Id next = invoke ? blocks.at(invoke->getNormalDest()) : sg_block(h);
-      sg_varwrite(h, handler->exception, current, raw);
-      sg_ifbr(h, get(1), next, handler->block);
-      if (!invoke)
-        position(next);
+    if (pad) {
+      // Above O1 the optimizer may replace the call by what it calls, and
+      // the exception then is not where the result is.
+      sg_varwrite(h, exceptionVars.at(pad), current,
+                  level >= 2 ? emit(OP_CAUGHT, T_I64, raw) : raw);
+      sg_ifbr(h, get(1), blocks.at(invoke->getNormalDest()), blocks.at(pad));
     } else if (plain)
       sg_branch(h, blocks.at(plain->getNormalDest()));
     return result;
@@ -2382,19 +2270,12 @@ struct Import {
         }
       }
       Id exception = a(), flag = 0;
-      sg_call(h, resume, none, 0, 0, nullptr, 1, &exception, &flag);
+      sg_call(h, resume, none, level >= 2 ? CallResumes : 0, 0, nullptr, 1,
+              &exception, &flag);
       sg_trap(h);
       return none;
     }
     case Instruction::Ret: {
-      if (enclosing) {
-        if (enclosing->lo != none)
-          sg_varwrite(h, enclosing->lo, current, a());
-        if (enclosing->hi != none)
-          sg_varwrite(h, enclosing->hi, current, upper(i.getOperand(0)));
-        sg_branch(h, enclosing->join);
-        return none;
-      }
       if (i.getNumOperands() == 0)
         sg_ret(h, none);
       else if (resultPair(source()))
@@ -2476,10 +2357,7 @@ struct Import {
         exceptionVars[b] = sg_variable(h, T_I64);
       }
     }
-    if (enclosing)
-      sg_branch(h, blocks.at(&fn.getEntryBlock()));
-    // A call carrying the outer cleanup may split an LLVM block. PHIs
-    // need the final CIR predecessor, whereas branches use its entry.
+    // The blocks that go on to their successors, as PHIs know them.
     DenseMap<const BasicBlock *, Id> exits;
     SmallVector<std::pair<PHINode *, Lanes>> phis;
     for (auto *b : order) {
@@ -2501,7 +2379,7 @@ struct Import {
       for (auto &i : *b) {
         ++ninst;
         if (debug)
-          sg_set_location(h, reinterpret_cast<uintptr_t>(location(i)));
+          sg_set_location(h, reinterpret_cast<uintptr_t>(i.getDebugLoc().get()));
         if (auto *call = dyn_cast<IntrinsicInst>(&i);
             call && call->getIntrinsicID() == Intrinsic::trap) {
           // Rust can leave ordinary code after a noreturn intrinsic. The
@@ -2611,12 +2489,9 @@ struct Import {
       va = sg_vaarea(h);
     exceptionVars.clear();
     plainInvokes.clear();
-    expanded = 0;
     body(fn, personalityId);
     ++nfun;
-    // Inlining a body with Rust landing pads would require merging its
-    // exception regions into the caller. Keep that function's own frame.
-    bool never = !exceptionVars.empty() || fn.isVarArg() ||
+    bool never = fn.isVarArg() ||
                  fn.hasFnAttribute(Attribute::NoInline) ||
                  fn.hasFnAttribute(Attribute::OptimizeNone);
     for (auto *user : fn.users())

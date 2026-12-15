@@ -13,7 +13,7 @@ root = Path(__file__).resolve().parents[1]
 env = {
     k: v
     for k, v in os.environ.items()
-    if not k.startswith(("SG_", "CARGO_PROFILE_", "DECLARATIVE_"))
+    if k == "SG_OUT" or not k.startswith(("SG_", "CARGO_PROFILE_", "DECLARATIVE_"))
 }
 for name in (
     "RUSTFLAGS",

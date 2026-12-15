@@ -7,7 +7,7 @@ import tempfile
 from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
-build = root.parent / "out/rustc"
+build = Path(os.environ.get("SG_OUT", root.parent / "out/rustc"))
 env = {k: v for k, v in os.environ.items() if not k.startswith(("SG_", "DECLARATIVE_"))}
 env["PATH"] = env.get("LLVM_PREFIX", "/opt/homebrew/opt/llvm") + "/bin:" + env["PATH"]
 env["SDKROOT"] = subprocess.check_output([root / "tools/sdk.sh"], text=True).strip()

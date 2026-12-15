@@ -11,10 +11,11 @@
 (import "native-backend.a64.target" :as isa)
 (import "rustc.writer" :as writer)
 (import "rustc.unwind" :as unwind)
-(defstruct FunctionInfo [(personality u32) (text i64)])
+(defstruct FunctionInfo [(text i64)])
 (defstruct Unit
   [(ta asm/Asm) (level i32) (work (ptr a64/Work)) (func cir/Func)
    (module (ptr a64/Module)) (functions (ArrayList FunctionInfo)) (debug bool)
+   (personality u32)   ; what every function with a handler names, once one has been seen
    (vis (ArrayList u8)) (out buf/Buf) (eh unwind/State)])
 (defn u :inline (Always) [(h u64)] (-> (ptr Unit)) (p/cast (ptr Unit) h))
 (defn f :inline (Always) [(h u64)] (-> (ptr cir/Func)) (field (u h) func))
@@ -26,7 +27,7 @@
                      :work (if (< level 2) (a64/work-create) (p/cast (ptr a64/Work) 0))
                      :module (if (< level 2) (p/cast (ptr a64/Module) 0)
                                  (box! (malloc-allocator) a64/Module (a64/module-create)))
-                     :functions (ArrayList::new [FunctionInfo] (malloc-allocator)) :debug false
+                     :functions (ArrayList::new [FunctionInfo] (malloc-allocator)) :debug false :personality (cir/none)
                      :vis (ArrayList::new [u8] (malloc-allocator)) :out (buf/Buf::new) :eh (unwind/state)))]
     ;; Keep the full optimizing pipeline for -Os and -Oz. At -Os only
     ;; duplicate tiny accessors. At -Oz allow single-use and explicit
@@ -37,10 +38,6 @@
         (when (> (.small settings) limit) (set! (.small settings) limit))))
     (unwind/init! (field unit ta))
     (p/cast u64 unit)))
-;;; The importer expands calls with an exceptional edge before the module
-;;; inliner runs. Both must respect the same ordinary-call size budget.
-(defn inline-limit [(h u64)] (-> i64)
-  (if (< (.level (u h)) 2) 0 (.small (.settings (.module (u h))))))
 (defn release [(h u64)] (-> void)
   (if (< (.level (u h)) 2)
       (a64/work-free! (.work (u h)))
@@ -84,6 +81,7 @@
   (cir/reset! (f h) (.name (asm/sym-at (a h) s))))
 (defn finish-function [(h u64) (s u32) (personality u32) (never i32) (always i32) (private i32) (text i64)] (-> void)
   (cir/finish! (f h))
+  (when (!= personality (cir/none)) (set! (.personality (u h)) personality))
   (if (< (.level (u h)) 2)
       (do (a64/compile-one-in! (f h) (a h) s (.level (u h)) (.debug (u h)) (.work (u h)) text)
           (unwind/record! (a h) s (field (u h) eh) personality (.unwind (.out (.work (u h))))))
@@ -92,7 +90,7 @@
       (let [saved (box! (malloc-allocator) cir/Func (zeroed cir/Func))]
         (cir/copy-finished! saved (f h))
         (a64/module-add! (.module (u h)) saved s (!= never 0) (!= always 0) (!= private 0))
-        (push! (mut (field (u h) functions)) (FunctionInfo :personality personality :text text)))))
+        (push! (mut (field (u h) functions)) (FunctionInfo :text text)))))
 
 ;;; rustc already parallelizes units. Compile one wave at a time inside
 ;;; this worker, following the actual references left after inlining.
@@ -129,7 +127,8 @@
               (let [body (elem (mut (.compiled m)) i)
                     info (get (.functions (u h)) (get (.position m) i))]
                 (a64/place-code-in! (a h) s body (.text info))
-                (unwind/record! (a h) s (field (u h) eh) (.personality info) (.unwind body))))))
+                ; A handler can come with a function put in place of a call.
+                (unwind/record! (a h) s (field (u h) eh) (.personality (u h)) (.unwind body))))))
         (free! (mut live))
         (free! (mut wave))
         (free! (mut refs))
@@ -178,7 +177,6 @@
       (set! (.imm2 (cir/val (f h) v)) action)
       (free! (mut vs)) (free! (mut fs)) (free! (mut rs)) v)))
 (export-c [create :as "sg_create"])
-(export-c [inline-limit :as "sg_inline_limit"])
 (export-c [release :as "sg_release"])
 (export-c [sym :as "sg_sym"])
 (export-c [section :as "sg_section"])
@@ -302,6 +300,16 @@
         n (len (p/load rows))]
     (p/store! count n)
     (if (= n 0) (p/cast (ptr u64) 0) (elem rows 0))))
+;;; Rows of what was put in place of calls name a pair: the place there, and
+;;; that of the call, which may be such a pair itself.
+(defn inlined-places [(h u64) (symbol u32) (count (ptr i64))] (-> (ptr u64))
+  (if (< (.level (u h)) 2)
+      (do (p/store! count 0) (p/cast (ptr u64) 0))
+      (let [pairs (field (elem (mut (.compiled (.module (u h)))) (cast i64 symbol)) inlined)
+            n (len (p/load pairs))]
+        (p/store! count (/ n 2))
+        (if (= n 0) (p/cast (ptr u64) 0) (elem pairs 0)))))
+(export-c [inlined-places :as "sg_inlined_places"])
 (defn debug-section [(h u64) (name (ptr i8)) (data (ptr u8)) (n i64)] (-> i64)
   (let [sect (len (.sects (a h)))]
     (push! (mut (.sects (a h))) (asm/mk-section "__DWARF" (str/from-cstr name) 0 (: 0x02000000 u32)))

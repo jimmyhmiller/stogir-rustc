@@ -88,6 +88,8 @@ def main():
     args = parser.parse_args()
     extra = dict(e.split("=", 1) for e in args.env)
     rows = []
+    backend = environment()[2]
+    print(f"Backend {BUILD}: {backend[:12]}")
     print(f"{'program':20} {'insts':>7} {'cycles':>7} {'cpu':>7} {'size':>6}   stock → stogir (ms cpu)")
     for app in args.apps:
         for profile in args.profiles:
@@ -119,7 +121,7 @@ def main():
             size = {arm: path.stat().st_size for arm, path in arms.items()}
             ratio = {k: best["stogir"][k] / max(best["stock"][k], 1e-9) for k in ("insts", "cycles", "cpu")}
             ratio["size"] = size["stogir"] / size["stock"]
-            rows.append({"app": app, "profile": profile, **{f"{a}_{k}": v for a, b in best.items() for k, v in b.items()}, **ratio})
+            rows.append({"app": app, "profile": profile, "backend": backend, **{f"{a}_{k}": v for a, b in best.items() for k, v in b.items()}, **ratio})
             print(
                 f"{app + ' ' + profile:20} {ratio['insts']:7.3f} {ratio['cycles']:7.3f} {ratio['cpu']:7.3f} {ratio['size']:6.2f}"
                 f"   {best['stock']['cpu'] * 1000:.0f} → {best['stogir']['cpu'] * 1000:.0f}",

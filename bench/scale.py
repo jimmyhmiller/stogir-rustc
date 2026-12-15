@@ -18,7 +18,7 @@ from scale_phases import binary_sizes, summarize
 
 ROOT = Path(__file__).resolve().parents[1]
 BENCH = ROOT / "bench"
-BUILD = ROOT.parent / "out" / "rustc"
+BUILD = Path(os.environ.get("SG_OUT", ROOT.parent / "out/rustc")).resolve()
 CHANNEL = "nightly-2026-08-20"
 TARGET = "aarch64-apple-darwin"
 NEXT = "2b87c1306e8b275e20b2325361c85e266a23c5a4"
@@ -29,7 +29,7 @@ def environment():
     env = {
         k: v
         for k, v in os.environ.items()
-        if not k.startswith(("SG_", "CARGO_PROFILE_", "DECLARATIVE_", "CARGO_BUILD_"))
+        if (k == "SG_OUT" or not k.startswith(("SG_", "CARGO_PROFILE_", "DECLARATIVE_", "CARGO_BUILD_")))
         and k
         not in {
             "RUSTFLAGS",
