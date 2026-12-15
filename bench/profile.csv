@@ -1,0 +1,9 @@
+crate,version,opt_level,objects,rustc_cpu_ms,llvm_emit_cpu_ms,llvm_emit_pct
+brotli_decompressor,5.0.0,3,3,2496.684,878.026,35.17
+check_brotli,0.1.0,3,2,185.458,6.901,3.72
+alloc_no_stdlib,2.0.4,3,1,52.562,1.224,2.33
+alloc_stdlib,0.2.4,3,1,49.769,1.041,2.09
+brotli_decompressor,5.0.0,2,3,2744.258,921.854,33.59
+check_brotli,0.1.0,2,2,190.639,9.338,4.9
+alloc_stdlib,0.2.4,2,1,60.358,1.156,1.91
+alloc_no_stdlib,2.0.4,2,1,67.451,1.126,1.67

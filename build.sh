@@ -22,7 +22,7 @@ case "${1:-all}" in
     *) echo "usage: $0 [all|backend|import|rustc|link]" >&2; exit 2;;
 esac
 if [[ ${1:-all} == all || ${1:-all} == backend ]]; then
-    (cd "$root/../adapter/rustc"; coil build bridge.coil --lib --release --emit-header "$build/bridge.h" -o "$build/libbridge.a")
+    (cd "$root/../adapter/rustc"; "${COIL:-coil}" build bridge.coil --lib --release --emit-header "$build/bridge.h" -o "$build/libbridge.a")
 fi
 if [[ ${1:-all} != link && ${1:-all} != rustc ]]; then
     python3 "$root/tools/opnames.py"

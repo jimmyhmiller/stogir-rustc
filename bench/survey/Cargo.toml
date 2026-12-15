@@ -1,0 +1,27 @@
+[package]
+name = "probe-emit"
+edition = "2021"
+version = "0.1.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+ttf-parser = "=0.25.1"
+libm = "=0.2.16"
+memchr = "=2.8.4"
+rustc-demangle = "=0.1.28"
+weezl = "=0.1.12"
+ryu = "=1.0.23"
+unicode-segmentation = "=1.14.0"
+unicode-normalization = "=0.1.26"
+encoding_rs = "=0.8.44"
+glam = "=0.30.10"
+lz4_flex = "=0.14.0"
+regex-lite = "=0.1.9"
+aho-corasick = "=1.1.5"
+brotli-decompressor = "=5.0.0"
+zune-jpeg = "=0.5.15"
+regex-syntax = "=0.8.12"
+base64 = "=0.22.1"
+jpeg-decoder = { version = "=0.3.2", default-features = false }
