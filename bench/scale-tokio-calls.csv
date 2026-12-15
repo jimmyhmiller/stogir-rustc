@@ -1,0 +1,17 @@
+profile,case,bytes,weak_u8_calls,strong_u8_calls
+debug,stock,3264296,3,4
+debug,stogir,3726952,3,4
+debug,app,3415192,3,4
+debug,deps,3575640,3,4
+debug,one-stock,3214728,3,4
+debug,one-stogir,3652104,3,4
+debug,larger-stogir,3727784,3,4
+debug,one-larger-stogir,3652184,3,4
+release,stock,909200,0,0
+release,stogir,1313520,63,71
+release,app,1066424,8,8
+release,deps,1292872,55,63
+release,one-stock,800176,0,0
+release,one-stogir,1150096,69,125
+release,larger-stogir,1288944,26,38
+release,one-larger-stogir,1159792,35,89

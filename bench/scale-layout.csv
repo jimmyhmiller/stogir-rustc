@@ -1,0 +1,7 @@
+package,profile,kind,files,bytes,text_bytes,eh_frame_bytes,compact_unwind_bytes,unwind_info_bytes,linkedit_bytes,symbols,string_bytes
+turbopack-cli,release-off,host,34,2865544,582992,158600,91264,,,15587,874432
+turbopack-cli,release-off,target,20,56944144,18892592,4326544,2478432,,,145529,18545096
+turbopack-cli,release-off,executable,1,139985296,52437244,11089212,,1749820,63635456,254598,45615616
+turbopack-cli,release-off-z,host,34,3236256,601564,184432,138272,,,17056,1095824
+turbopack-cli,release-off-z,target,20,65063352,18271356,5323248,3419648,,,175015,23878344
+turbopack-cli,release-off-z,executable,1,148234128,52780220,12019392,,1861608,70434816,280932,50836448

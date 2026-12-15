@@ -2,10 +2,12 @@
 
 This experimental backend lets Cargo build Rust packages with Stogir on
 `aarch64-apple-darwin`. Both Cargo's default dev profile with debug symbols
-and the release profile can run without any LLVM optimization or object
-generation for the compiled target crates.
+and the release profile can run without LLVM optimization or object
+generation for the Rust crates Cargo builds, including host tools.
 
 [Debug and release measurements, including the Brotli breakdown](bench/BROTLI.md)
+
+[Tokio and Turbopack builds, source edits and program runtimes](bench/SCALE.md)
 
 ## Build and run
 
@@ -28,6 +30,8 @@ rustup toolchain install nightly-2026-08-20 --component rustc-dev --component ru
 ./rustc/build.sh
 SG_ONLY=1 ./rustc/cargo-stogir run --locked --manifest-path rustc/examples/brotli/Cargo.toml
 SG_ONLY=1 ./rustc/cargo-stogir run --release --locked --manifest-path rustc/examples/brotli/Cargo.toml
+SG_ONLY=1 SG_HOST=1 ./rustc/cargo-stogir run --locked --manifest-path rustc/examples/tokio/Cargo.toml
+SG_ONLY=1 SG_HOST=1 ./rustc/cargo-stogir run --release --locked --manifest-path rustc/examples/tokio/Cargo.toml
 SG_ONLY=1 ./rustc/cargo-stogir test --locked --manifest-path rustc/examples/rustc-unwind/Cargo.toml
 SG_ONLY=1 ./rustc/cargo-stogir test --release --locked --manifest-path rustc/examples/rustc-unwind/Cargo.toml
 ```
@@ -37,8 +41,14 @@ directory with the usual Cargo arguments. For example, from this checkout
 you can run the following against a specific manifest.
 
 ```sh
-SG_REPORT=1 ./rustc/cargo-stogir build --release --manifest-path /path/to/Cargo.toml
+SG_ONLY=1 SG_HOST=1 ./rustc/cargo-stogir build --manifest-path /path/to/Cargo.toml
+SG_ONLY=1 SG_HOST=1 ./rustc/cargo-stogir build --release --manifest-path /path/to/Cargo.toml
 ```
+
+For a workspace that requests LLVM LTO explicitly, set
+`CARGO_PROFILE_RELEASE_LTO=off` on the release command to run a non-LTO
+experiment. Strict mode rejects explicit LLVM LTO. Leave package-level
+`opt-level = "s"` and `opt-level = "z"` settings in place.
 
 You can also select the [codegen backend](https://doc.rust-lang.org/unstable-book/compiler-flags/codegen-backend.html)
 for a single compiler invocation.
@@ -72,7 +82,7 @@ caching and rustc invokes the usual linker.
   The [DWARF writer](dwarf.cpp) uses Rust's source metadata and Stogir's
   instruction offsets, frame layout and variable locations. It emits
   source lines, types, lexical and inlined scopes, globals and locals.
-* At levels 2 and 3 the [adapter](../adapter/rustc/bridge.coil) passes a
+* At levels 2, 3, `s` and `z` the [adapter](../adapter/rustc/bridge.coil) passes a
   whole codegen unit to Stogir's module inliner. After inlining, it follows
   references to compile the reachable private functions. The [optimizing
   graph pipeline](../backend/plans.pipeline) handles simplification,
@@ -80,7 +90,12 @@ caching and rustc invokes the usual linker.
   selection and register allocation. It cannot inline across codegen units.
   The importer also handles a Rust-specific case where a helper's calls
   need to unwind to the caller's cleanup. A callee with its own live
-  landing pads keeps its frame.
+  landing pads keeps its frame. At `s`, ordinary inlining is limited to
+  tiny functions. At `z`, only explicit inline requests and eligible
+  single-use functions can exceed a zero instruction budget. Both use
+  the optimizing graph pipeline. Optimized builds support
+  `-Cdebuginfo=line-tables-only` and record the addresses of surviving
+  functions after inlining.
 
 The [adapter](../adapter/rustc/) emits compact unwind entries for frameless
 functions, DWARF frame records for stack frames, and exception tables for
@@ -91,21 +106,33 @@ The Mach-O writer uses the [Darwin linker-private prefix](https://github.com/llv
 for LLVM private definitions. This lets the linker discard their names
 while keeping the data they reference.
 
-The launcher configures the Apple silicon target. Host build scripts and
-procedural macros use the standard host backend. Prebuilt libraries such
-as `std` stay as supplied by rustup. Native standalone bitcode and IR
+Naturally aligned atomic operations on 1, 2, 4 and 8 bytes use Arm64
+acquire/release instructions. Compare-and-exchange returns both the
+previous value and a success flag. The adapter also emits Darwin
+thread-local initialization data and descriptors. It calls the descriptor's
+resolver on each thread-local address request. Regular custom data
+sections, linker retention and section boundary symbols support the
+distributed registration tables used by Turbopack.
+
+The launcher configures the Apple silicon target. Set `SG_HOST=1` to also
+route build scripts, procedural macros and their Rust dependencies through
+the selected backend. This uses Cargo's separate host flag configuration.
+Prebuilt libraries such as `std` stay as supplied by rustup. Native C and
+assembly build steps still use their own tools. Standalone bitcode and IR
 outputs contain rustc's original IR. This is an experimental subset of
 LLVM IR. An unsupported unit can still use the per-module LLVM optimizer
 and writer on its original IR. A declined unit does not enable ThinLTO
-for the other units. Explicit LTO, assembly, profiling, size optimization
-(`s` and `z`) and source debug info at levels 2 and 3 use the LLVM
-pipeline for the session. Embedded bitcode, some debug expressions, TLS,
+for the other units. Explicit LLVM LTO, assembly output, profiling, and
+optimized debug modes beyond line tables require LLVM for the session.
+Embedded bitcode, some debug expressions, direct
+TLS references outside `llvm.threadlocal.address`, unsupported section types,
 non-Rust exception personalities, and some calling conventions, vector
 instructions, intrinsics and inline assembly also require fallback.
 
 | Environment variable | Effect |
 | --- | --- |
-| `SG_ONLY=1` | Reject LLVM optimization and object fallback in target crates. |
+| `SG_ONLY=1` | Fail any plugin compilation that would require LLVM optimization or object fallback. |
+| `SG_HOST=1` | Use the selected backend for Cargo host code too. Without this flag Cargo uses stock rustc for host code. |
 | `SG_FORCE_LLVM=1` | Run the original LLVM pipeline, including its usual optimization and ThinLTO policy, through the same plugin. |
 | `SG_REPORT=1` | Print per-unit import, machine code and object times, or the reason for declining. |
 | `SG_LOG=/absolute/path.tsv` | Append emitter, object path, Stogir attempt time in ms, bytes, IR instruction count, optimization level and reason. |
@@ -116,8 +143,9 @@ Unset a mode variable to turn it off. The launcher keeps distinct backend
 paths for each build and mode so Cargo sees a changed flag on a switch.
 An unchanged cached build may produce no trace. To measure coverage, use
 a fresh `CARGO_TARGET_DIR` and an empty log. The tests compare the log to
-actual saved target objects and final bitcode, catching unaccounted units
-as well as reported fallbacks. Counts exclude host and prebuilt code.
+actual saved objects and final bitcode, catching unaccounted units
+as well as reported fallbacks. The scale audit checks both host and target
+objects. The earlier target-only tests exclude host and prebuilt code.
 
 ## Find a workload with expensive object generation
 
@@ -148,7 +176,7 @@ command. The example itself uses a checked-in stream generated from
 local test records by [generate.py](examples/brotli/generate.py).
 
 ```sh
-for app in cargo-demo rustc-unwind brotli corpus regex; do
+for app in cargo-demo rustc-unwind brotli corpus regex tokio; do
     cargo +nightly-2026-08-20 fetch --locked --manifest-path "rustc/examples/$app/Cargo.toml"
 done
 python3 rustc/test/rustc.py --strict --out out/rustc-tests.json
@@ -179,6 +207,14 @@ They compare stock and strict dev and release results at levels
 the function argument, a structure, a scalar and the caller. Separate tests compare
 28 Brotli streams, short buffers, truncated input, 50,006 floating-point
 serialization cases, 3,077 regex cases, caller flags and Cargo cache isolation.
+The [scale regression test](test/scale.rs) compares levels 0, 1, 2, 3,
+`s` and `z` against stock rustc. It exercises contended atomics,
+thread isolation and destruction, linker registrations, wide switches,
+checked arithmetic and floating-point conversions. The
+[Arm64 checks](test/arm64.rs) cover startup functions, CRC instructions,
+vector arithmetic, volatile 128-bit memory accesses, and specific inline
+assembly forms. The suite verifies the DWARF at all six levels and runs
+the full-featured Tokio example with strict host and target coverage.
 
 Benchmarks run both profiles by default. Use `--level 2` on the Cargo or
 decoder benchmark to change just the release optimization level. The

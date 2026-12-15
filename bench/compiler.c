@@ -1,5 +1,5 @@
 // Cargo RUSTC_WRAPPER for the phase benchmark. Keep the jobserver descriptors
-// open and take a separate wait4 CPU reading for each target rustc process.
+// open and take a separate wait4 CPU reading for each rustc process.
 #include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
@@ -39,13 +39,13 @@ int main(int argc, char **argv) {
     if (!strncmp(argv[i], "--print", 7))
       probe = 1;
   }
-  if (!name || !target || probe) {
+  if (!name || (!target && !getenv("SG_TRACE_HOST")) || probe) {
     execvp(argv[1], argv + 1);
     fail("execvp rustc");
   }
   char path[PATH_MAX];
-  int len = snprintf(path, sizeof(path), "%s/%d.tsv", getenv("SG_PHASE_DIR"),
-                     (int)getpid());
+  int len = snprintf(path, sizeof(path), "%s/%s%d.tsv", getenv("SG_PHASE_DIR"),
+                     target ? "" : "host-", (int)getpid());
   if (len < 0 || (size_t)len >= sizeof(path))
     return 2;
   if (setenv("SG_PHASES", path, 1))
@@ -63,16 +63,18 @@ int main(int argc, char **argv) {
     if (errno != EINTR)
       fail("wait4 rustc");
   uint64_t end = wall();
-  if (!WIFEXITED(status) || WEXITSTATUS(status))
-    return WIFEXITED(status) ? WEXITSTATUS(status) : 1;
+  // Some build scripts intentionally test a compiler feature with a
+  // compilation that can fail. Keep its CPU and exit status in the trace.
+  int result = WIFEXITED(status) ? WEXITSTATUS(status) : 1;
   uint64_t cpu = ((uint64_t)(r.ru_utime.tv_sec + r.ru_stime.tv_sec) * 1000000 +
                   r.ru_utime.tv_usec + r.ru_stime.tv_usec) *
                  1000;
   FILE *out = fopen(path, "a");
   if (!out ||
-      fprintf(out, "compiler\t%d\t%s\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\n",
-              (int)pid, name, begin, end, cpu) < 0 ||
+      fprintf(out, "%s\t%d\t%s\t%" PRIu64 "\t%" PRIu64 "\t%" PRIu64 "\n",
+              result ? "failed" : "compiler", (int)pid, name, begin, end,
+              cpu) < 0 ||
       fclose(out))
     fail("writing rustc totals");
-  return 0;
+  return result;
 }
