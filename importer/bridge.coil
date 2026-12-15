@@ -61,6 +61,9 @@
     (push! (mut (field (u h) vis)) (: 0 u8)))
   (push! (mut (field (u h) vis)) vis)
   (asm/sym-add-undef! (a h) (str/from-cstr name) binding))
+;;; What rustc promised of a function's parameters: see a64/module-promises!.
+(defn promises [(h u64) (s u32) (sole u64) (unwritten u64) (lets-go u64)] (-> void)
+  (when (>= (.level (u h)) 2) (a64/module-promises! (.module (u h)) s sole unwritten lets-go)))
 (defn section [(h u64) (segment (ptr i8)) (name (ptr i8)) (flags u32)] (-> i64)
   (let [id (len (.sects (a h)))]
     (push! (mut (.sects (a h)))
@@ -198,6 +201,7 @@
 (export-c [block :as "sg_block"])
 (export-c [position :as "sg_position"])
 (export-c [arg :as "sg_arg"])
+(export-c [promises :as "sg_promises"])
 (export-c [vaarea :as "sg_vaarea"])
 (export-c [addr :as "sg_addr"])
 (export-c [slot :as "sg_slot"])

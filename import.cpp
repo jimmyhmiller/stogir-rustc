@@ -363,6 +363,34 @@ struct Import {
     globals[&g] =
         sg_sym(h, saveName(name), g.hasLocalLinkage() ? 0 : 1, visibility);
   }
+  // What rustc promises of a function's pointer parameters. A reference is the
+  // only way to its memory while the function runs, if anything changes that
+  // (noalias); a shared one to what has no cell in it is never written through
+  // either, so nothing changes it at all. And a callee may be known to keep
+  // nothing that can be written through once it has returned.
+  void promises(const Function &fn) {
+    uint64_t sole = 0, unwritten = 0, letsGo = 0;
+    unsigned at = 0;
+    for (auto &a : fn.args()) {
+      if (at >= 64)
+        break;
+      uint64_t bit = uint64_t(1) << at;
+      at += pairTy(a.getType()) ? 2 : 1;
+      if (!a.getType()->isPointerTy())
+        continue;
+      if (a.hasNoAliasAttr()) {
+        sole |= bit;
+        if (a.onlyReadsMemory())
+          unwritten |= bit;
+      }
+      auto info = fn.getAttributes().getParamAttrs(a.getArgNo()).getCaptureInfo();
+      if (!capturesFullProvenance(info.getOtherComponents()) &&
+          !capturesFullProvenance(info.getRetComponents()))
+        letsGo |= bit;
+    }
+    if (sole || letsGo)
+      sg_promises(h, sym(&fn), sole, unwritten, letsGo);
+  }
   Id sym(const GlobalValue *g) {
     auto it = globals.find(g);
     if (it == globals.end())
@@ -2585,8 +2613,10 @@ struct Import {
         for (auto *u : fn.users())
           if (auto *call = dyn_cast<IntrinsicInst>(u))
             trapped.insert(call->getParent());
-      } else if (!fn.isIntrinsic())
+      } else if (!fn.isIntrinsic()) {
         declare(fn);
+        promises(fn);
+      }
     for (auto &g : m.globals())
       declare(g);
     for (auto &alias : m.aliases()) {

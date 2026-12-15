@@ -383,6 +383,7 @@ with tempfile.TemporaryDirectory(prefix="rustc-test-", dir=build) as path:
         "compiler": execute(["rustc", channel, "-Vv"], base).splitlines(),
         "rustc": check_rustc(tmp, "examples/demo.rs"),
         "unwinding": check_rustc(tmp, "test/unwinding.rs"),
+        "references": check_rustc(tmp, "test/references.rs"),
         "frames": check_frames(tmp),
         "scale": check_scale(tmp),
     }
