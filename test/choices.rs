@@ -1,6 +1,7 @@
 //! Comparisons, choices, constants and products in the shapes that have
 //! instructions of their own, and loops that say which case comes next: what
 //! each gives for values at and beside every edge.
+use std::cmp::Ordering;
 use std::hint::black_box;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
@@ -53,6 +54,7 @@ shapes! {
     all_or_none_narrow(a, b) (if a < b { u32::MAX } else { 0 }) as u64;
     none_or_one(a, b) if a > 2 && b > 2 { 0 } else { a };
     order(a, b) a.cmp(&b) as i8 as u64 ^ ((a as i32).cmp(&(b as i32)) as i8 as u64) << 3;
+    order_asked(a, b) { let c = a.cmp(&b); (c != Ordering::Less) as u64 + 2 * (c == Ordering::Less) as u64 + 4 * (c != Ordering::Greater) as u64 + 8 * (c == Ordering::Greater) as u64 + 16 * (c != Ordering::Equal) as u64 };
     beyond(a, b) a.checked_add(b).unwrap_or(77) ^ a.saturating_sub(b) ^ (a as i64).saturating_add(b as i64) as u64;
     product_beyond(a, b) a.checked_mul(b).unwrap_or(5) ^ (a as i32).checked_mul(b as i32).unwrap_or(6) as u64;
     // Constants of each kind.
