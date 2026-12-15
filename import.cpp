@@ -353,7 +353,16 @@ struct Import {
     if (op < Instruction::Add || op > Instruction::Xor ||
         !table[op - Instruction::Add])
       unsupported("integer op", &b);
-    auto x = val(b.getOperand(0)), y = val(b.getOperand(1));
+    auto x = val(b.getOperand(0));
+    auto *rhs = b.getOperand(1);
+    // The low w bits of a sum or difference are independent of the high
+    // bits of the operands. Preserve negative immediates so i32 addition
+    // by -1 can select a subtract even when a store removes the final mask.
+    auto *constant = dyn_cast<ConstantInt>(rhs);
+    Id y = constant && constant->getBitWidth() < 64 &&
+                   (op == Instruction::Add || op == Instruction::Sub)
+               ? icon(constant->getSExtValue())
+               : val(rhs);
     if (b.getType()->isIntegerTy(128)) {
       if (b.isShift())
         y = emit(OP_LO, T_I64, y);
@@ -471,11 +480,22 @@ struct Import {
     auto *fn = dyn_cast<Function>(c.getCalledOperand());
     if (c.isInlineAsm()) {
       auto *ia = cast<InlineAsm>(c.getCalledOperand());
-      if (ia->getAsmString().empty() &&
-          ia->getConstraintString() == "~{memory}" && c.arg_empty() &&
-          c.getType()->isVoidTy() && !c.hasOperandBundles())
-        return emit(OP_FENCE, T_VOID); // Conservative full barrier for the
-                                       // empty compiler memory barrier.
+      if (ia->getAsmString().empty() && ia->hasSideEffects() &&
+          c.getType()->isVoidTy() && !c.hasOperandBundles()) {
+        if (ia->getConstraintString() == "~{memory}" && c.arg_empty())
+          return emit(OP_ORDER, T_VOID);
+        // Rust's black_box passes the address of a temporary as the one
+        // register input to an empty assembly template. Keep that value
+        // live at the barrier and invalidate memory forwarding across it.
+        if (ia->getConstraintString() == "r,~{memory}" && c.arg_size() == 1) {
+          auto *input = c.getArgOperand(0);
+          if (input->getType()->isPointerTy() &&
+              !input->getType()->getPointerAddressSpace()) {
+            emit(OP_OBSERVE, T_I64, val(input));
+            return emit(OP_ORDER, T_VOID);
+          }
+        }
+      }
       if (tiedBarrier(c)) {
         emit(OP_FENCE, T_VOID);
         return val(c.getArgOperand(0));
@@ -653,6 +673,18 @@ struct Import {
         int op = id == Intrinsic::memcpy   ? OP_MEMCPYV
                  : id == Intrinsic::memset ? OP_MEMSETV
                                            : OP_MEMMOVEV;
+        // A variable-length copy already calls libc. Expose tail candidates
+        // as normal calls so the backend can check the return path and frame
+        // escapes before replacing a call and return by a sibling branch.
+        // Keep fixed lengths available for inline copies.
+        if (c.isTailCall() && !isa<ConstantInt>(c.getArgOperand(2)) &&
+            c.getArgOperand(2)->getType()->isIntegerTy(64)) {
+          Id values[] = {arg(0), arg(1), arg(2)};
+          Id flags[] = {0, 0, 0};
+          sg_call(h, sg_memory_routine(h, op), none, 0, 0, nullptr, 3, values,
+                  flags);
+          return none;
+        }
         return emit(op, T_VOID, arg(0), arg(1), arg(2));
       }
       case Intrinsic::objectsize: {

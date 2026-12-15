@@ -31,6 +31,12 @@
 (defn sym [(h u64) (name (ptr i8)) (binding u8) (vis u8)] (-> u32)
   (push! (mut (field (u h) vis)) vis)
   (asm/sym-add-undef! (a h) (str/from-cstr name) binding))
+(defn memory-routine [(h u64) (code i64)] (-> u32)
+  (asm/runtime-sym! (a h)
+    (cond (= code op/OP-MEMCPYV) "memcpy"
+          (= code op/OP-MEMMOVEV) "memmove"
+          (= code op/OP-MEMSETV) "memset"
+          :else (panic "invalid memory intrinsic {}" code))))
 (defn data [(h u64) (s u32) (sect i64) (b (ptr u8)) (n i64) (align i64)] (-> i64)
   (let [off (if (= sect asm/SEC-BSS) (asm/bss-reserve! (a h) n align) (asm/sect-append! (a h) sect b n align))]
     (asm/sym-def! (a h) s sect off n) off))
@@ -88,6 +94,7 @@
 (export-c [create :as "sg_create"])
 (export-c [release :as "sg_release"])
 (export-c [sym :as "sg_sym"])
+(export-c [memory-routine :as "sg_memory_routine"])
 (export-c [data :as "sg_data"])
 (export-c [reloc :as "sg_reloc"])
 (export-c [begin :as "sg_begin"])

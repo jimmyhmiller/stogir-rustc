@@ -4,6 +4,7 @@ import argparse
 import collections
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -82,6 +83,30 @@ def check_rustc(tmp):
     return results
 
 
+def check_instructions(objects):
+    asm = execute(["llvm-objdump", "--no-show-raw-insn", "-dr", *objects], base)
+
+    def body(name):
+        block = re.search(rf"(?m)^[0-9a-f]+ <\w+{name}>:\n([^\n]+\n)+", asm)
+        if not block:
+            raise SystemExit(f"Missing generated function {name}")
+        return block.group()
+
+    if not re.search(r"\bsub\s+[wx]\d+, [wx]\d+, #0x7\b", body("subtract_word")):
+        raise SystemExit("Expected an immediate decrement of a stored u32")
+    # The call target is named by the relocation immediately after the
+    # branch. Inspect the opcode too. Both B and BL use BRANCH26.
+    for function, target_name, opcode in (
+        ("copy_bytes", "memcpy", "b"),
+        ("move_bytes", "memmove", "b"),
+        ("fill_bytes", "memset", "b"),
+        ("copy_local", "memcpy", "bl"),
+    ):
+        branch = rf":\s+{opcode}\s+[^\n]+\n\s*[0-9a-f]+:\s+ARM64_RELOC_BRANCH26\s+_{target_name}\b"
+        if not re.search(branch, body(function)):
+            raise SystemExit(f"Expected {opcode} to {target_name} in {function}")
+
+
 def check_frames(tmp):
     results = {}
     for level in ("0", "1", "2", "3"):
@@ -132,6 +157,7 @@ def check_frames(tmp):
             base,
         )
         if level == "3":
+            check_instructions(objects)
             # Confirm that this nightly still generates the packed accesses
             # and a private, live constant tested by the mixed caller.
             ir = "".join(

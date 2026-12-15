@@ -65,6 +65,31 @@ fn packed<const N: usize>(read: fn(&[u8; N]) -> [u8; N], write: fn(&mut [u8; N],
 
 fn main() {
     assert_eq!(frames::private_literal(), b"linked private data");
+    assert_eq!(frames::observed(b"observed"), 8);
+    for x in [0u32, 1, 6, 7, 8, 255, 32768, 0x8000_0000, u32::MAX] {
+        let mut y = x;
+        frames::subtract_word(&mut y);
+        assert_eq!(y, x.wrapping_sub(7));
+        let value = frames::add_narrow(x as u8, x as u16, x);
+        assert_eq!(value as u8, (x as u8).wrapping_sub(1));
+        assert_eq!((value >> 8) as u16, (x as u16).wrapping_sub(32768));
+        assert_eq!(value >> 24, u64::from(x.wrapping_sub(0x8000_0001)));
+    }
+    let src: [u8; 257] = std::array::from_fn(|i| (i * 29) as u8);
+    for n in [0, 1, 7, 16, 37, 256, 257] {
+        let mut dst = [0x55; 258];
+        frames::copy_bytes(&mut dst[..n], &src[..n]);
+        assert_eq!(&dst[..n], &src[..n]);
+        let start = n / 3;
+        frames::move_bytes(&mut dst[..n], start);
+        assert_eq!(&dst[..n - start], &src[start..n]);
+        assert_eq!(&dst[n - start..n], &src[n - start..n]);
+        frames::fill_bytes(&mut dst[..n], 0x97);
+        assert!(dst[..n].iter().all(|&b| b == 0x97));
+        frames::copy_local(&mut dst[..n], 0xec);
+        assert!(dst[..n].iter().all(|&b| b == 0xec));
+        assert!(dst[n..].iter().all(|&b| b == 0x55));
+    }
     packed(frames::read3, frames::write3);
     packed(frames::read5, frames::write5);
     packed(frames::read6, frames::write6);
