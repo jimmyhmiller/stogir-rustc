@@ -36,6 +36,7 @@
       (let [settings (field (.module unit) settings)
             limit (if (= size 1) 12 0)]
         (when (> (.small settings) limit) (set! (.small settings) limit))))
+    (when (> level 1) (set! (.exact-floats (.settings (.module unit))) true))
     (unwind/init! (field unit ta))
     (p/cast u64 unit)))
 (defn release [(h u64)] (-> void)
