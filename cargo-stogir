@@ -1,0 +1,43 @@
+#!/bin/bash
+# Use the installed nightly and this checkout's plugin for one Cargo command.
+set -euo pipefail
+source "$(dirname "$0")/env.sh"
+mode=rustc
+if [[ -n ${SG_ONLY+x} && -n ${SG_FORCE_LLVM+x} ]]; then
+    echo "Choose either SG_ONLY or SG_FORCE_LLVM" >&2
+    exit 2
+elif [[ -n ${SG_ONLY+x} ]]; then
+    mode=strict
+elif [[ -n ${SG_FORCE_LLVM+x} ]]; then
+    mode=llvm
+fi
+config="$build/$mode.toml"
+if [[ ! -f $config || ! -f $build/paths ]]; then
+    echo "Build the backend with $root/build.sh first" >&2
+    exit 1
+fi
+{
+    IFS= read -r sys
+    IFS= read -r directory
+    IFS= read -r SDKROOT
+} < "$build/paths"
+export SDKROOT
+if [[ ! -x $sys/bin/rustc || ! -x $sys/bin/cargo ]]; then
+    echo "Missing $toolchain at $sys. Rebuild with $root/build.sh" >&2
+    exit 1
+fi
+export RUSTC="$sys/bin/rustc" RUSTDOC="$sys/bin/rustdoc"
+# Both environment forms take priority over target.*.rustflags in a config.
+# Preserve the caller's flags while still selecting this backend.
+if [[ -n ${CARGO_ENCODED_RUSTFLAGS+x} || -n ${RUSTFLAGS+x} ]]; then
+    backend="-Zcodegen-backend=$directory/$mode.dylib"
+    sep=$'\x1f'
+    if [[ -z ${CARGO_ENCODED_RUSTFLAGS+x} ]]; then
+        read -ra flags <<< "$RUSTFLAGS"
+        CARGO_ENCODED_RUSTFLAGS="$(IFS="$sep"; printf '%s' "${flags[*]-}")"
+    fi
+    export CARGO_ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS}${CARGO_ENCODED_RUSTFLAGS:+$sep}$backend"
+    unset RUSTFLAGS
+fi
+# rustup supplies the sysroot library path needed by rust-objcopy.
+exec rustup run "$toolchain" "$sys/bin/cargo" --config "$config" "$@"

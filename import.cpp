@@ -1,0 +1,1686 @@
+#include "bridge.h"
+#include "ops.h"
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <deque>
+#include <llvm-c/Core.h>
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/PostOrderIterator.h>
+#include <llvm/ADT/SmallVector.h>
+#include <llvm/Analysis/MemoryBuiltins.h>
+#include <llvm/IR/Constants.h>
+#include <llvm/IR/Function.h>
+#include <llvm/IR/InlineAsm.h>
+#include <llvm/IR/Instructions.h>
+#include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/Intrinsics.h>
+#include <llvm/IR/IntrinsicsAArch64.h>
+#include <llvm/IR/Module.h>
+#include <llvm/IR/Operator.h>
+#include <llvm/Support/MathExtras.h>
+#include <llvm/Support/raw_ostream.h>
+#include <stdexcept>
+#include <string>
+#include <vector>
+using namespace llvm;
+namespace {
+using Clock = std::chrono::steady_clock;
+using Id = uint32_t;
+static constexpr Id none = UINT32_MAX;
+[[noreturn]] void reject(const Twine &why) {
+  throw std::runtime_error(why.str());
+}
+[[noreturn]] void unsupported(const Twine &why, const Value *v) {
+  std::string desc;
+  raw_string_ostream os(desc);
+  os << why << ": ";
+  v->print(os);
+  reject(desc);
+}
+unsigned bits(Type *t) {
+  if (t->isPointerTy() && t->getPointerAddressSpace() == 0)
+    return 64;
+  if (t->isIntegerTy() && t->getIntegerBitWidth() <= 64)
+    return t->getIntegerBitWidth();
+  if (t->isFloatTy())
+    return 32;
+  if (t->isDoubleTy())
+    return 64;
+  std::string desc;
+  raw_string_ostream os(desc);
+  t->print(os);
+  reject(Twine("type ") + desc);
+}
+unsigned ty(Type *t) {
+  if (t->isVoidTy())
+    return T_VOID;
+  if (t->isFloatTy())
+    return T_F32;
+  if (t->isDoubleTy())
+    return T_F64;
+  if (t->isIntegerTy(128))
+    return T_I128;
+  bits(t);
+  return T_I64;
+}
+bool pairTy(Type *t) {
+  return t->isArrayTy() && t->getArrayNumElements() == 2 &&
+         t->getArrayElementType()->isIntegerTy(64);
+}
+Type *pairElement(Type *t, unsigned n) {
+  return t->isArrayTy() ? t->getArrayElementType() : t->getStructElementType(n);
+}
+bool resultPair(Type *t) {
+  if (pairTy(t))
+    return true;
+  if (auto *s = dyn_cast<StructType>(t); s && s->getNumElements() == 2) {
+    auto word = [](Type *e) {
+      return (e->isPointerTy() && e->getPointerAddressSpace() == 0) ||
+             (e->isIntegerTy() && e->getIntegerBitWidth() <= 64) ||
+             e->isFloatTy() || e->isDoubleTy();
+    };
+    return word(s->getElementType(0)) && word(s->getElementType(1));
+  }
+  return false;
+}
+unsigned abi(Type *t, bool sx) {
+  if (t->isPointerTy() || t->isFloatingPointTy() || t->isVoidTy() ||
+      t->isIntegerTy(128))
+    return 0;
+  unsigned w = bits(t);
+  // The Darwin PCS promotes byte-sized aggregates carried as i40, i48
+  // or i56 to one integer word. Mask off the padding at the use site.
+  if (w == 64 || w == 56 || w == 48 || w == 40)
+    return 0;
+  if (w == 24)
+    return 3 << 24;
+  if (w != 32 && w != 16 && w != 8 && w != 1)
+    reject("unusual integer ABI");
+  return ((w == 32 ? 3 : w == 16 ? 2 : 1) << 24) | (sx ? 0x8000 : 0);
+}
+void checkABI(AttributeList attrs, unsigned n) {
+  for (unsigned i = 0; i < n; i++)
+    for (auto k :
+         {Attribute::ByVal, Attribute::ByRef, Attribute::InAlloca,
+          Attribute::Preallocated, Attribute::Nest, Attribute::SwiftSelf,
+          Attribute::SwiftError, Attribute::SwiftAsync, Attribute::InReg})
+      if (attrs.hasParamAttr(i, k))
+        reject("special parameter ABI");
+  if (attrs.hasFnAttr(Attribute::ReturnsTwice))
+    reject("returns_twice");
+}
+struct Fixup {
+  size_t off;
+  Id target;
+  int64_t add;
+};
+struct Import {
+  const DataLayout &dl;
+  uint64_t h = sg_create();
+  int level;
+  std::deque<std::string> names;
+  DenseMap<const GlobalValue *, Id> globals;
+  DenseMap<const BasicBlock *, Id> blocks;
+  DenseMap<const Value *, Id> vals, high;
+  Id va = none;
+  Id resume = none;
+  DenseMap<const BasicBlock *, Id> exceptionVars;
+  uint64_t nfun = 0, ninst = 0;
+  double gen = 0;
+  Import(Module &m, int l) : dl(m.getDataLayout()), level(l) {}
+  ~Import() { sg_release(h); }
+  unsigned privateID = 0;
+  void declare(GlobalValue &g) {
+    if ((!g.hasLocalLinkage() && !g.hasExternalLinkage()) ||
+        g.getAddressSpace() || g.hasSection() || g.hasComdat() ||
+        (!g.hasName() && !g.hasLocalLinkage()) || g.hasProtectedVisibility())
+      reject(Twine("linkage/section: ") + g.getName());
+    StringRef name = g.getName();
+    std::string generated;
+    if (!g.hasName()) {
+      do {
+        generated = ".sg.local." + std::to_string(privateID++);
+      } while (g.getParent()->getNamedValue(generated));
+      name = generated;
+    }
+    if (name.starts_with("\1_"))
+      name = name.drop_front(2);
+    if (name.empty() || name.contains('\0') || name.starts_with("\1") ||
+        name.starts_with("llvm."))
+      reject(Twine("symbol: ") + name);
+    names.push_back(name.str());
+    // Keep LLVM private definitions distinct from internal linkage. Only
+    // the latter should survive as local names in the final symbol table.
+    uint8_t visibility = g.hasPrivateLinkage()     ? 3
+                         : g.hasHiddenVisibility() ? 2
+                                                   : 0;
+    globals[&g] = sg_sym(h, reinterpret_cast<int8_t *>(names.back().data()),
+                         g.hasLocalLinkage() ? 0 : 1, visibility);
+  }
+  Id sym(const GlobalValue *g) {
+    auto it = globals.find(g);
+    if (it == globals.end())
+      unsupported("unknown global", g);
+    return it->second;
+  }
+  std::pair<Id, uint64_t> address(const Constant *c) {
+    if (!c->getType()->isPointerTy() || c->getType()->getPointerAddressSpace())
+      unsupported("non-default pointer", c);
+    APInt offs(64, 0);
+    auto *base = c->stripAndAccumulateConstantOffsets(dl, offs, true);
+    if (auto *g = dyn_cast<GlobalValue>(base))
+      return {sym(g), offs.getZExtValue()};
+    if (isa<ConstantPointerNull>(base))
+      return {none, offs.getZExtValue()};
+    if (auto *e = dyn_cast<ConstantExpr>(base);
+        e && e->getOpcode() == Instruction::IntToPtr)
+      if (auto *i = dyn_cast<ConstantInt>(e->getOperand(0)))
+        return {none, i->getValue().zextOrTrunc(64).getZExtValue() +
+                          offs.getZExtValue()};
+    unsupported("constant pointer", c);
+  }
+  void init(Constant *c, size_t off, std::vector<uint8_t> &bytes,
+            std::vector<Fixup> &rels) {
+    Type *t = c->getType();
+    // LLVM permits a concrete refinement of undef and poison. The destination
+    // has been zero-initialized, including unspecified layout padding.
+    if (c->isNullValue() || isa<UndefValue>(c))
+      return;
+    if (t->isPointerTy()) {
+      auto [s, a] = address(c);
+      if (s != none)
+        rels.push_back({off, s, int64_t(a)});
+      else
+        memcpy(bytes.data() + off, &a, 8);
+    } else if (auto *cd = dyn_cast<ConstantDataSequential>(c)) {
+      auto raw = cd->getRawDataValues();
+      if (raw.size() != dl.getTypeStoreSize(t))
+        unsupported("packed data", c);
+      memcpy(bytes.data() + off, raw.data(), raw.size());
+    } else if (auto *s = dyn_cast<StructType>(t)) {
+      auto *layout = dl.getStructLayout(s);
+      for (unsigned i = 0; i < s->getNumElements(); ++i)
+        init(c->getAggregateElement(i), off + layout->getElementOffset(i),
+             bytes, rels);
+    } else if (auto *a = dyn_cast<ArrayType>(t)) {
+      size_t stride = dl.getTypeAllocSize(a->getElementType());
+      for (size_t i = 0; i < a->getNumElements(); ++i)
+        init(c->getAggregateElement(unsigned(i)), off + i * stride, bytes,
+             rels);
+    } else if (auto *ci = dyn_cast<ConstantInt>(c)) {
+      if (t->isIntegerTy(128))
+        memcpy(bytes.data() + off, ci->getValue().getRawData(), 16);
+      else {
+        bits(t);
+        auto x = ci->getZExtValue();
+        memcpy(bytes.data() + off, &x, dl.getTypeStoreSize(t));
+      }
+    } else if (auto *cf = dyn_cast<ConstantFP>(c)) {
+      bits(t);
+      auto x = cf->getValueAPF().bitcastToAPInt().getZExtValue();
+      memcpy(bytes.data() + off, &x, dl.getTypeStoreSize(t));
+    } else
+      unsupported("initializer", c);
+  }
+  void global(GlobalVariable &g) {
+    if (g.isThreadLocal() || g.isExternallyInitialized())
+      reject("TLS or externally initialized data");
+    if (!g.hasInitializer())
+      return;
+    auto *t = g.getValueType();
+    if (!t->isSized() || t->isScalableTy())
+      reject("non-static global size");
+    size_t size = dl.getTypeAllocSize(t);
+    if (size == 0)
+      reject("zero-sized global");
+    size_t align = g.getAlign().value_or(dl.getABITypeAlign(t)).value();
+    auto *c = g.getInitializer();
+    if (!g.isConstant() && c->isNullValue()) {
+      sg_data(h, sym(&g), 5, nullptr, size, align);
+      return;
+    }
+    std::vector<uint8_t> bytes(size);
+    std::vector<Fixup> rels;
+    init(c, 0, bytes, rels);
+    int sect = g.isConstant() ? (rels.empty() ? 1 : 4) : 3;
+    auto base = sg_data(h, sym(&g), sect, bytes.data(), size, align);
+    for (auto &r : rels)
+      sg_reloc(h, sect, base + r.off, r.target, r.add);
+  }
+  Id emit(int op, unsigned type, Id x = none, Id y = none, Id z = none,
+          int64_t imm = 0, int64_t imm2 = 0) {
+    return sg_emit(h, op, type, x, y, z, imm, imm2);
+  }
+  Id icon(uint64_t x) { return sg_literal(h, T_I64, x); }
+  Id asSigned(Id x, unsigned w) {
+    return w == 64 ? x : emit(OP_SEXT, T_I64, x, none, none, w);
+  }
+  Id norm(Id x, unsigned w) {
+    return w == 64 ? x : emit(OP_ZEXT, T_I64, x, none, none, w);
+  }
+  // LLVM may leave differences of addresses as constant expressions
+  // even when the linker symbol cancels out. Evaluate only linear i64
+  // expressions. Unsigned coefficients implement wrapping arithmetic.
+  uint64_t linear(const Constant *c, uint64_t factor,
+                  DenseMap<Id, uint64_t> &terms) {
+    if (!c->getType()->isIntegerTy(64))
+      unsupported("constant width", c);
+    if (auto *i = dyn_cast<ConstantInt>(c))
+      return i->getZExtValue() * factor;
+    if (auto *e = dyn_cast<ConstantExpr>(c)) {
+      switch (e->getOpcode()) {
+      case Instruction::PtrToInt: {
+        auto [sym, off] = address(e->getOperand(0));
+        if (sym != none)
+          terms[sym] += factor;
+        return off * factor;
+      }
+      case Instruction::Add:
+      case Instruction::Sub: {
+        auto lhs = linear(e->getOperand(0), factor, terms);
+        return lhs +
+               linear(e->getOperand(1),
+                      e->getOpcode() == Instruction::Add ? factor : -factor,
+                      terms);
+      }
+      }
+    }
+    unsupported("integer constant expression", c);
+  }
+  Id val(const Value *v) {
+    auto it = vals.find(v);
+    if (it != vals.end())
+      return it->second;
+    auto *c = dyn_cast<Constant>(v);
+    if (!c)
+      unsupported("unmapped value", v);
+    auto *t = c->getType();
+    Id x;
+    if (resultPair(t)) {
+      auto lo = val(c->getAggregateElement(0u));
+      auto hi = val(c->getAggregateElement(1u));
+      x = lo;
+      high[v] = hi;
+    } else if (isa<UndefValue>(c))
+      x = sg_literal(h, ty(t), 0);
+    else if (auto *ci = dyn_cast<ConstantInt>(c); ci && t->isIntegerTy(128)) {
+      const auto *words = ci->getValue().getRawData();
+      x = sg_wide_literal(h, words[0], words[1]);
+    } else if (auto *ci = dyn_cast<ConstantInt>(c)) {
+      bits(t);
+      x = icon(ci->getZExtValue());
+    } else if (auto *cf = dyn_cast<ConstantFP>(c))
+      x = sg_literal(h, ty(t),
+                     cf->getValueAPF().bitcastToAPInt().getZExtValue());
+    else if (t->isPointerTy()) {
+      auto [s, a] = address(c);
+      x = s == none ? icon(a) : sg_addr(h, s, int64_t(a));
+    } else if (isa<ConstantExpr>(c) && t->isIntegerTy(64)) {
+      DenseMap<Id, uint64_t> terms;
+      uint64_t off = linear(c, 1, terms);
+      Id base = none;
+      for (auto [sym, coeff] : terms) {
+        if (!coeff)
+          continue;
+        if (coeff != 1 || base != none)
+          unsupported("non-relocatable integer", c);
+        base = sym;
+      }
+      x = base == none ? icon(off) : sg_addr(h, base, int64_t(off));
+    } else
+      unsupported("constant", c);
+    vals[v] = x;
+    return x;
+  }
+  Id upper(const Value *v) {
+    if (isa<Constant>(v))
+      val(v);
+    auto it = high.find(v);
+    if (it == high.end())
+      unsupported("pair missing second half", v);
+    return it->second;
+  }
+  Id signedVal(Value *v) { return asSigned(val(v), bits(v->getType())); }
+  Id integer(BinaryOperator &b) {
+    static const int table[] = {OP_ADD,  0,       OP_SUB,  0,       OP_MUL,
+                                0,       OP_UDIV, OP_SDIV, 0,       OP_UREM,
+                                OP_SREM, 0,       OP_SHL,  OP_LSHR, OP_ASHR,
+                                OP_AND,  OP_OR,   OP_XOR};
+    static_assert(Instruction::Xor - Instruction::Add + 1 == std::size(table));
+    auto op = b.getOpcode();
+    if (op < Instruction::Add || op > Instruction::Xor ||
+        !table[op - Instruction::Add])
+      unsupported("integer op", &b);
+    auto x = val(b.getOperand(0)), y = val(b.getOperand(1));
+    if (b.getType()->isIntegerTy(128)) {
+      if (b.isShift())
+        y = emit(OP_LO, T_I64, y);
+      return emit(table[op - Instruction::Add], T_I128, x, y);
+    }
+    unsigned w = bits(b.getType());
+    if (op == Instruction::AShr || op == Instruction::SDiv ||
+        op == Instruction::SRem)
+      x = asSigned(x, w);
+    if (op == Instruction::SDiv || op == Instruction::SRem)
+      y = asSigned(y, w);
+    Id z = emit(table[op - Instruction::Add], T_I64, x, y);
+    return op == Instruction::And || op == Instruction::Or ||
+                   op == Instruction::Xor || op == Instruction::LShr ||
+                   op == Instruction::UDiv || op == Instruction::URem
+               ? z
+               : norm(z, w);
+  }
+  // A full 128 x 128 unsigned product overflows if any non-negative term
+  // above bit 127 is nonzero, or if a carry escapes the middle word.
+  Id checkedMul128(CallBase &c, Id x, Id y) {
+    Id xl = emit(OP_LO, T_I64, x), xh = emit(OP_HI, T_I64, x);
+    Id yl = emit(OP_LO, T_I64, y), yh = emit(OP_HI, T_I64, y);
+    auto op = [&](int k, Id a, Id b) { return emit(k, T_I64, a, b); };
+    auto ne = [&](Id a) { return emit(OP_ICMP, T_I64, a, icon(0), none, 1); };
+    auto ult = [&](Id a, Id b) { return emit(OP_ICMP, T_I64, a, b, none, 6); };
+    Id top = op(OP_AND, ne(xh), ne(yh));
+    Id cross = ne(op(OP_OR, op(OP_UMULH, xl, yh), op(OP_UMULH, xh, yl)));
+    Id mid = op(OP_UMULH, xl, yl);
+    Id s1 = op(OP_ADD, mid, op(OP_MUL, xl, yh));
+    Id s2 = op(OP_ADD, s1, op(OP_MUL, xh, yl));
+    high[&c] =
+        op(OP_OR, op(OP_OR, top, cross), op(OP_OR, ult(s1, mid), ult(s2, s1)));
+    return emit(OP_PAIR, T_I128, op(OP_MUL, xl, yl), s2);
+  }
+  // ThinLTO sometimes deduplicates identical drop glue with a hidden
+  // alias. This does not cause a function pointer to escape as long as
+  // the alias itself is used only as the callee of direct fastcc calls.
+  static bool directFastUses(const GlobalValue &g) {
+    for (const Use &use : g.uses()) {
+      if (auto *call = dyn_cast<CallBase>(use.getUser())) {
+        if (!call->isCallee(&use) ||
+            call->getCallingConv() != CallingConv::Fast ||
+            call->getFunctionType() != g.getValueType())
+          return false;
+        continue;
+      }
+      auto *alias = dyn_cast<GlobalAlias>(use.getUser());
+      if (!isa<Function>(g) || !alias || alias->getAliasee() != &g ||
+          alias->getValueType() != g.getValueType() ||
+          !(alias->hasLocalLinkage() || alias->hasHiddenVisibility()) ||
+          !directFastUses(*alias))
+        return false;
+    }
+    return true;
+  }
+
+  // AArch64ISelLowering::CCAssignFnForCall uses DarwinPCS for both
+  // fastcc and C. rustc's default target machine does not guarantee tail
+  // calls. ThinLTO promotes helpers to hidden symbols between CGUs.
+  static bool darwinFast(const Function *fn) {
+    return fn && fn->getCallingConv() == CallingConv::Fast &&
+           (fn->hasLocalLinkage() || fn->hasHiddenVisibility()) &&
+           !fn->isVarArg() && (!fn->hasAddressTaken() || directFastUses(*fn));
+  }
+
+  // The pinned Rust personality implements a cleanup, a negative filter
+  // (panic while unwinding), or a catch-all. It always installs a null
+  // selector. Other clauses must be passed to LLVM without modification.
+  static unsigned ehAction(const LandingPadInst &pad) {
+    auto *t = pad.getType();
+    if (!resultPair(t) || !pairElement(t, 0)->isPointerTy() ||
+        !pairElement(t, 1)->isIntegerTy(32))
+      unsupported("landing pad result", &pad);
+    if (pad.isCleanup() && pad.getNumClauses() == 0)
+      return 1;
+    // When a cleanup and a catch-all share a landing pad, the catch
+    // action still terminates the search phase. Both use this same pad.
+    if (pad.getNumClauses() == 1) {
+      auto *clause = pad.getClause(0);
+      if (pad.isFilter(0) && clause->getType()->getArrayNumElements() == 0)
+        return 2;
+      if (pad.isCatch(0) && isa<ConstantPointerNull>(clause))
+        return 3;
+    }
+    unsupported("landing pad clauses", &pad);
+  }
+
+  // A tied input/output register in an assembly template consisting
+  // solely of a comment preserves the input bits. Preserve the compiler
+  // memory barrier too. Reject any executable text or extra operands.
+  static bool tiedBarrier(const CallBase &c) {
+    auto *ia = dyn_cast<InlineAsm>(c.getCalledOperand());
+    if (!ia || c.arg_size() != 1 || c.hasOperandBundles() ||
+        c.getArgOperand(0)->getType() != c.getType() || !ia->hasSideEffects())
+      return false;
+    StringRef text = ia->getAsmString();
+    StringRef constraints = ia->getConstraintString();
+    if (auto *v = dyn_cast<FixedVectorType>(c.getType()))
+      return v->getPrimitiveSizeInBits() == 128 && text == "/*${0}*/" &&
+             constraints == "=&w,0,~{cc},~{memory}";
+    return (c.getType()->isIntegerTy(32) || c.getType()->isIntegerTy(64) ||
+            (c.getType()->isPointerTy() &&
+             !c.getType()->getPointerAddressSpace())) &&
+           (text == "/*${0}*/" || text == "/*${0:w}*/") &&
+           constraints == "=&r,0,~{cc},~{memory}";
+  }
+
+  Id call(CallBase &c) {
+    auto *invoke = dyn_cast<InvokeInst>(&c);
+    if (invoke &&
+        (c.isInlineAsm() || c.getIntrinsicID() != Intrinsic::not_intrinsic ||
+         !invoke->getLandingPadInst()))
+      unsupported("invoke target", &c);
+    auto *fn = dyn_cast<Function>(c.getCalledOperand());
+    if (c.isInlineAsm()) {
+      auto *ia = cast<InlineAsm>(c.getCalledOperand());
+      if (ia->getAsmString().empty() &&
+          ia->getConstraintString() == "~{memory}" && c.arg_empty() &&
+          c.getType()->isVoidTy() && !c.hasOperandBundles())
+        return emit(OP_FENCE, T_VOID); // Conservative full barrier for the
+                                       // empty compiler memory barrier.
+      if (tiedBarrier(c)) {
+        emit(OP_FENCE, T_VOID);
+        return val(c.getArgOperand(0));
+      }
+      unsupported("assembly", &c);
+    }
+    // Assumptions and scope declarations communicate facts to optimizers.
+    // We do not use these facts to reorder any memory operations.
+    if (isa<AssumeInst>(c) || isa<NoAliasScopeDeclInst>(c))
+      return none;
+    auto *target = fn;
+    if (auto *alias = dyn_cast<GlobalAlias>(c.getCalledOperand()))
+      target = dyn_cast<Function>(alias->getAliasee());
+    if ((c.getCallingConv() != CallingConv::C &&
+         !(c.getCallingConv() == CallingConv::Fast && darwinFast(target) &&
+           c.getFunctionType() == target->getFunctionType())) ||
+        c.isMustTailCall() || c.hasOperandBundles())
+      unsupported("call ABI", &c);
+    checkABI(c.getAttributes(), c.arg_size());
+    auto arg = [&](int i) { return val(c.getArgOperand(i)); };
+    if (fn && fn->isIntrinsic()) {
+      switch (fn->getIntrinsicID()) {
+      case Intrinsic::expect:
+      case Intrinsic::expect_with_probability:
+        // Branch probability metadata leaves the actual value unchanged.
+        return arg(0);
+      case Intrinsic::abs: {
+        auto *t = c.getType();
+        if (t->isIntegerTy(128)) {
+          auto x = arg(0);
+          auto negative =
+              emit(OP_ICMP, T_I64, x, sg_wide_literal(h, 0, 0), none, 2);
+          return emit(OP_SELECT, T_I128, negative, emit(OP_NEG, T_I128, x), x);
+        }
+        auto w = bits(t);
+        auto x = asSigned(arg(0), w);
+        auto negative = emit(OP_ICMP, T_I64, x, icon(0), none, 2);
+        return norm(emit(OP_SELECT, T_I64, negative, emit(OP_NEG, T_I64, x), x),
+                    w);
+      }
+      case Intrinsic::fshl: {
+        auto w = bits(c.getType());
+        if (w != 32 && w != 64)
+          unsupported("funnel shift width", &c);
+        Id n = emit(OP_AND, T_I64, arg(2), icon(w - 1));
+        // Split the complementary shift to avoid a shift by 64 for n == 0.
+        Id m = emit(OP_SUB, T_I64, icon(w - 1), n);
+        Id left = emit(OP_SHL, T_I64, arg(0), n);
+        Id right =
+            emit(OP_LSHR, T_I64, emit(OP_LSHR, T_I64, arg(1), icon(1)), m);
+        return norm(emit(OP_OR, T_I64, left, right), w);
+      }
+      case Intrinsic::experimental_memset_pattern: {
+        auto *count = dyn_cast<ConstantInt>(c.getArgOperand(2));
+        auto *vol = dyn_cast<ConstantInt>(c.getArgOperand(3));
+        if (!vol || !vol->isZero() || !count ||
+            count->getValue().ugt(1u << 20) ||
+            !c.getArgOperand(1)->getType()->isIntegerTy(16) ||
+            c.getArgOperand(0)->getType()->getPointerAddressSpace())
+          unsupported("pattern fill", &c);
+        uint64_t n = count->getZExtValue();
+        // Write one two-byte pattern, then repeatedly double the initialized
+        // prefix. Each copy is disjoint and expressed in bytes.
+        if (!n)
+          return none;
+        Id dst = arg(0);
+        sg_storemem(h, dst, arg(1), 0, 2, 0);
+        for (uint64_t used = 1; used < n; used *= 2)
+          emit(OP_MEMCPYV, T_VOID, sg_offset(h, dst, 2 * used), dst,
+               icon(2 * std::min(used, n - used)));
+        return none;
+      }
+      case Intrinsic::uadd_with_overflow:
+      case Intrinsic::sadd_with_overflow:
+      case Intrinsic::usub_with_overflow:
+      case Intrinsic::ssub_with_overflow:
+      case Intrinsic::umul_with_overflow:
+      case Intrinsic::smul_with_overflow:
+      case Intrinsic::uadd_sat:
+      case Intrinsic::sadd_sat:
+      case Intrinsic::usub_sat:
+      case Intrinsic::ssub_sat: {
+        auto id = fn->getIntrinsicID();
+        if (id == Intrinsic::umul_with_overflow &&
+            c.getArgOperand(0)->getType()->isIntegerTy(128))
+          return checkedMul128(c, arg(0), arg(1));
+        bool sat = id == Intrinsic::uadd_sat || id == Intrinsic::sadd_sat ||
+                   id == Intrinsic::usub_sat || id == Intrinsic::ssub_sat;
+        bool sign = id == Intrinsic::sadd_with_overflow ||
+                    id == Intrinsic::ssub_with_overflow ||
+                    id == Intrinsic::smul_with_overflow ||
+                    id == Intrinsic::ssub_sat || id == Intrinsic::sadd_sat;
+        bool mul = id == Intrinsic::umul_with_overflow ||
+                   id == Intrinsic::smul_with_overflow;
+        bool sub = id == Intrinsic::usub_with_overflow ||
+                   id == Intrinsic::ssub_with_overflow ||
+                   id == Intrinsic::ssub_sat || id == Intrinsic::usub_sat;
+        unsigned w = bits(c.getArgOperand(0)->getType());
+        if (mul && w > 32 && w != 64)
+          unsupported("multiply overflow width", &c);
+        Id x = arg(0), y = arg(1);
+        if (sign) {
+          x = asSigned(x, w);
+          y = asSigned(y, w);
+        }
+        Id r = norm(emit(mul ? OP_MUL : sub ? OP_SUB : OP_ADD, T_I64, x, y), w);
+        Id carry = emit(mul   ? OP_MULO
+                        : sub ? OP_SUBO
+                              : OP_ADDO,
+                        T_I64, x, y, none, w, sign);
+        if (!sat) {
+          high[&c] = carry;
+          return r;
+        }
+        Id lim;
+        if (sign) {
+          uint64_t top = uint64_t(1) << (w - 1);
+          Id neg = emit(OP_ICMP, T_I64, x, icon(0), none, 2);
+          lim = emit(OP_SELECT, T_I64, neg, icon(top), icon(top - 1));
+        } else
+          lim = icon(sub ? 0 : UINT64_MAX >> (64 - w));
+        return emit(OP_SELECT, T_I64, carry, lim, r);
+      }
+      case Intrinsic::ctlz:
+      case Intrinsic::cttz:
+      case Intrinsic::ctpop:
+      case Intrinsic::bitreverse:
+      case Intrinsic::bswap: {
+        unsigned w = bits(c.getType());
+        if (w > 32 && w != 64)
+          unsupported("bit count width", &c);
+        auto id = fn->getIntrinsicID();
+        int op = id == Intrinsic::ctlz         ? OP_CLZ
+                 : id == Intrinsic::cttz       ? OP_CTZ
+                 : id == Intrinsic::ctpop      ? OP_POPCNT
+                 : id == Intrinsic::bitreverse ? OP_BITREV
+                                               : OP_BSWAP;
+        return emit(op, T_I64, arg(0), none, none, w);
+      }
+      case Intrinsic::umin:
+      case Intrinsic::umax:
+      case Intrinsic::smin:
+      case Intrinsic::smax: {
+        auto id = fn->getIntrinsicID();
+        bool sign = id == Intrinsic::smin || id == Intrinsic::smax;
+        bool min = id == Intrinsic::smin || id == Intrinsic::umin;
+        unsigned w = bits(c.getType());
+        Id x = arg(0), y = arg(1);
+        Id cmp = emit(OP_ICMP, T_I64, sign ? asSigned(x, w) : x,
+                      sign ? asSigned(y, w) : y, none, sign ? 2 : 6);
+        return emit(OP_SELECT, T_I64, cmp, min ? x : y, min ? y : x);
+      }
+      case Intrinsic::scmp:
+      case Intrinsic::ucmp: {
+        bool sign = fn->getIntrinsicID() == Intrinsic::scmp;
+        unsigned w = bits(c.getArgOperand(0)->getType());
+        Id x = arg(0), y = arg(1);
+        if (sign) {
+          x = asSigned(x, w);
+          y = asSigned(y, w);
+        }
+        Id less = emit(OP_ICMP, T_I64, x, y, none, sign ? 2 : 6),
+           greater = emit(OP_ICMP, T_I64, y, x, none, sign ? 2 : 6);
+        return norm(emit(OP_SUB, T_I64, greater, less), bits(c.getType()));
+      }
+      case Intrinsic::is_constant:
+        return icon(isa<ConstantInt>(c.getArgOperand(0)) ||
+                    isa<ConstantFP>(c.getArgOperand(0)));
+      case Intrinsic::memcpy:
+      case Intrinsic::memset:
+      case Intrinsic::memmove: {
+        if (!cast<ConstantInt>(c.getArgOperand(3))->isZero())
+          unsupported("volatile memory intrinsic", &c);
+        auto id = fn->getIntrinsicID();
+        int op = id == Intrinsic::memcpy   ? OP_MEMCPYV
+                 : id == Intrinsic::memset ? OP_MEMSETV
+                                           : OP_MEMMOVEV;
+        return emit(op, T_VOID, arg(0), arg(1), arg(2));
+      }
+      case Intrinsic::objectsize: {
+        if (!cast<ConstantInt>(c.getArgOperand(3))->isZero() ||
+            !c.getType()->isIntegerTy(64))
+          unsupported("dynamic objectsize", &c);
+        ObjectSizeOpts opts;
+        bool minimum = cast<ConstantInt>(c.getArgOperand(1))->isOne();
+        opts.NullIsUnknownSize = cast<ConstantInt>(c.getArgOperand(2))->isOne();
+        opts.EvalMode =
+            minimum ? ObjectSizeOpts::Mode::Min : ObjectSizeOpts::Mode::Max;
+        uint64_t n = 0;
+        return icon(getObjectSize(c.getArgOperand(0), n, dl, nullptr, opts)
+                        ? n
+                        : (minimum ? 0 : UINT64_MAX));
+      }
+      case Intrinsic::vastart:
+        if (va == none)
+          reject("va_start outside variadic function");
+        sg_storemem(h, arg(0), va, 0, 8, 0);
+        return none;
+      case Intrinsic::vaend:
+        return none; // Darwin va_list has no resource to release.
+      case Intrinsic::vacopy:
+        sg_storemem(h, arg(0), sg_loadmem(h, T_I64, arg(1), 0, 8, 0), 0, 8, 0);
+        return none;
+      case Intrinsic::fmuladd:
+      case Intrinsic::fma:
+        return emit(OP_FMA, ty(c.getType()), arg(0), arg(1), arg(2));
+      case Intrinsic::fabs:
+        return emit(OP_FABS, ty(c.getType()), arg(0));
+      case Intrinsic::trap:
+        // CIR's unreachable terminator generates a hardware trap.
+        if (!isa_and_nonnull<UnreachableInst>(c.getNextNode()))
+          unsupported("non-terminal trap", &c);
+        return none;
+      case Intrinsic::lifetime_start:
+      case Intrinsic::lifetime_end:
+        // Keep fixed entry-block slots alive for the full function.
+        return none;
+      default:
+        unsupported("intrinsic", &c);
+      }
+    }
+    unsigned nr = c.getFunctionType()->getNumParams();
+    SmallVector<Id, 12> values, flags;
+    for (unsigned i = 0; i < c.arg_size(); i++) {
+      auto *v = c.getArgOperand(i);
+      auto *t = v->getType();
+      bool sx = c.paramHasAttr(i, Attribute::SExt);
+      unsigned variadic = i >= nr ? 0x200 : 0;
+      if (pairTy(t)) {
+        if (variadic)
+          unsupported("variadic aggregate", &c);
+        values.push_back(val(v));
+        flags.push_back(1u << 16);
+        values.push_back(upper(v));
+        flags.push_back(0);
+      } else {
+        ty(t);
+        values.push_back(sx ? signedVal(v) : val(v));
+        flags.push_back(
+            variadic ? variadic
+                     : abi(t, sx) |
+                           (c.paramHasAttr(i, Attribute::StructRet) ? 256 : 0));
+      }
+    }
+    auto *rt = c.getType();
+    bool pair = resultPair(rt);
+    SmallVector<uint8_t, 4> results;
+    unsigned action = 0;
+    if (invoke) {
+      action = ehAction(*invoke->getLandingPadInst());
+      // x0 carries the normal result or the exception, x1 distinguishes
+      // the two edges. A normal second integer word is moved to x2.
+      results.append({T_I64, T_I64});
+    }
+    unsigned ints = 0;
+    auto addResult = [&](Type *t) -> unsigned {
+      unsigned kind = ty(t);
+      if (invoke && kind == T_I64) {
+        if (ints++ == 0)
+          return 0;
+        action |= 4;
+      }
+      results.push_back(kind);
+      return results.size() - 1;
+    };
+    unsigned lo = 0, hi = 0;
+    if (pair) {
+      lo = addResult(pairElement(rt, 0));
+      hi = addResult(pairElement(rt, 1));
+    } else if (invoke && rt->isIntegerTy(128)) {
+      action |= 4;
+      hi = results.size();
+      results.push_back(T_I64);
+    } else if (!rt->isVoidTy())
+      lo = addResult(rt);
+    Id raw =
+        sg_call(h, fn ? sym(fn) : none, fn ? none : val(c.getCalledOperand()),
+                action, results.size(), results.data(), values.size(),
+                values.data(), flags.data());
+    auto get = [&](unsigned i) { return sg_result(h, raw, i); };
+    Id result = raw;
+    if (pair) {
+      auto word = [&](unsigned n, unsigned index) {
+        auto *t = pairElement(rt, n);
+        return t->isIntegerTy() ? norm(get(index), bits(t)) : get(index);
+      };
+      result = word(0, lo);
+      high[&c] = word(1, hi);
+    } else if (invoke && rt->isIntegerTy(128))
+      result = emit(OP_PAIR, T_I128, raw, get(hi));
+    else if (!rt->isVoidTy())
+      result = rt->isIntegerTy() && !rt->isIntegerTy(128)
+                   ? norm(get(lo), bits(rt))
+                   : get(lo);
+    if (invoke) {
+      auto *pad = invoke->getUnwindDest();
+      sg_varwrite(h, exceptionVars.at(pad), blocks.at(c.getParent()), raw);
+      sg_ifbr(h, get(1), blocks.at(invoke->getNormalDest()), blocks.at(pad));
+    }
+    return result;
+  }
+  // A scalar or a vector lane may occupy exactly 3, 5, 6 or 7 bytes.
+  // Split simple accesses into disjoint power-of-two pieces on little
+  // endian. This also handles unaligned data at the end of an allocation.
+  Id simpleLoad(Id p, unsigned offset, unsigned kind, unsigned bytes) {
+    if (isPowerOf2_32(bytes))
+      return sg_loadmem(h, kind, p, offset, bytes, 0);
+    Id x = none;
+    for (unsigned at = 0, size = 4; size; size >>= 1) {
+      if (!(bytes & size))
+        continue;
+      Id chunk = sg_loadmem(h, T_I64, p, offset + at, size, 0);
+      x = at ? emit(OP_OR, T_I64, x, emit(OP_SHL, T_I64, chunk, icon(at * 8)))
+             : chunk;
+      at += size;
+    }
+    return x;
+  }
+  void simpleStore(Id p, unsigned offset, Id x, unsigned bytes) {
+    if (isPowerOf2_32(bytes)) {
+      sg_storemem(h, p, x, offset, bytes, 0);
+      return;
+    }
+    for (unsigned at = 0, size = 4; size; size >>= 1) {
+      if (!(bytes & size))
+        continue;
+      auto chunk = at ? emit(OP_LSHR, T_I64, x, icon(at * 8)) : x;
+      sg_storemem(h, p, chunk, offset + at, size, 0);
+      at += size;
+    }
+  }
+  // Fixed-size vectors are lists of scalar CIR values. Integer and pointer
+  // lanes use canonical I64. Floating lanes retain their F32/F64 types,
+  // including the bit patterns of NaNs, subnormals and negative zero.
+  using Lanes = SmallVector<Id, 16>;
+  DenseMap<const Value *, Lanes> vectors;
+  std::pair<unsigned, unsigned> shape(Type *t) {
+    auto *v = dyn_cast<FixedVectorType>(t);
+    if (!v ||
+        (!v->getElementType()->isIntegerTy() &&
+         !v->getElementType()->isPointerTy() &&
+         !v->getElementType()->isFloatTy() &&
+         !v->getElementType()->isDoubleTy()) ||
+        v->getNumElements() > 64)
+      reject("unsupported vector shape");
+    unsigned w = bits(v->getElementType());
+    if (w != 1 && w % 8 != 0)
+      reject("unsupported vector width");
+    return {v->getNumElements(), w};
+  }
+  Lanes lanes(Value *v) {
+    auto it = vectors.find(v);
+    if (it != vectors.end())
+      return it->second;
+    auto *c = dyn_cast<Constant>(v);
+    if (!c)
+      unsupported("vector source", v);
+    auto [n, w] = shape(v->getType());
+    Lanes r;
+    for (unsigned i = 0; i < n; ++i) {
+      auto *e = c->getAggregateElement(i);
+      if (!e)
+        unsupported("constant vector", v);
+      r.push_back(val(e));
+    }
+    return r;
+  }
+  static bool reduction(Intrinsic::ID op) {
+    switch (op) {
+    case Intrinsic::vector_reduce_add:
+    case Intrinsic::vector_reduce_and:
+    case Intrinsic::vector_reduce_or:
+    case Intrinsic::vector_reduce_smax:
+    case Intrinsic::vector_reduce_umax:
+    case Intrinsic::vector_reduce_smin:
+    case Intrinsic::vector_reduce_umin:
+      return true;
+    default:
+      return false;
+    }
+  }
+  Id minmax(Id x, Id y, unsigned w, bool sign, bool minimum) {
+    auto cmp = emit(OP_ICMP, T_I64, sign ? asSigned(x, w) : x,
+                    sign ? asSigned(y, w) : y, none, sign ? 2 : 6);
+    return emit(OP_SELECT, T_I64, cmp, minimum ? x : y, minimum ? y : x);
+  }
+  Id vectorOp(Instruction &i) {
+    auto op = i.getOpcode();
+    auto *t = i.getType();
+    if (op == Instruction::Store) {
+      auto &st = cast<StoreInst>(i);
+      auto [n, w] = shape(st.getValueOperand()->getType());
+      if (!st.isSimple() || st.getPointerAddressSpace() || w < 8)
+        unsupported("vector store", &i);
+      auto l = lanes(st.getValueOperand());
+      Id p = val(st.getPointerOperand());
+      for (unsigned k = 0; k < n; k++)
+        simpleStore(p, k * (w / 8), l[k], w / 8);
+      return none;
+    }
+    if (op == Instruction::ExtractElement) {
+      auto idx = dyn_cast<ConstantInt>(i.getOperand(1));
+      auto l = lanes(i.getOperand(0));
+      if (!idx || idx->getValue().uge(l.size()))
+        unsupported("vector index", &i);
+      return l[idx->getZExtValue()];
+    }
+    if (op == Instruction::BitCast && !t->isVectorTy()) {
+      auto [n, w] = shape(i.getOperand(0)->getType());
+      if (!t->isIntegerTy() ||
+          !i.getOperand(0)->getType()->getScalarType()->isIntegerTy() ||
+          n * w != bits(t))
+        unsupported("vector bitcast", &i);
+      auto l = lanes(i.getOperand(0));
+      Id x = l.front();
+      for (unsigned k = 1; k < n; k++)
+        x = emit(OP_OR, T_I64, x, emit(OP_SHL, T_I64, l[k], icon(k * w)));
+      return x;
+    }
+    if (auto *c = dyn_cast<CallInst>(&i); c && reduction(c->getIntrinsicID())) {
+      if (c->hasOperandBundles())
+        unsupported("reduction bundle", &i);
+      auto l = lanes(c->getArgOperand(0));
+      Id x = l.front();
+      auto kind = c->getIntrinsicID();
+      unsigned w = bits(t);
+      for (unsigned k = 1; k < l.size(); k++) {
+        if (kind == Intrinsic::vector_reduce_umax ||
+            kind == Intrinsic::vector_reduce_smax ||
+            kind == Intrinsic::vector_reduce_umin ||
+            kind == Intrinsic::vector_reduce_smin)
+          x = minmax(x, l[k], w,
+                     kind == Intrinsic::vector_reduce_smin ||
+                         kind == Intrinsic::vector_reduce_smax,
+                     kind == Intrinsic::vector_reduce_umin ||
+                         kind == Intrinsic::vector_reduce_smin);
+        else {
+          int code = kind == Intrinsic::vector_reduce_and  ? OP_AND
+                     : kind == Intrinsic::vector_reduce_or ? OP_OR
+                                                           : OP_ADD;
+          x = emit(code, T_I64, x, l[k]);
+        }
+      }
+      return norm(x, w);
+    }
+    auto [n, w] = shape(t);
+    auto laneTy = ty(t->getScalarType());
+    Lanes r;
+    switch (op) {
+    case Instruction::IntToPtr:
+    case Instruction::PtrToInt:
+      // These are bit-preserving only for the native address space and
+      // full-width integer lanes. shape() validates both vector types.
+      if (w != 64 || shape(i.getOperand(0)->getType()).second != 64)
+        unsupported("narrow vector pointer conversion", &i);
+      r = lanes(i.getOperand(0));
+      break;
+    case Instruction::Freeze:
+      r = lanes(i.getOperand(0));
+      break;
+    case Instruction::GetElementPtr: {
+      auto &g = cast<GetElementPtrInst>(i);
+      if (g.getPointerAddressSpace() || g.getNumIndices() != 1 ||
+          !g.getSourceElementType()->isSized() ||
+          g.getSourceElementType()->isScalableTy())
+        unsupported("vector GEP", &i);
+      auto stride =
+          dl.getTypeAllocSize(g.getSourceElementType()).getFixedValue();
+      Value *ptr = g.getPointerOperand();
+      Value *idx = i.getOperand(1);
+      auto bases =
+          ptr->getType()->isVectorTy() ? lanes(ptr) : Lanes(n, val(ptr));
+      auto offsets =
+          idx->getType()->isVectorTy() ? lanes(idx) : Lanes(n, val(idx));
+      auto width = bits(idx->getType()->getScalarType());
+      for (unsigned k = 0; k < n; k++)
+        r.push_back(emit(OP_PTRADD, T_I64, bases[k],
+                         asSigned(offsets[k], width), none, stride));
+      break;
+    }
+    case Instruction::BitCast: {
+      auto *v = i.getOperand(0);
+      if (!v->getType()->getScalarType()->isIntegerTy() ||
+          !t->getScalarType()->isIntegerTy())
+        unsupported("vector bitcast type", &i);
+      unsigned sw = bits(v->getType()->getScalarType());
+      auto a = v->getType()->isVectorTy() ? lanes(v) : Lanes(1, val(v));
+      if (n * w != a.size() * sw || (w % sw != 0 && sw % w != 0))
+        unsupported("bitcast width", &i);
+      // Little-endian lanes, with one width a multiple of the other.
+      for (unsigned k = 0; k < n; ++k) {
+        unsigned first = k * w / sw;
+        Id part = a[first];
+        if (w < sw)
+          part = norm(emit(OP_LSHR, T_I64, part, icon(k * w % sw)), w);
+        else
+          for (unsigned j = 1; j < w / sw; j++)
+            part = emit(OP_OR, T_I64, part,
+                        emit(OP_SHL, T_I64, a[first + j], icon(j * sw)));
+        r.push_back(part);
+      }
+      break;
+    }
+    case Instruction::Select: {
+      auto *test = i.getOperand(0);
+      auto cond =
+          test->getType()->isVectorTy() ? lanes(test) : Lanes(n, val(test));
+      auto a = lanes(i.getOperand(1)), b = lanes(i.getOperand(2));
+      for (unsigned k = 0; k < n; k++)
+        r.push_back(emit(OP_SELECT, laneTy, cond[k], a[k], b[k]));
+      break;
+    }
+    case Instruction::Load: {
+      auto &ld = cast<LoadInst>(i);
+      if (!ld.isSimple() || ld.getPointerAddressSpace() || w < 8)
+        unsupported("vector load", &i);
+      Id p = val(ld.getPointerOperand());
+      for (unsigned k = 0; k < n; k++)
+        r.push_back(simpleLoad(p, k * (w / 8), laneTy, w / 8));
+      break;
+    }
+    case Instruction::InsertElement: {
+      auto idx = dyn_cast<ConstantInt>(i.getOperand(2));
+      if (!idx || idx->getValue().uge(n))
+        unsupported("vector index", &i);
+      r = lanes(i.getOperand(0));
+      r[idx->getZExtValue()] = val(i.getOperand(1));
+      break;
+    }
+    case Instruction::ShuffleVector: {
+      auto a = lanes(i.getOperand(0)), b = lanes(i.getOperand(1));
+      a.append(b.begin(), b.end());
+      for (int k : cast<ShuffleVectorInst>(i).getShuffleMask())
+        r.push_back(k < 0 ? sg_literal(h, laneTy, 0) : a[k]);
+      break;
+    }
+    case Instruction::FNeg:
+    case Instruction::FPExt:
+    case Instruction::FPTrunc: {
+      int code = op == Instruction::FNeg    ? OP_FNEG
+                 : op == Instruction::FPExt ? OP_FPEXT
+                                            : OP_FPTRUNC;
+      for (Id a : lanes(i.getOperand(0)))
+        r.push_back(emit(code, laneTy, a));
+      break;
+    }
+    case Instruction::FAdd:
+    case Instruction::FSub:
+    case Instruction::FMul:
+    case Instruction::FDiv: {
+      int code = op == Instruction::FAdd   ? OP_FADD
+                 : op == Instruction::FSub ? OP_FSUB
+                 : op == Instruction::FMul ? OP_FMUL
+                                           : OP_FDIV;
+      auto a = lanes(i.getOperand(0)), b = lanes(i.getOperand(1));
+      for (unsigned k = 0; k < n; k++)
+        r.push_back(emit(code, laneTy, a[k], b[k]));
+      break;
+    }
+    case Instruction::Trunc:
+    case Instruction::SExt:
+    case Instruction::ZExt: {
+      auto [m, sw] = shape(i.getOperand(0)->getType());
+      auto a = lanes(i.getOperand(0));
+      for (auto x : a)
+        r.push_back(norm(op == Instruction::SExt ? asSigned(x, sw) : x, w));
+      break;
+    }
+    case Instruction::ICmp: {
+      auto &cmp = cast<ICmpInst>(i);
+      static const unsigned pred[] = {0, 1, 8, 9, 6, 7, 4, 5, 2, 3};
+      auto a = lanes(i.getOperand(0)), b = lanes(i.getOperand(1));
+      unsigned sw = bits(i.getOperand(0)->getType()->getScalarType());
+      for (unsigned k = 0; k < n; k++) {
+        Id x = a[k], y = b[k];
+        if (cmp.isSigned()) {
+          x = asSigned(x, sw);
+          y = asSigned(y, sw);
+        }
+        r.push_back(emit(OP_ICMP, T_I64, x, y, none,
+                         pred[cmp.getPredicate() - CmpInst::ICMP_EQ]));
+      }
+      break;
+    }
+    case Instruction::UDiv:
+    case Instruction::URem:
+    case Instruction::SDiv:
+    case Instruction::SRem: {
+      auto a = lanes(i.getOperand(0)), b = lanes(i.getOperand(1));
+      bool sign = op == Instruction::SDiv || op == Instruction::SRem;
+      int code = op == Instruction::UDiv   ? OP_UDIV
+                 : op == Instruction::URem ? OP_UREM
+                 : op == Instruction::SDiv ? OP_SDIV
+                                           : OP_SREM;
+      for (unsigned k = 0; k < n; k++) {
+        Id x = sign ? asSigned(a[k], w) : a[k],
+           y = sign ? asSigned(b[k], w) : b[k];
+        r.push_back(norm(emit(code, T_I64, x, y), w));
+      }
+      break;
+    }
+    case Instruction::Add:
+    case Instruction::Sub:
+    case Instruction::Mul:
+    case Instruction::And:
+    case Instruction::Or:
+    case Instruction::Xor:
+    case Instruction::LShr:
+    case Instruction::Shl:
+    case Instruction::AShr: {
+      auto a = lanes(i.getOperand(0)), b = lanes(i.getOperand(1));
+      int code = op == Instruction::And    ? OP_AND
+                 : op == Instruction::Or   ? OP_OR
+                 : op == Instruction::Xor  ? OP_XOR
+                 : op == Instruction::Add  ? OP_ADD
+                 : op == Instruction::Sub  ? OP_SUB
+                 : op == Instruction::Mul  ? OP_MUL
+                 : op == Instruction::Shl  ? OP_SHL
+                 : op == Instruction::AShr ? OP_ASHR
+                                           : OP_LSHR;
+      for (unsigned k = 0; k < n; k++) {
+        Id x = op == Instruction::AShr ? asSigned(a[k], w) : a[k];
+        Id y = emit(code, T_I64, x, b[k]);
+        r.push_back(op == Instruction::And || op == Instruction::Or ||
+                            op == Instruction::LShr || op == Instruction::Xor
+                        ? y
+                        : norm(y, w));
+      }
+      break;
+    }
+    case Instruction::Call: {
+      auto &call = cast<CallInst>(i);
+      if (call.hasOperandBundles())
+        unsupported("vector call bundle", &i);
+      auto id = call.getIntrinsicID();
+      if (tiedBarrier(call)) {
+        emit(OP_FENCE, T_VOID);
+        r = lanes(call.getArgOperand(0));
+        break;
+      }
+      if (id == Intrinsic::ctpop || id == Intrinsic::bswap) {
+        if ((w != 16 && w != 32 && w != 64) &&
+            !(w == 8 && id == Intrinsic::ctpop))
+          unsupported("vector bit operation width", &i);
+        for (Id x : lanes(call.getArgOperand(0)))
+          r.push_back(emit(id == Intrinsic::ctpop ? OP_POPCNT : OP_BSWAP, T_I64,
+                           x, none, none, w));
+        break;
+      }
+      if (id == Intrinsic::aarch64_neon_sqdmulh) {
+        if (w != 16 && w != 32)
+          unsupported("saturating doubled multiply width", &i);
+        auto lhs = lanes(call.getArgOperand(0)),
+             rhs = lanes(call.getArgOperand(1));
+        // Shift by width - 1 instead of doubling the signed product first.
+        // Only MIN * MIN can overflow the signed destination.
+        Id sign = icon(uint64_t(1) << (w - 1));
+        Id max = icon((uint64_t(1) << (w - 1)) - 1);
+        for (unsigned k = 0; k < n; k++) {
+          Id product =
+              emit(OP_MUL, T_I64, asSigned(lhs[k], w), asSigned(rhs[k], w));
+          Id top = emit(OP_ASHR, T_I64, product, icon(w - 1));
+          Id saturated = emit(OP_ICMP, T_I64, top, sign, none, 0);
+          r.push_back(norm(emit(OP_SELECT, T_I64, saturated, max, top), w));
+        }
+        break;
+      }
+      if (id == Intrinsic::aarch64_neon_tbl1) {
+        auto table = lanes(call.getArgOperand(0)),
+             indexes = lanes(call.getArgOperand(1));
+        if (w != 8 || table.size() != 16 || (n != 8 && n != 16))
+          unsupported("one-register byte table", &i);
+        // Two little-endian words hold the 16 entries. A lane outside
+        // that range produces zero, including all negative signed bytes.
+        auto pack = [&](unsigned offset) {
+          Id word = table[offset];
+          for (unsigned k = 1; k < 8; k++)
+            word = emit(OP_OR, T_I64, word,
+                        emit(OP_SHL, T_I64, table[offset + k], icon(8 * k)));
+          return word;
+        };
+        Id lower = pack(0), upper = pack(8);
+        for (Id index : indexes) {
+          Id valid = emit(OP_ICMP, T_I64, index, icon(16), none, 6);
+          Id first = emit(OP_ICMP, T_I64, index, icon(8), none, 6);
+          Id word = emit(OP_SELECT, T_I64, first, lower, upper);
+          Id shift =
+              emit(OP_SHL, T_I64, emit(OP_AND, T_I64, index, icon(7)), icon(3));
+          Id byte = norm(emit(OP_LSHR, T_I64, word, shift), 8);
+          r.push_back(emit(OP_SELECT, T_I64, valid, byte, icon(0)));
+        }
+        break;
+      }
+      if (id == Intrinsic::vector_partial_reduce_add) {
+        auto a = lanes(call.getArgOperand(0)), b = lanes(call.getArgOperand(1));
+        if (b.size() % n)
+          unsupported("partial reduction shape", &i);
+        for (unsigned k = 0; k < n; k++) {
+          Id sum = a[k];
+          for (unsigned j = k; j < b.size(); j += n)
+            sum = emit(OP_ADD, T_I64, sum, b[j]);
+          r.push_back(norm(sum, w));
+        }
+        break;
+      }
+      if (id == Intrinsic::umax || id == Intrinsic::umin ||
+          id == Intrinsic::smax || id == Intrinsic::smin) {
+        auto a = lanes(call.getArgOperand(0)), b = lanes(call.getArgOperand(1));
+        for (unsigned k = 0; k < n; k++)
+          r.push_back(minmax(a[k], b[k], w,
+                             id == Intrinsic::smax || id == Intrinsic::smin,
+                             id == Intrinsic::smin || id == Intrinsic::umin));
+        break;
+      }
+      if (call.getIntrinsicID() != Intrinsic::aarch64_neon_umaxp ||
+          call.hasOperandBundles() || n % 2)
+        unsupported("vector call", &i);
+      for (unsigned half = 0; half < 2; half++) {
+        auto a = lanes(call.getArgOperand(half));
+        for (unsigned k = 0; k < n; k += 2) {
+          Id cmp = emit(OP_ICMP, T_I64, a[k], a[k + 1], none, 6);
+          r.push_back(emit(OP_SELECT, T_I64, cmp, a[k + 1], a[k]));
+        }
+      }
+      break;
+    }
+    default:
+      unsupported("vector operation", &i);
+    }
+    if (r.size() != n)
+      unsupported("vector result shape", &i);
+    vectors[&i] = std::move(r);
+    return none;
+  }
+
+  Id inst(Instruction &i) {
+    auto *t = i.getType();
+    auto a = [&]() { return val(i.getOperand(0)); };
+    auto b = [&]() { return val(i.getOperand(1)); };
+    auto source = [&]() { return i.getOperand(0)->getType(); };
+    if (t->isVectorTy() ||
+        (i.getNumOperands() && source()->isVectorTy() && !isa<CallInst>(i)) ||
+        (isa<CallInst>(i) && reduction(cast<CallInst>(i).getIntrinsicID())))
+      return vectorOp(i);
+    switch (i.getOpcode()) {
+    case Instruction::Freeze: {
+      // Our representation has concrete register bits, including for undef,
+      // and each SSA definition is evaluated once.
+      ty(t);
+      return a();
+    }
+    case Instruction::Alloca: {
+      auto &ai = cast<AllocaInst>(i);
+      if (!ai.isStaticAlloca() || ai.getAddressSpace() ||
+          ai.getAlign().value() > 4096)
+        unsupported("nonstatic or over-aligned alloca", &ai);
+      auto n = ai.getAllocationSize(dl);
+      if (!n || n->isScalable() || n->getFixedValue() > INT32_MAX)
+        unsupported("alloca size", &ai);
+      uint64_t bytes = std::max<uint64_t>(n->getFixedValue(), 1);
+      uint64_t alignment = ai.getAlign().value();
+      if (alignment <= 16)
+        return sg_slot(h, bytes, alignment);
+      // Round up within a fixed-size frame slot, keeping its full extent live.
+      Id base = sg_slot(h, bytes + alignment - 1, 16);
+      return emit(OP_AND, T_I64, sg_offset(h, base, alignment - 1),
+                  icon(~(alignment - 1)));
+    }
+    case Instruction::GetElementPtr: {
+      auto &g = cast<GetElementPtrInst>(i);
+      if (g.getPointerAddressSpace() || !t->isPointerTy())
+        unsupported("GEP type", &i);
+      SmallMapVector<Value *, APInt, 4> vars;
+      APInt k(64, 0);
+      if (!g.collectOffset(dl, 64, vars, k))
+        unsupported("GEP", &i);
+      auto base = a();
+      for (auto &[v, scale] : vars)
+        base = emit(OP_PTRADD, T_I64, base, signedVal(v), none,
+                    scale.getSExtValue());
+      return sg_offset(h, base, k.getSExtValue());
+    }
+    case Instruction::Load: {
+      auto &l = cast<LoadInst>(i);
+      if (l.getPointerAddressSpace())
+        unsupported("load address space", &i);
+      auto p = a();
+      if (pairTy(t) && l.isSimple()) {
+        auto lo = sg_loadmem(h, T_I64, p, 0, 8, 0);
+        high[&i] = sg_loadmem(h, T_I64, p, 8, 8, 0);
+        return lo;
+      }
+      if (t->isIntegerTy(128) && l.isSimple())
+        return sg_loadmem(h, T_I128, p, 0, 16, 0);
+      auto w = bits(t);
+      if (l.isSimple() && w % 8 == 0)
+        return simpleLoad(p, 0, ty(t), w / 8);
+      if (w != 8 && w != 16 && w != 32 && w != 64)
+        unsupported("load width", &i);
+      if (l.isAtomic()) {
+        if (ty(t) != T_I64 || l.getAlign().value() < w / 8)
+          unsupported("atomic shape", &i);
+        return emit(OP_ATOMIC_LOAD, T_I64, p, none, none, 0, w / 8);
+      }
+      return sg_loadmem(h, ty(t), p, 0, w / 8, l.isVolatile());
+    }
+    case Instruction::Store: {
+      auto &st = cast<StoreInst>(i);
+      if (st.getPointerAddressSpace())
+        unsupported("store address space", &i);
+      auto p = b(), x = a();
+      if (pairTy(source()) && st.isSimple()) {
+        sg_storemem(h, p, x, 0, 8, 0);
+        sg_storemem(h, p, upper(i.getOperand(0)), 8, 8, 0);
+        return none;
+      }
+      if (source()->isIntegerTy(128) && st.isSimple()) {
+        sg_storemem(h, p, x, 0, 16, 0);
+        return none;
+      }
+      auto w = bits(source());
+      if (st.isSimple() && w % 8 == 0) {
+        simpleStore(p, 0, x, w / 8);
+        return none;
+      }
+      if (w != 8 && w != 16 && w != 32 && w != 64)
+        unsupported("store width", &i);
+      if (st.isAtomic()) {
+        if (ty(source()) != T_I64 || st.getAlign().value() < w / 8)
+          unsupported("atomic shape", &i);
+        return emit(OP_ATOMIC_STORE, T_VOID, p, x, none, 0, w / 8);
+      }
+      sg_storemem(h, p, x, 0, w / 8, st.isVolatile());
+      return none;
+    }
+    case Instruction::VAArg: {
+      // Darwin AAPCS64 uses eight-byte slots for these unnamed arguments.
+      if (!t->isIntegerTy(32) && !t->isIntegerTy(64) && !t->isPointerTy() &&
+          !t->isDoubleTy())
+        unsupported("va_arg type", &i);
+      auto ap = a(), ptr = sg_loadmem(h, T_I64, ap, 0, 8, 0);
+      auto v = sg_loadmem(h, ty(t), ptr, 0, bits(t) / 8, 0);
+      sg_storemem(h, ap, sg_offset(h, ptr, 8), 0, 8, 0);
+      return v;
+    }
+    case Instruction::Fence:
+      return emit(OP_FENCE, T_VOID);
+    case Instruction::ICmp: {
+      static const unsigned pred[] = {0, 1, 8, 9, 6, 7, 4, 5, 2, 3};
+      auto &cmp = cast<ICmpInst>(i);
+      if (source()->isIntegerTy(128))
+        return emit(OP_ICMP, T_I64, a(), b(), none,
+                    pred[cmp.getPredicate() - CmpInst::ICMP_EQ]);
+      bits(source());
+      auto x = a(), y = b();
+      if (cmp.isSigned()) {
+        x = asSigned(x, bits(source()));
+        y = asSigned(y, bits(source()));
+      }
+      return emit(OP_ICMP, T_I64, x, y, none,
+                  pred[cmp.getPredicate() - CmpInst::ICMP_EQ]);
+    }
+    case Instruction::FCmp: {
+      static const unsigned pred[] = {0, 0, 4,  5,  2,  3,  1, 8,
+                                      9, 7, 12, 13, 10, 11, 6, 0};
+      auto p = cast<FCmpInst>(i).getPredicate();
+      ty(source());
+      if (p == CmpInst::FCMP_FALSE || p == CmpInst::FCMP_TRUE)
+        return icon(p == CmpInst::FCMP_TRUE);
+      return emit(OP_FCMP, T_I64, a(), b(), none, pred[p]);
+    }
+    case Instruction::FAdd:
+      return emit(OP_FADD, ty(t), a(), b());
+    case Instruction::FSub:
+      return emit(OP_FSUB, ty(t), a(), b());
+    case Instruction::FMul:
+      return emit(OP_FMUL, ty(t), a(), b());
+    case Instruction::FDiv:
+      return emit(OP_FDIV, ty(t), a(), b());
+    case Instruction::FNeg:
+      return emit(OP_FNEG, ty(t), a());
+    case Instruction::FPToSI:
+    case Instruction::FPToUI: {
+      auto w = bits(t);
+      if (w != 32 && w != 64)
+        unsupported("float to narrow integer", &i);
+      auto r =
+          emit(i.getOpcode() == Instruction::FPToSI ? OP_FPTOSI : OP_FPTOUI,
+               T_I64, a(), none, none, w);
+      return norm(r, w);
+    }
+    case Instruction::SIToFP:
+      return emit(OP_SITOFP, ty(t), signedVal(i.getOperand(0)));
+    case Instruction::UIToFP:
+      bits(source());
+      return emit(OP_UITOFP, ty(t), a());
+    case Instruction::FPExt:
+      return emit(OP_FPEXT, ty(t), a());
+    case Instruction::FPTrunc:
+      return emit(OP_FPTRUNC, ty(t), a());
+    case Instruction::BitCast:
+      bits(source());
+      bits(t);
+      return emit(OP_BITCAST, ty(t), a());
+    case Instruction::SExt: {
+      auto x = asSigned(a(), bits(source()));
+      if (t->isIntegerTy(128))
+        return emit(OP_SEXT, T_I128, x, none, none, 64);
+      return norm(x, bits(t));
+    }
+    case Instruction::ZExt:
+    case Instruction::IntToPtr:
+    case Instruction::Trunc:
+    // On integral AS0 here, pointer width and address width are both 64.
+    case Instruction::PtrToAddr:
+    case Instruction::PtrToInt: {
+      if (t->isIntegerTy(128)) {
+        bits(source());
+        return emit(OP_ZEXT, T_I128, a(), none, none, 64);
+      }
+      Id x = a();
+      if (source()->isIntegerTy(128))
+        x = emit(OP_LO, T_I64, x);
+      else if (bits(source()) <= bits(t))
+        return x;
+      return norm(x, bits(t));
+    }
+    case Instruction::Select:
+      return emit(OP_SELECT, ty(t), a(), b(), val(i.getOperand(2)));
+    case Instruction::InsertValue: {
+      auto &put = cast<InsertValueInst>(i);
+      if (!resultPair(t) || put.getNumIndices() != 1)
+        unsupported("aggregate insertion", &i);
+      bool empty = isa<UndefValue>(i.getOperand(0));
+      Id lo = empty ? sg_literal(h, ty(pairElement(t, 0)), 0) : a(),
+         hi = empty ? sg_literal(h, ty(pairElement(t, 1)), 0)
+                    : upper(i.getOperand(0));
+      if (put.getIndices()[0] == 0)
+        lo = b();
+      else
+        hi = b();
+      high[&i] = hi;
+      return lo;
+    }
+    case Instruction::ExtractValue: {
+      auto &get = cast<ExtractValueInst>(i);
+      // Checked wide multiplication yields an internal i128 + overflow pair.
+      if ((!resultPair(source()) && !high.contains(i.getOperand(0))) ||
+          get.getNumIndices() != 1)
+        unsupported("aggregate extraction", &i);
+      return get.getIndices()[0] == 0 ? a() : upper(i.getOperand(0));
+    }
+    case Instruction::Invoke:
+    case Instruction::Call:
+      return call(cast<CallBase>(i));
+    case Instruction::LandingPad:
+      high[&i] =
+          icon(0); // rust_eh_personality's selector on every exceptional edge
+      return sg_varread(h, exceptionVars.at(i.getParent()));
+    case Instruction::Resume: {
+      if (!resultPair(source()) || !pairElement(source(), 0)->isPointerTy() ||
+          !pairElement(source(), 1)->isIntegerTy(32))
+        unsupported("resume type", &i);
+      if (resume == none) {
+        if (auto *g = i.getModule()->getNamedValue("_Unwind_Resume"))
+          resume = sym(g);
+        else {
+          names.emplace_back("_Unwind_Resume");
+          resume =
+              sg_sym(h, reinterpret_cast<int8_t *>(names.back().data()), 1, 0);
+        }
+      }
+      Id exception = a(), flag = 0;
+      sg_call(h, resume, none, 0, 0, nullptr, 1, &exception, &flag);
+      sg_trap(h);
+      return none;
+    }
+    case Instruction::Ret: {
+      if (i.getNumOperands() == 0)
+        sg_ret(h, none);
+      else if (resultPair(source()))
+        sg_retpair(h, a(), upper(i.getOperand(0)));
+      else
+        sg_ret(h, i.getFunction()->hasRetAttribute(Attribute::SExt)
+                      ? signedVal(i.getOperand(0))
+                      : a());
+      return none;
+    }
+    case Instruction::UncondBr:
+      sg_branch(h, blocks.at(i.getSuccessor(0)));
+      return none;
+    case Instruction::CondBr: {
+      auto &br = cast<CondBrInst>(i);
+      sg_ifbr(h, val(br.getCondition()), blocks.at(br.getSuccessor(0)),
+              blocks.at(br.getSuccessor(1)));
+      return none;
+    }
+    case Instruction::Switch: {
+      auto &sw = cast<SwitchInst>(i);
+      bits(sw.getCondition()->getType());
+      SmallVector<uint64_t> vs;
+      SmallVector<Id> tgts;
+      for (auto c : sw.cases()) {
+        vs.push_back(c.getCaseValue()->getZExtValue());
+        tgts.push_back(blocks.at(c.getCaseSuccessor()));
+      }
+      sg_switchbr(h, val(sw.getCondition()), blocks.at(sw.getDefaultDest()),
+                  vs.size(), vs.data(), tgts.data());
+      return none;
+    }
+    case Instruction::Unreachable:
+      sg_trap(h);
+      return none;
+    default:
+      if (auto *op = dyn_cast<BinaryOperator>(&i); op && t->isIntegerTy())
+        return integer(*op);
+      unsupported("opcode", &i);
+    }
+  }
+  void function(Function &fn) {
+    if (fn.getCallingConv() != CallingConv::C && !darwinFast(&fn))
+      reject(Twine("function ABI calling convention: ") + fn.getName());
+    Id personalityId = none;
+    if (fn.hasPersonalityFn()) {
+      auto *personality =
+          dyn_cast<Function>(fn.getPersonalityFn()->stripPointerCasts());
+      if (!personality || personality->getName() != "rust_eh_personality")
+        reject(Twine("unknown unwind personality: ") + fn.getName());
+      personalityId = sym(personality);
+    }
+    if (fn.hasPrefixData() || fn.hasPrologueData())
+      reject(Twine("function prefix or prologue data: ") + fn.getName());
+    if (fn.hasGC())
+      reject(Twine("function garbage collection: ") + fn.getName());
+    if (fn.getSubprogram())
+      reject(Twine("DWARF debug info: ") + fn.getName());
+    if (fn.getAlign().valueOrOne().value() > 4)
+      reject(Twine("function alignment: ") + fn.getName());
+    for (auto k : {Attribute::StackProtect, Attribute::StackProtectReq,
+                   Attribute::StackProtectStrong, Attribute::SafeStack,
+                   Attribute::Naked, Attribute::StrictFP,
+                   Attribute::SanitizeAddress, Attribute::SanitizeMemory,
+                   Attribute::SanitizeThread, Attribute::ShadowCallStack})
+      if (fn.hasFnAttribute(k))
+        reject(Twine("unsupported function attribute ") +
+               fn.getFnAttribute(k).getAsString());
+    checkABI(fn.getAttributes(), fn.arg_size());
+    if (!resultPair(fn.getReturnType()))
+      ty(fn.getReturnType());
+    Id s = sym(&fn);
+    sg_begin(h, s);
+    vals.clear();
+    high.clear();
+    vectors.clear();
+    blocks.clear();
+    va = none;
+    for (auto &a : fn.args()) {
+      auto *t = a.getType();
+      if (pairTy(t)) {
+        vals[&a] = sg_arg(h, T_I64, 1 << 16);
+        high[&a] = sg_arg(h, T_I64, 0);
+      } else {
+        bool sx = a.hasAttribute(Attribute::SExt);
+        unsigned flags = abi(t, sx) | (a.hasStructRetAttr() ? 256 : 0);
+        vals[&a] = sg_arg(h, ty(t), flags);
+      }
+    }
+    if (fn.isVarArg())
+      va = sg_vaarea(h);
+    ReversePostOrderTraversal<Function *> order(&fn);
+    exceptionVars.clear();
+    for (auto *b : order) {
+      blocks[b] = sg_block(h);
+      if (b->isEHPad()) {
+        auto *pad = b->getLandingPadInst();
+        if (!pad || personalityId == none)
+          unsupported("EH pad", b);
+        ehAction(*pad);
+        exceptionVars[b] = sg_variable(h, T_I64);
+      }
+    }
+    SmallVector<std::pair<PHINode *, Lanes>> phis;
+    for (auto *b : order) {
+      sg_position(h, blocks.at(b));
+      if (b == &fn.getEntryBlock()) {
+        for (auto &a : fn.args())
+          if (a.getType()->isIntegerTy() && !a.getType()->isIntegerTy(128))
+            vals[&a] = norm(vals.at(&a), bits(a.getType()));
+      }
+      for (auto &i : *b) {
+        ++ninst;
+        if (auto *p = dyn_cast<PHINode>(&i)) {
+          auto *t = p->getType();
+          Lanes vars;
+          auto readVar = [&](unsigned type) {
+            Id var = sg_variable(h, type);
+            vars.push_back(var);
+            return sg_varread(h, var);
+          };
+          if (t->isVectorTy()) {
+            auto [count, width] = shape(t);
+            auto &v = vectors[p];
+            for (unsigned j = 0; j < count; j++)
+              v.push_back(readVar(ty(t->getScalarType())));
+          } else if (resultPair(t)) {
+            vals[p] = readVar(ty(pairElement(t, 0)));
+            high[p] = readVar(ty(pairElement(t, 1)));
+          } else
+            vals[p] = readVar(ty(t));
+          phis.emplace_back(p, std::move(vars));
+        } else {
+          auto result = inst(i);
+          if (!i.getType()->isVoidTy() && !i.getType()->isVectorTy())
+            vals[&i] = result;
+        }
+      }
+    }
+    for (auto &[p, var] : phis)
+      for (unsigned k = 0; k < p->getNumIncomingValues(); k++) {
+        auto found = blocks.find(p->getIncomingBlock(k));
+        if (found == blocks.end())
+          continue;
+        auto *value = p->getIncomingValue(k);
+        if (p->getType()->isVectorTy()) {
+          auto a = lanes(value);
+          for (unsigned j = 0; j < var.size(); j++)
+            sg_varwrite(h, var[j], found->second, a[j]);
+        } else {
+          sg_varwrite(h, var[0], found->second, val(value));
+          if (var.size() == 2)
+            sg_varwrite(h, var[1], found->second, upper(value));
+        }
+      }
+    ++nfun;
+    auto now = Clock::now();
+    sg_compile(h, s, level, personalityId);
+    gen +=
+        std::chrono::duration<double, std::milli>(Clock::now() - now).count();
+  }
+  LLVMMemoryBufferRef compile(Module &m) {
+    auto start = Clock::now();
+    if (!m.getTargetTriple().isMacOSX() ||
+        m.getTargetTriple().getArch() != Triple::aarch64 ||
+        m.getTargetTriple().getArchName() == "arm64e" ||
+        dl.getPointerSize() != 8 || !dl.isLittleEndian() ||
+        dl.getIndexSizeInBits(0) != 64 || dl.isDefault())
+      reject("expected arm64 macOS data layout");
+    if (m.getNamedMetadata("llvm.dbg.cu"))
+      reject("DWARF debug info");
+    if (!m.ifunc_empty())
+      reject("indirect functions");
+    if (!m.getModuleInlineAsm().empty())
+      reject("module assembly");
+    for (auto &fn : m)
+      if (!fn.isIntrinsic())
+        declare(fn);
+    for (auto &g : m.globals())
+      declare(g);
+    for (auto &alias : m.aliases()) {
+      auto *target = dyn_cast<GlobalObject>(alias.getAliasee());
+      if (!target || target->isDeclarationForLinker() ||
+          target->getAddressSpace() != 0)
+        reject("nonlocal or offset alias");
+      declare(alias);
+    }
+    for (auto &g : m.globals())
+      global(g);
+    for (auto &fn : m)
+      if (!fn.isDeclaration())
+        function(fn);
+    for (auto &alias : m.aliases())
+      if (!sg_define_alias(h, sym(&alias),
+                           sym(cast<GlobalObject>(alias.getAliasee()))))
+        reject("undefined alias target");
+    auto ready = Clock::now();
+    auto size = sg_object(h);
+    auto obj = LLVMCreateMemoryBufferWithMemoryRangeCopy(
+        (const char *)sg_bytes(h), size, "sg.o");
+    auto done = Clock::now();
+    if (getenv("SG_REPORT")) {
+      double total =
+          std::chrono::duration<double, std::milli>(done - start).count();
+      double write =
+          std::chrono::duration<double, std::milli>(done - ready).count();
+      fprintf(stderr,
+              "Stogir functions=%llu instructions=%llu import=%.3f gen=%.3f "
+              "object=%.3f total=%.3f\n",
+              (unsigned long long)nfun, (unsigned long long)ninst,
+              total - gen - write, gen, write, total);
+    }
+    return obj;
+  }
+};
+} // namespace
+extern "C" bool sg_try_llvm(LLVMModuleRef m, LLVMMemoryBufferRef *out,
+                            char **reason, int level) {
+  *out = nullptr;
+  *reason = nullptr;
+  try {
+    auto &module = *unwrap(m);
+    Import job(module, level);
+    *out = job.compile(module);
+    return true;
+  } catch (const std::exception &e) {
+    *reason = LLVMCreateMessage(e.what());
+    return false;
+  }
+}

@@ -1,0 +1,5 @@
+[package]
+name = "stogir-rustc"
+source-roots = ["."]
+[dependencies]
+native-backend = {path = "../.."}

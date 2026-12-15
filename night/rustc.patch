@@ -1,0 +1,108 @@
+--- a/lib.rs
++++ b/lib.rs
+@@ -6,4 +6,5 @@
+
+ // tidy-alphabetical-start
++#![feature(rustc_private)]
+ #![feature(extern_types)]
+ #![feature(file_buffered)]
+@@ -16,4 +17,5 @@
+ // tidy-alphabetical-end
+
++extern crate rustc_driver;
+ use std::any::Any;
+ use std::ffi::CStr;
+@@ -529,2 +531,7 @@
+     }
+ }
++
++#[unsafe(no_mangle)]
++pub fn __rustc_codegen_backend() -> Box<dyn CodegenBackend> {
++    LlvmCodegenBackend::new()
++}
+--- a/back/write.rs
++++ b/back/write.rs
+@@ -51,4 +51,7 @@
+ }
+
++#[path = "timing.rs"]
++mod timing;
++
+ fn write_output_file<'ll>(
+     dcx: DiagCtxtHandle<'_>,
+@@ -61,4 +64,5 @@
+     self_profiler_ref: &SelfProfilerRef,
+     verify_llvm_ir: bool,
++    stogir_level: Option<config::OptLevel>,
+ ) {
+     debug!("write_output_file output={:?} dwo_output={:?}", output, dwo_output);
+@@ -71,4 +75,50 @@
+         std::ptr::null()
+     };
++    // Keep rustc's IR, passes, incremental cache and linker. Account for
++    // every native object request, including modes delegated back to LLVM.
++    unsafe extern "C" {
++        fn sg_rust_emit(
++            module: *const llvm::Module,
++            output: *const c_char,
++            verify: bool,
++            level: *const c_char,
++            unsupported: *const c_char,
++        ) -> i32;
++    }
++    let _timer;
++    if matches!(file_type, llvm::FileType::ObjectFile) {
++        _timer = timing::Emission::start(output);
++        use config::OptLevel::*;
++        let level = match stogir_level {
++            Some(No) => c"0",
++            Some(Less) => c"1",
++            Some(More) => c"2",
++            Some(Aggressive) => c"3",
++            Some(Size) => c"s",
++            Some(SizeMin) => c"z",
++            None => c"offload",
++        };
++        let unsupported = if stogir_level.is_none() {
++            c"offload host object".as_ptr()
++        } else if dwo_output.is_some() {
++            c"split DWARF file".as_ptr()
++        } else if no_builtins {
++            c"no_builtins".as_ptr()
++        } else if matches!(stogir_level, Some(Size | SizeMin)) {
++            c"size optimization".as_ptr()
++        } else {
++            std::ptr::null()
++        };
++        match unsafe {
++            sg_rust_emit(m, output_c.as_ptr(), verify_llvm_ir, level.as_ptr(), unsupported)
++        } {
++            1 => {
++                record_artifact_size(self_profiler_ref, "object_file", output);
++                return;
++            }
++            0 => {}
++            _ => dcx.fatal("Stogir failed to emit a Rust object"),
++        }
++    }
+     let result = unsafe {
+         let pm = llvm::LLVMCreatePassManager();
+@@ -885,4 +935,5 @@
+                 prof,
+                 true,
++                None,
+             );
+             // We ignore cgcx.save_temps here and unconditionally always keep our `device.bin` artifact.
+@@ -1120,4 +1171,5 @@
+                 prof,
+                 config.verify_llvm_ir,
++                None,
+             );
+         }
+@@ -1153,4 +1205,6 @@
+                     prof,
+                     config.verify_llvm_ir,
++                    // The synthetic allocator module has no requested opt level.
++                    Some(config.opt_level.unwrap_or(config::OptLevel::No)),
+                 );
+             }

@@ -1,0 +1,8 @@
+[package]
+name = "check-brotli"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+brotli-decompressor = "=5.0.0"

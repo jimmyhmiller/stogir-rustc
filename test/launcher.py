@@ -1,0 +1,60 @@
+"""Check cached builds, caller flags and strict mode with the Cargo launcher."""
+
+import os
+import subprocess
+import tempfile
+from pathlib import Path
+
+root = Path(__file__).resolve().parents[1]
+base = {
+    k: v
+    for k, v in os.environ.items()
+    if not k.startswith(("SG_", "CARGO_PROFILE_", "DECLARATIVE_"))
+}
+for key in (
+    "RUSTFLAGS",
+    "CARGO_ENCODED_RUSTFLAGS",
+    "RUSTC",
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_INCREMENTAL",
+):
+    base.pop(key, None)
+
+
+def run(name, release=True, refusal=None, **extra):
+    log = folder / (name + ".tsv")
+    env = dict(base, CARGO_TARGET_DIR=str(folder / "target"), SG_LOG=str(log), **extra)
+    cmd = [root / "cargo-stogir", "run", "--quiet", "--offline", "--locked"]
+    if release:
+        cmd.append("--release")
+    p = subprocess.run(
+        cmd, cwd=root / "examples/cargo-demo", env=env, check=False, capture_output=True, text=True
+    )
+    if refusal:
+        if p.returncode == 0 or refusal not in p.stderr:
+            raise SystemExit(name + " should have been rejected\n" + p.stderr)
+    elif p.returncode or p.stderr or p.stdout.strip() != "3696561948022790267 138":
+        raise SystemExit(f"{name} failed\n{p.stdout}\n{p.stderr}")
+    rows = [line.split("\t") for line in log.read_text().splitlines()] if log.exists() else []
+    print(name, len(rows), "new target objects", sorted({r[0] for r in rows}), flush=True)
+    return rows
+
+
+def verify(rows, backend, level=None):
+    if not rows or any(r[0] != backend for r in rows):
+        raise SystemExit("backend selection or cache isolation failed")
+    if level is not None and {r[5] for r in rows} != {"0", str(level)}:
+        raise SystemExit("the caller's optimization level was lost")
+
+
+with tempfile.TemporaryDirectory(prefix="stogir-launch-") as tmp:
+    folder = Path(tmp)
+    verify(run("forced", SG_FORCE_LLVM="1"), "llvm", 3)
+    verify(run("strict", SG_ONLY="1"), "stogir", 3)
+    if run("cached", SG_ONLY="1"):
+        raise SystemExit("fresh objects in an unchanged build")
+    verify(run("flags", SG_ONLY="1", RUSTFLAGS="-Copt-level=2"), "stogir", 2)
+    verify(run("encoded", SG_ONLY="1", CARGO_ENCODED_RUSTFLAGS="-C\x1fopt-level=1"), "stogir", 1)
+    verify(run("debug", release=False), "llvm")
+    run("debug-strict", release=False, SG_ONLY="1", refusal="DWARF debug info")
