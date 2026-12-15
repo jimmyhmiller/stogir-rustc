@@ -1560,10 +1560,379 @@ struct Import {
       reject("unsupported vector width");
     return {v->getNumElements(), w};
   }
+  // A vector of integers kept whole: up to 64 bits as one word, the lowest
+  // lane lowest and nothing above the highest; more as V128 values. Every lane
+  // of one that stands for booleans is all ones or zero, `lane` bits wide as
+  // in what was compared.
+  struct Whole {
+    SmallVector<Id, 4> parts;
+    unsigned n, lane;
+    bool mask = false;
+    unsigned size() const { return n * lane; }
+    bool word() const { return size() <= 64; }
+    Whole withMask(bool m) const {
+      Whole r = *this;
+      r.mask = m;
+      return r;
+    }
+  };
+  DenseMap<const Value *, Whole> wholes;
+  static uint64_t ones(unsigned w) { return w >= 64 ? ~0ull : (1ull << w) - 1; }
+  // `x` in each lane of `w` bits of a word's low `size`.
+  static uint64_t repeat(uint64_t x, unsigned w, unsigned size) {
+    uint64_t r = 0;
+    for (unsigned at = 0; at < std::min(size, 64u); at += w)
+      r |= (x & ones(w)) << at;
+    return r;
+  }
+  static bool fits(unsigned n, unsigned w) {
+    unsigned size = n * w;
+    return (w == 8 || w == 16 || w == 32 || w == 64) &&
+           (size <= 64 || (size % 128 == 0 && size <= 512));
+  }
+  Id packed(int op, Id x, Id y = none, int64_t imm = 0) {
+    return emit(op, T_V128, x, y, none, imm);
+  }
+  Id asDouble(Id word) { return emit(OP_BITCAST, T_F64, word); }
+  Id both(uint64_t word) {
+    return word ? packed(OP_VSPLAT64, sg_literal(h, T_F64, word))
+                : sg_literal(h, T_V128, 0);
+  }
+  // A word as a vector, and the low bits of one.
+  Id widen(Id word) {
+    return packed(OP_VPACK64, asDouble(word), sg_literal(h, T_F64, 0));
+  }
+  // A word as both halves.
+  Id twice(Id word) { return packed(OP_VSPLAT64, asDouble(word)); }
+  Id narrow(Id v, unsigned size) {
+    return norm(emit(OP_VLOW64, T_I64, v), size);
+  }
+  Whole constantWhole(uint64_t x, unsigned n, unsigned w, bool mask = false) {
+    Whole r{{}, n, w, mask};
+    uint64_t word = repeat(x, w, r.size());
+    if (r.word())
+      r.parts.push_back(icon(word));
+    else
+      r.parts.assign(r.size() / 128, both(word));
+    return r;
+  }
+  // A constant, whose booleans are as wide as `lane` says.
+  std::optional<Whole> constantWhole(Constant *c, unsigned lane) {
+    auto *t = dyn_cast<FixedVectorType>(c->getType());
+    if (!t || !t->getElementType()->isIntegerTy())
+      return std::nullopt;
+    unsigned n = t->getNumElements(), w = bits(t->getElementType());
+    bool mask = w == 1;
+    if (mask)
+      w = lane;
+    if (!fits(n, w))
+      return std::nullopt;
+    SmallVector<uint64_t, 8> words((n * w + 63) / 64);
+    for (unsigned k = 0; k < n; k++) {
+      auto *e = c->getAggregateElement(k);
+      uint64_t x = 0;
+      if (auto *i = dyn_cast_or_null<ConstantInt>(e))
+        x = i->getZExtValue();
+      else if (!e || !isa<UndefValue>(e))
+        return std::nullopt;
+      words[k * w / 64] |= (mask && x ? ones(w) : x) << (k * w % 64);
+    }
+    Whole r{{}, n, w, mask};
+    if (r.word())
+      r.parts.push_back(icon(words[0]));
+    else
+      for (unsigned k = 0; k < words.size(); k += 2)
+        r.parts.push_back(words[k] == words[k + 1]
+                              ? both(words[k])
+                              : packed(OP_VPACK64,
+                                       sg_literal(h, T_F64, words[k]),
+                                       sg_literal(h, T_F64, words[k + 1])));
+    return r;
+  }
+  std::optional<Whole> whole(Value *v, unsigned lane = 8) {
+    if (auto it = wholes.find(v); it != wholes.end())
+      return it->second;
+    if (auto *c = dyn_cast<Constant>(v))
+      return constantWhole(c, lane);
+    return std::nullopt;
+  }
+  // The lanes of `v`, here.
+  Lanes split(const Whole &v) {
+    Lanes r;
+    SmallVector<Id, 8> words;
+    for (Id part : v.parts)
+      if (v.word())
+        words.push_back(part);
+      else
+        words.append({emit(OP_VLOW64, T_I64, part),
+                      emit(OP_VHIGH64, T_I64, part)});
+    for (unsigned k = 0; k < v.n; k++) {
+      unsigned at = k * v.lane % 64;
+      Id x = words[k * v.lane / 64];
+      if (at)
+        x = emit(OP_LSHR, T_I64, x, icon(at));
+      r.push_back(norm(x, v.mask ? 1 : v.lane));
+    }
+    return r;
+  }
+  // What `f` gives for each part of x, and of y.
+  template <class F> Whole each(const Whole &x, const Whole &y, F f) {
+    Whole r{{}, x.n, x.lane, x.mask && y.mask};
+    for (unsigned k = 0; k < x.parts.size(); k++)
+      r.parts.push_back(f(x.parts[k], y.parts[k]));
+    return r;
+  }
+  // The same by operation `op` on V128 values, words made such and back.
+  Whole lanewise(const Whole &x, const Whole &y, int op) {
+    return each(x, y, [&](Id a, Id b) {
+      return x.word() ? narrow(packed(op, widen(a), widen(b)), x.size())
+                      : packed(op, a, b);
+    });
+  }
+  Whole bitwise(const Whole &x, const Whole &y, int op, int wide) {
+    return each(x, y, [&](Id a, Id b) {
+      return x.word() ? emit(op, T_I64, a, b) : packed(wide, a, b);
+    });
+  }
+  Whole flipped(const Whole &x) {
+    return bitwise(x, constantWhole(~0ull, x.n, x.lane, x.mask), OP_XOR,
+                   OP_VXOR);
+  }
+  // Each lane moved down or up by `count`, zeros coming in.
+  std::optional<Whole> shifted(const Whole &x, bool up, unsigned count) {
+    if (count >= x.lane || (!x.word() && x.lane == 64))
+      return std::nullopt;
+    uint64_t stay = up ? ones(x.lane) << count : ones(x.lane) >> count;
+    auto kept = constantWhole(stay, x.n, x.lane);
+    return each(x, kept, [&](Id a, Id m) {
+      if (x.word())
+        return emit(OP_AND, T_I64,
+                    emit(up ? OP_SHL : OP_LSHR, T_I64, a, icon(count)), m);
+      Id r = packed(up ? OP_VSHL32 : OP_VLSHR32, a, none, count);
+      return x.lane == 32 ? r : packed(OP_VAND, r, m);
+    });
+  }
+  // Which lanes are below zero, as signed. In a word, each lane's top bit is
+  // brought down and multiplied into all of the lane.
+  std::optional<Whole> negative(const Whole &x) {
+    if (x.lane == 64)
+      return std::nullopt;
+    Whole r;
+    if (x.word()) {
+      r = x;
+      Id top = emit(OP_AND, T_I64, x.parts[0],
+                    icon(repeat(1ull << (x.lane - 1), x.lane, x.size())));
+      r.parts[0] = emit(OP_MUL, T_I64,
+                        emit(OP_LSHR, T_I64, top, icon(x.lane - 1)),
+                        icon(ones(x.lane)));
+    } else
+      r = lanewise(constantWhole(0, x.n, x.lane), x,
+               x.lane == 8    ? OP_VCGT8
+               : x.lane == 16 ? OP_VCGT16
+                              : OP_VCGT32);
+    r.mask = true;
+    return r;
+  }
+  std::optional<Whole> compared(CmpInst::Predicate p, Whole x, Whole y,
+                                Value *with) {
+    if (x.lane == 64 || x.mask)
+      return std::nullopt;
+    auto *zero = dyn_cast<Constant>(with);
+    if (zero && zero->isNullValue()) {
+      if (p == CmpInst::ICMP_SLT)
+        return negative(x);
+      if (p == CmpInst::ICMP_SGE)
+        return flipped(*negative(x));
+    }
+    bool equal = p == CmpInst::ICMP_EQ || p == CmpInst::ICMP_NE;
+    unsigned at = x.lane == 8 ? 0 : x.lane == 16 ? 1 : 2;
+    static const int eq[] = {OP_VCEQ8, OP_VCEQ16, OP_VCEQ32},
+                     gt[] = {OP_VCGT8, OP_VCGT16, OP_VCGT32};
+    if (CmpInst::isUnsigned(p)) {
+      auto sign = constantWhole(1ull << (x.lane - 1), x.n, x.lane);
+      x = bitwise(x, sign, OP_XOR, OP_VXOR);
+      y = bitwise(y, sign, OP_XOR, OP_VXOR);
+      p = ICmpInst::getSignedPredicate(p);
+    }
+    if (p == CmpInst::ICMP_SLT || p == CmpInst::ICMP_SGE)
+      std::swap(x, y);
+    auto r = lanewise(x, y, equal ? eq[at] : gt[at]);
+    r.mask = true;
+    bool not_ = p == CmpInst::ICMP_NE || p == CmpInst::ICMP_SLE ||
+                p == CmpInst::ICMP_SGE;
+    return not_ ? flipped(r) : r;
+  }
+  // The value every lane of shuffle `s` has, if it is made to spread one.
+  static Value *spread(ShuffleVectorInst &s) {
+    auto *one = dyn_cast<InsertElementInst>(s.getOperand(0));
+    auto *at = one ? dyn_cast<ConstantInt>(one->getOperand(2)) : nullptr;
+    if (!at || !at->isZero() || !all_of(s.getShuffleMask(), [](int k) {
+          return k <= 0;
+        }))
+      return nullptr;
+    return one->getOperand(1);
+  }
+  static std::optional<uint64_t> sameConstant(Value *v) {
+    auto *c = dyn_cast<Constant>(v);
+    auto *one = c ? dyn_cast_or_null<ConstantInt>(c->getSplatValue()) : nullptr;
+    if (!one || one->getBitWidth() > 64)
+      return std::nullopt;
+    return one->getZExtValue();
+  }
+  // Vector instruction `i` done on whole vectors, or none where there is no
+  // way but lane by lane.
+  std::optional<Whole> wholeOp(Instruction &i) {
+    auto *t = dyn_cast<FixedVectorType>(i.getType());
+    if (!t || !t->getElementType()->isIntegerTy())
+      return std::nullopt;
+    unsigned n = t->getNumElements(), w = bits(t->getElementType());
+    bool mask = w == 1;
+    if (!mask && !fits(n, w))
+      return std::nullopt;
+    auto op = i.getOpcode();
+    switch (op) {
+    case Instruction::Load: {
+      auto &ld = cast<LoadInst>(i);
+      if (mask || !ld.isSimple() || ld.getPointerAddressSpace())
+        return std::nullopt;
+      Whole r{{}, n, w};
+      Id p = val(ld.getPointerOperand());
+      // What will be compared lane by lane is read to where that is done.
+      if (r.size() == 64 && any_of(i.users(), [](User *u) {
+            auto *cmp = dyn_cast<ICmpInst>(u);
+            return cmp && !(cmp->isSigned() && isa<Constant>(cmp->getOperand(1)));
+          }))
+        r.parts.push_back(
+            emit(OP_BITCAST, T_I64, simpleLoad(p, 0, T_F64, 8)));
+      else if (r.word())
+        r.parts.push_back(simpleLoad(p, 0, T_I64, r.size() / 8));
+      else
+        for (unsigned at = 0; at < r.size() / 8; at += 16)
+          r.parts.push_back(sg_loadmem(h, T_V128, p, at, 16, 0));
+      return r;
+    }
+    case Instruction::Freeze:
+      return whole(i.getOperand(0));
+    case Instruction::BitCast: {
+      auto *from = i.getOperand(0);
+      if (mask)
+        return std::nullopt;
+      if (from->getType()->isIntegerTy() && n * w <= 64)
+        return Whole{{val(from)}, n, w};
+      auto x = whole(from);
+      if (!x || x->mask)
+        return std::nullopt;
+      return Whole{x->parts, n, w};
+    }
+    case Instruction::ShuffleVector: {
+      auto *x = spread(cast<ShuffleVectorInst>(i));
+      if (!x || mask)
+        return std::nullopt;
+      Whole r{{}, n, w};
+      uint64_t times = repeat(1, w, r.size());
+      Id word = times == 1 ? val(x) : emit(OP_MUL, T_I64, val(x), icon(times));
+      if (r.word())
+        r.parts.push_back(word);
+      else
+        r.parts.assign(r.size() / 128, twice(word));
+      return r;
+    }
+    case Instruction::ICmp: {
+      auto &cmp = cast<ICmpInst>(i);
+      auto x = whole(cmp.getOperand(0)), y = whole(cmp.getOperand(1));
+      if (!x || !y)
+        return std::nullopt;
+      return compared(cmp.getPredicate(), *x, *y, cmp.getOperand(1));
+    }
+    case Instruction::Trunc: {
+      if (!mask)
+        return std::nullopt;
+      // Each lane's lowest bit: its top one, if that was just brought down.
+      if (auto *down = dyn_cast<BinaryOperator>(i.getOperand(0));
+          down && down->getOpcode() == Instruction::LShr)
+        if (auto x = whole(down->getOperand(0)); x && !x->mask)
+          if (auto by = sameConstant(down->getOperand(1));
+              by && *by == x->lane - 1)
+            return negative(*x);
+      auto x = whole(i.getOperand(0));
+      if (!x || x->mask)
+        return std::nullopt;
+      auto up = shifted(*x, true, x->lane - 1);
+      return up ? negative(*up) : std::nullopt;
+    }
+    case Instruction::SExt:
+    case Instruction::ZExt: {
+      auto x = whole(i.getOperand(0), w);
+      if (!x || !x->mask || x->lane != w)
+        return std::nullopt;
+      x->mask = false;
+      return op == Instruction::SExt
+                 ? *x
+                 : bitwise(*x, constantWhole(1, n, w), OP_AND, OP_VAND);
+    }
+    case Instruction::Select: {
+      auto x = whole(i.getOperand(1)), y = whole(i.getOperand(2));
+      auto *test = i.getOperand(0);
+      if (!x || !y || x->lane != y->lane || x->mask != y->mask)
+        return std::nullopt;
+      std::optional<Whole> m;
+      if (test->getType()->isVectorTy())
+        m = whole(test, x->lane);
+      else {
+        Id all = emit(OP_SUB, T_I64, icon(0), val(test));
+        m = Whole{{}, n, x->lane, true};
+        if (m->word())
+          m->parts.push_back(norm(all, m->size()));
+        else
+          m->parts.assign(x->parts.size(), twice(all));
+      }
+      if (!m || !m->mask || m->lane != x->lane)
+        return std::nullopt;
+      // What differs, where the mask is, changes y to x.
+      auto apart = bitwise(*x, *y, OP_XOR, OP_VXOR);
+      return bitwise(*y, each(apart, *m, [&](Id a, Id b) {
+        return m->word() ? emit(OP_AND, T_I64, a, b) : packed(OP_VAND, a, b);
+      }), OP_XOR, OP_VXOR).withMask(x->mask);
+    }
+    case Instruction::And:
+    case Instruction::Or:
+    case Instruction::Xor: {
+      auto x = whole(i.getOperand(0)), y = whole(i.getOperand(1));
+      if (mask && x && isa<Constant>(i.getOperand(1)))
+        y = whole(i.getOperand(1), x->lane);
+      if (!x || !y || x->lane != y->lane)
+        return std::nullopt;
+      return op == Instruction::And  ? bitwise(*x, *y, OP_AND, OP_VAND)
+             : op == Instruction::Or ? bitwise(*x, *y, OP_OR, OP_VOR)
+                                     : bitwise(*x, *y, OP_XOR, OP_VXOR);
+    }
+    case Instruction::LShr:
+    case Instruction::Shl: {
+      auto x = whole(i.getOperand(0));
+      auto by = sameConstant(i.getOperand(1));
+      if (!x || !by || mask || *by >= w)
+        return std::nullopt;
+      return shifted(*x, op == Instruction::Shl, *by);
+    }
+    case Instruction::Add:
+    case Instruction::Sub: {
+      auto x = whole(i.getOperand(0)), y = whole(i.getOperand(1));
+      if (!x || !y || mask)
+        return std::nullopt;
+      static const int add[] = {OP_VADD8, OP_VADD16, OP_VADD32, OP_VADD64},
+                       sub[] = {OP_VSUB8, OP_VSUB16, OP_VSUB32, OP_VSUB64};
+      return lanewise(*x, *y, (op == Instruction::Add ? add : sub)[Log2_32(w) - 3]);
+    }
+    default:
+      return std::nullopt;
+    }
+  }
   Lanes lanes(Value *v) {
     auto it = vectors.find(v);
     if (it != vectors.end())
       return it->second;
+    if (auto kept = wholes.find(v); kept != wholes.end())
+      return split(kept->second);
     auto *c = dyn_cast<Constant>(v);
     if (!c)
       unsupported("vector source", v);
@@ -1599,11 +1968,28 @@ struct Import {
   Id vectorOp(Instruction &i) {
     auto op = i.getOpcode();
     auto *t = i.getType();
+    if (auto r = wholeOp(i)) {
+      // PHIs read lanes at the end of each way in, when nothing more can be
+      // computed there.
+      if (any_of(i.users(), [](User *u) { return isa<PHINode>(u); }))
+        vectors[&i] = split(*r);
+      wholes.insert({&i, std::move(*r)});
+      return none;
+    }
     if (op == Instruction::Store) {
       auto &st = cast<StoreInst>(i);
       auto [n, w] = shape(st.getValueOperand()->getType());
       if (!st.isSimple() || st.getPointerAddressSpace() || w < 8)
         unsupported("vector store", &i);
+      if (auto v = whole(st.getValueOperand())) {
+        Id p = val(st.getPointerOperand());
+        if (v->word())
+          simpleStore(p, 0, v->parts[0], v->size() / 8);
+        else
+          for (unsigned k = 0; k < v->parts.size(); k++)
+            sg_storemem(h, p, v->parts[k], 16 * k, 16, 0);
+        return none;
+      }
       auto l = lanes(st.getValueOperand());
       Id p = val(st.getPointerOperand());
       for (unsigned k = 0; k < n; k++)
@@ -1612,6 +1998,18 @@ struct Import {
     }
     if (op == Instruction::ExtractElement) {
       auto idx = dyn_cast<ConstantInt>(i.getOperand(1));
+      if (auto it = wholes.find(i.getOperand(0));
+          it != wholes.end() && !vectors.contains(i.getOperand(0)) && idx &&
+          idx->getValue().ult(it->second.n)) {
+        auto &v = it->second;
+        unsigned at = idx->getZExtValue() * v.lane;
+        Id x = v.word() ? v.parts[0]
+                        : emit(at % 128 < 64 ? OP_VLOW64 : OP_VHIGH64, T_I64,
+                               v.parts[at / 128]);
+        if (at % 64)
+          x = emit(OP_LSHR, T_I64, x, icon(at % 64));
+        return norm(x, v.mask ? 1 : v.lane);
+      }
       auto l = lanes(i.getOperand(0));
       if (!idx || idx->getValue().uge(l.size()))
         unsupported("vector index", &i);
@@ -1623,6 +2021,8 @@ struct Import {
           !i.getOperand(0)->getType()->getScalarType()->isIntegerTy() ||
           n * w != bits(t))
         unsupported("vector bitcast", &i);
+      if (auto v = whole(i.getOperand(0)); v && !v->mask && v->word())
+        return v->parts[0];
       auto l = lanes(i.getOperand(0));
       Id x = l.front();
       for (unsigned k = 1; k < n; k++)
@@ -1632,6 +2032,21 @@ struct Import {
     if (auto *c = dyn_cast<CallInst>(&i); c && reduction(c->getIntrinsicID())) {
       if (c->hasOperandBundles())
         unsupported("reduction bundle", &i);
+      // Whether all of the lanes are true, or any.
+      if (auto v = whole(c->getArgOperand(0));
+          v && v->mask &&
+          (c->getIntrinsicID() == Intrinsic::vector_reduce_and ||
+           c->getIntrinsicID() == Intrinsic::vector_reduce_or)) {
+        bool every = c->getIntrinsicID() == Intrinsic::vector_reduce_and;
+        Id x = v->parts[0];
+        for (unsigned k = 1; k < v->parts.size(); k++)
+          x = packed(every ? OP_VAND : OP_VOR, x, v->parts[k]);
+        if (!v->word())
+          x = emit(every ? OP_AND : OP_OR, T_I64, emit(OP_VLOW64, T_I64, x),
+                   emit(OP_VHIGH64, T_I64, x));
+        return emit(OP_ICMP, T_I64, x, icon(every ? ones(v->size()) : 0), none,
+                    every ? 0 : 1);
+      }
       auto l = lanes(c->getArgOperand(0));
       Id x = l.front();
       auto kind = c->getIntrinsicID();
@@ -2539,6 +2954,7 @@ struct Import {
     directCopies.clear();
     high.clear();
     vectors.clear();
+    wholes.clear();
     blocks.clear();
     va = none;
     for (auto &a : fn.args()) {

@@ -385,6 +385,7 @@ with tempfile.TemporaryDirectory(prefix="rustc-test-", dir=build) as path:
         "unwinding": check_rustc(tmp, "test/unwinding.rs"),
         "references": check_rustc(tmp, "test/references.rs"),
         "choices": check_rustc(tmp, "test/choices.rs"),
+        "vectors": check_rustc(tmp, "test/vectors.rs"),
         "frames": check_frames(tmp),
         "scale": check_scale(tmp),
     }
