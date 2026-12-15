@@ -46,7 +46,7 @@
           (mut nlocal) 0
           (mut nextdef) 0
           (mut nundef) 0]
-      (for _ (range 0 nsyms) (push! (mut sym-map) 0))
+      (for _ (range 0 nsyms) (push! (mut sym-map) -1))
       (for i (range 0 nsyms)
         (let [s (asm/sym-at a (cast u32 i))]
           (when (and (>= (.sect s) 0) (= (.binding s) (: 0 u8)))
@@ -61,7 +61,9 @@
             (set! nextdef (+ nextdef 1)))))
       (for i (range 0 nsyms)
         (let [s (asm/sym-at a (cast u32 i))]
-          (when (< (.sect s) 0)
+          ;; A private function with all calls inlined has no definition
+          ;; to publish. Only external references can remain undefined.
+          (when (and (< (.sect s) 0) (!= (.binding s) (: 0 u8)))
             (set! (mut sym-map) i (len order))
             (push! (mut order) i)
             (set! nundef (+ nundef 1)))))
@@ -107,6 +109,7 @@
                       sym-i (get sym-map (cast i64 (.sym r)))
                       kind (cast i64 (.kind r))
                       addend (.addend r)]
+                  (when (< sym-i 0) (panic "missing local relocation target {}" (.sym r)))
                   ;; For PAGE21 / PAGEOFF12 with non-zero addend, emit ARM64_RELOC_ADDEND first
                   (when (and (!= addend 0) (or (= kind asm/R-PAGE21) (= kind asm/R-PAGEOFF12)))
                     (buf/emit32! rb (cast u32 (.off r)))

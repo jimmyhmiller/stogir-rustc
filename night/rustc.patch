@@ -6,13 +6,133 @@
 +#![feature(rustc_private)]
  #![feature(extern_types)]
  #![feature(file_buffered)]
-@@ -16,4 +17,5 @@
+@@ -15,4 +16,9 @@
+ #![feature(try_blocks)]
  // tidy-alphabetical-end
-
++
 +extern crate rustc_driver;
++mod phases;
++mod pipeline;
++mod timing;
+
  use std::any::Any;
- use std::ffi::CStr;
-@@ -529,2 +531,7 @@
+@@ -75,5 +81,5 @@
+
+ #[derive(Clone)]
+-pub struct LlvmCodegenBackend(());
++pub struct LlvmCodegenBackend(std::sync::OnceLock<bool>);
+
+ struct TimeTraceProfiler {}
+@@ -101,4 +107,5 @@
+         methods: &[AllocatorMethod],
+     ) -> ModuleLlvm {
++        let _sg = phases::start("lower");
+         let module_llvm = ModuleLlvm::new_metadata(tcx, module_name);
+         let cx =
+@@ -114,4 +121,5 @@
+         cgu_name: Symbol,
+     ) -> (ModuleCodegen<ModuleLlvm>, u64) {
++        let _sg = phases::start("lower");
+         base::compile_codegen_unit(tcx, cgu_name)
+     }
+@@ -168,4 +176,5 @@
+         modules: Vec<ThinLtoInput<Self>>,
+     ) -> (Vec<ThinModule<Self>>, Vec<WorkProduct>) {
++        let _sg = phases::start("index");
+         back::lto::run_thin(
+             cgcx,
+@@ -205,4 +214,5 @@
+     }
+     fn serialize_module(module: Self::Module, is_thin: bool) -> Self::ModuleBuffer {
++        let _sg = phases::start("serialize");
+         back::lto::ModuleBuffer::new(module.llmod(), is_thin)
+     }
+@@ -211,5 +221,5 @@
+ impl LlvmCodegenBackend {
+     pub fn new() -> Box<dyn CodegenBackend> {
+-        Box::new(LlvmCodegenBackend(()))
++        Box::new(LlvmCodegenBackend(Default::default()))
+     }
+ }
+@@ -220,6 +230,14 @@
+     }
+
++    // rustc schedules local ThinLTO even without -Clto at release levels.
++    // A native Stogir session has no LLVM link-time pipeline.
++    fn thin_lto_supported(&self) -> bool {
++        *self.0.get().expect("backend not initialized")
++    }
++
+     fn init(&self, sess: &Session) {
++        let _sg = phases::start("init");
+         llvm_util::init(sess); // Make sure llvm is inited
++        self.0.set(pipeline::llvm_reason(sess).is_some()).unwrap();
+
+         // autodiff is based on Enzyme, a library which we might not have available, when it was
+@@ -247,4 +265,5 @@
+
+     fn provide(&self, providers: &mut Providers) {
++        phases::observe(providers);
+         providers.queries.global_backend_features =
+             |tcx, ()| llvm_util::global_llvm_features(tcx.sess, false)
+@@ -374,5 +393,9 @@
+
+     fn codegen_crate<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
++        let _sg = phases::start("codegen");
+         use rustc_session::config::Offload;
++        if let Some(reason) = pipeline::llvm_reason(tcx.sess) {
++            pipeline::require_llvm(tcx.dcx(), reason);
++        }
+
+         if tcx.sess.opts.unstable_opts.offload.iter().any(|o| matches!(o, Offload::Device(_)))
+@@ -394,5 +417,5 @@
+         }
+
+-        Box::new(rustc_codegen_ssa::base::codegen_crate(LlvmCodegenBackend(()), tcx))
++        Box::new(rustc_codegen_ssa::base::codegen_crate(self.clone(), tcx))
+     }
+
+@@ -405,4 +428,5 @@
+         crate_info: &CrateInfo,
+     ) -> (CompiledModules, WorkProductMap) {
++        let _sg = phases::start("join");
+         let (compiled_modules, work_products) = ongoing_codegen
+             .downcast::<rustc_codegen_ssa::back::write::OngoingCodegen<LlvmCodegenBackend>>()
+@@ -442,4 +466,5 @@
+         outputs: &OutputFilenames,
+     ) {
++        let _sg = phases::start("link");
+         use rustc_codegen_ssa::back::link::link_binary;
+
+@@ -461,4 +486,5 @@
+
+ pub struct ModuleLlvm {
++    route: pipeline::Route,
+     llcx: &'static mut llvm::Context,
+     llmod_raw: *const llvm::Module,
+@@ -479,4 +505,5 @@
+             let llmod_raw = context::create_module(tcx, llcx, mod_name) as *const _;
+             ModuleLlvm {
++                route: pipeline::Route::new(tcx.sess),
+                 llmod_raw,
+                 llcx,
+@@ -492,4 +519,5 @@
+             let llmod_raw = context::create_module(tcx, llcx, mod_name) as *const _;
+             ModuleLlvm {
++                route: pipeline::Route::new(tcx.sess),
+                 llmod_raw,
+                 llcx,
+@@ -512,5 +540,8 @@
+             let tm = tm_factory(dcx, TargetMachineFactoryConfig::new(cgcx, name.to_str().unwrap()));
+
+-            ModuleLlvm { llmod_raw, llcx, tm: ManuallyDrop::new(tm) }
++            ModuleLlvm {
++                route: pipeline::Route::Llvm(c"LLVM LTO"),
++                llmod_raw, llcx, tm: ManuallyDrop::new(tm),
++            }
+         }
+     }
+@@ -529,2 +560,7 @@
      }
  }
 +
@@ -22,87 +142,75 @@
 +}
 --- a/back/write.rs
 +++ b/back/write.rs
-@@ -51,4 +51,7 @@
- }
-
-+#[path = "timing.rs"]
-+mod timing;
-+
- fn write_output_file<'ll>(
-     dcx: DiagCtxtHandle<'_>,
-@@ -61,4 +64,5 @@
-     self_profiler_ref: &SelfProfilerRef,
-     verify_llvm_ir: bool,
-+    stogir_level: Option<config::OptLevel>,
- ) {
-     debug!("write_output_file output={:?} dwo_output={:?}", output, dwo_output);
-@@ -71,4 +75,50 @@
-         std::ptr::null()
+@@ -775,4 +775,6 @@
      };
-+    // Keep rustc's IR, passes, incremental cache and linker. Account for
-+    // every native object request, including modes delegated back to LLVM.
-+    unsafe extern "C" {
-+        fn sg_rust_emit(
-+            module: *const llvm::Module,
-+            output: *const c_char,
-+            verify: bool,
-+            level: *const c_char,
-+            unsupported: *const c_char,
-+        ) -> i32;
-+    }
-+    let _timer;
-+    if matches!(file_type, llvm::FileType::ObjectFile) {
-+        _timer = timing::Emission::start(output);
-+        use config::OptLevel::*;
-+        let level = match stogir_level {
-+            Some(No) => c"0",
-+            Some(Less) => c"1",
-+            Some(More) => c"2",
-+            Some(Aggressive) => c"3",
-+            Some(Size) => c"s",
-+            Some(SizeMin) => c"z",
-+            None => c"offload",
-+        };
-+        let unsupported = if stogir_level.is_none() {
-+            c"offload host object".as_ptr()
-+        } else if dwo_output.is_some() {
-+            c"split DWARF file".as_ptr()
-+        } else if no_builtins {
-+            c"no_builtins".as_ptr()
-+        } else if matches!(stogir_level, Some(Size | SizeMin)) {
-+            c"size optimization".as_ptr()
-+        } else {
-+            std::ptr::null()
-+        };
-+        match unsafe {
-+            sg_rust_emit(m, output_c.as_ptr(), verify_llvm_ir, level.as_ptr(), unsupported)
-+        } {
-+            1 => {
-+                record_artifact_size(self_profiler_ref, "object_file", output);
-+                return;
-+            }
-+            0 => {}
-+            _ => dcx.fatal("Stogir failed to emit a Rust object"),
-+        }
-+    }
+
++    crate::pipeline::require_llvm(dcx, c"LLVM optimization");
++    let sg_opt = crate::phases::start(if is_lto { "post" } else { "pre" });
      let result = unsafe {
-         let pm = llvm::LLVMCreatePassManager();
-@@ -885,4 +935,5 @@
-                 prof,
-                 true,
-+                None,
-             );
-             // We ignore cgcx.save_temps here and unconditionally always keep our `device.bin` artifact.
-@@ -1120,4 +1171,5 @@
-                 prof,
-                 config.verify_llvm_ir,
-+                None,
-             );
-         }
-@@ -1153,4 +1205,6 @@
-                     prof,
-                     config.verify_llvm_ir,
-+                    // The synthetic allocator module has no requested opt level.
-+                    Some(config.opt_level.unwrap_or(config::OptLevel::No)),
-                 );
-             }
+         llvm::LLVMRustOptimize(
+@@ -815,4 +817,5 @@
+         )
+     };
++    drop(sg_opt);
+
+     if cgcx.target_is_like_gpu
+@@ -902,17 +905,22 @@
+     config: &ModuleConfig,
+ ) {
+-    let _timer = prof.generic_activity_with_arg("LLVM_module_optimize", &*module.name);
+-
+     let dcx = DiagCtxt::new(Box::new(shared_emitter.clone()));
+     let dcx = dcx.handle();
++
++    if module.kind == ModuleKind::Regular {
++        save_temp_bitcode(cgcx, module, "no-opt");
++    }
++
++    // Import rustc's original SSA directly. A declined unit remains intact
++    // for the original optimizer and writer below.
++    if crate::pipeline::try_native(cgcx, dcx, module, config) {
++        return;
++    }
++
++    let _timer = prof.generic_activity_with_arg("LLVM_module_optimize", &*module.name);
+
+     let llcx = &*module.module_llvm.llcx;
+     let _handlers =
+         DiagnosticHandlers::new(cgcx, shared_emitter, llcx, module, CodegenDiagnosticsStage::Opt);
+-
+-    if module.kind == ModuleKind::Regular {
+-        save_temp_bitcode(cgcx, module, "no-opt");
+-    }
+-
+     // FIXME(ZuseZ4): support SanitizeHWAddress and prevent illegal/unsupported opts
+
+@@ -1124,8 +1132,14 @@
+
+         match config.emit_obj {
++            EmitObj::ObjectCode(_) if matches!(module.module_llvm.route, crate::pipeline::Route::Emitted) => {
++                record_artifact_size(prof, "object_file", &obj_out);
++            }
+             EmitObj::ObjectCode(_) => {
+                 let _timer =
+                     prof.generic_activity_with_arg("LLVM_module_codegen_emit_obj", &*module.name);
+
++                let _sg_emit = crate::phases::start("llvm_emit");
++                let _sg_timer = crate::timing::Emission::start(&obj_out);
++                crate::pipeline::record_llvm(dcx, &module.module_llvm, config, &obj_out);
+                 let dwo_out = cgcx.output_filenames.temp_path_dwo_for_cgu(&module.name);
+                 let dwo_out = match (cgcx.split_debuginfo, cgcx.split_dwarf_kind) {
+--- a/back/lto.rs
++++ b/back/lto.rs
+@@ -708,4 +708,5 @@
+
+     let module_name = &thin_module.shared.module_names[thin_module.idx];
++    let sg_prepare = crate::phases::start("import");
+
+     // Right now the implementation we've got only works over serialized
+@@ -778,4 +779,5 @@
+         {
+             info!("running thin lto passes over {}", module.name);
++            drop(sg_prepare);
+             run_pass_manager(cgcx, prof, dcx, &mut module, true);
+             save_temp_bitcode(cgcx, &module, "thin-lto-after-pm");

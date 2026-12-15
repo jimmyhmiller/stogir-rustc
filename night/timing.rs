@@ -19,7 +19,7 @@ fn thread_ns() -> u64 {
 
 pub(super) struct Emission<'a> {
     output: &'a Path,
-    trace: OsString,
+    trace: Option<OsString>,
     start: Instant,
     cpu: u64,
 }
@@ -29,15 +29,20 @@ impl<'a> Emission<'a> {
         let trace = std::env::var_os("SG_TIMINGS")?;
         Some(Self {
             output,
-            trace,
+            trace: Some(trace),
             start: Instant::now(),
             cpu: thread_ns(),
         })
+    }
+
+    pub(super) fn cancel(&mut self) {
+        self.trace = None;
     }
 }
 
 impl Drop for Emission<'_> {
     fn drop(&mut self) {
+        let Some(trace) = &self.trace else { return };
         let cpu = thread_ns() - self.cpu;
         let wall = self.start.elapsed().as_nanos();
         let path = self
@@ -52,7 +57,7 @@ impl Drop for Emission<'_> {
         let mut log = OpenOptions::new()
             .create(true)
             .append(true)
-            .open(&self.trace)
+            .open(trace)
             .expect("opening SG_TIMINGS");
         log.write_all(line.as_bytes()).expect("writing SG_TIMINGS");
     }

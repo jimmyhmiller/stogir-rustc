@@ -1,0 +1,897 @@
+// DWARF 4 for the direct AArch64 backend. This is a consumer of rustc's
+// metadata, independent of LLVM's optimizer, instruction selection and MC.
+#include "dwarf.h"
+#include "bridge.h"
+#include <algorithm>
+#include <deque>
+#include <llvm/ADT/SmallString.h>
+#include <llvm/ADT/StringMap.h>
+#include <llvm/BinaryFormat/Dwarf.h>
+#include <llvm/IR/Constants.h>
+#include <llvm/IR/DebugInfoMetadata.h>
+#include <llvm/IR/DebugProgramInstruction.h>
+#include <llvm/IR/Instructions.h>
+#include <llvm/IR/Module.h>
+#include <llvm/Support/Path.h>
+#include <map>
+#include <stdexcept>
+#include <vector>
+
+using namespace llvm;
+using namespace llvm::dwarf;
+namespace stogir {
+namespace {
+struct Reloc {
+  uint32_t at, symbol;
+  bool text;
+};
+
+struct Bytes : std::vector<uint8_t> {
+  void byte(uint8_t n) { push_back(n); }
+  void put(uint64_t n, unsigned width) {
+    for (unsigned i = 0; i < width; ++i) {
+      byte(n);
+      n >>= 8;
+    }
+  }
+  void patch(unsigned pos, uint32_t n) {
+    for (unsigned i = 0; i < 4; ++i)
+      (*this)[pos + i] = n >> (8 * i);
+  }
+  void uleb(uint64_t n) {
+    do {
+      uint8_t b = n & 127;
+      n >>= 7;
+      byte(n ? b | 128 : b);
+    } while (n);
+  }
+  void sleb(int64_t n) {
+    while (true) {
+      uint8_t b = n & 127;
+      n >>= 7;
+      if ((n == 0 && !(b & 64)) || (n == -1 && (b & 64))) {
+        byte(b);
+        break;
+      }
+      byte(b | 128);
+    }
+  }
+  void append(ArrayRef<uint8_t> b) { insert(end(), b.begin(), b.end()); }
+  void string(StringRef s) {
+    insert(end(), s.begin(), s.end());
+    byte(0);
+  }
+};
+
+struct Section : Bytes {
+  std::vector<Reloc> relocs;
+  void address(uint32_t symbol, uint64_t offset) {
+    relocs.push_back({uint32_t(size()), symbol, true});
+    put(offset, 8);
+  }
+  // Names are string literals. The assembler borrows them until publication.
+  void write(uint64_t h, const char *name) {
+    if (empty())
+      return;
+    auto section = sg_debug_section(h, (int8_t *)name, data(), size());
+    for (auto &r : relocs) {
+      if (r.text)
+        sg_debug_reloc(h, section, r.at, r.symbol);
+      else
+        sg_reloc(h, section, r.at, r.symbol, 0);
+    }
+  }
+};
+
+struct Entry;
+struct AttributeValue {
+  unsigned name, form;
+  uint64_t value;
+  Entry *ref = nullptr;
+  Bytes expression;
+  uint32_t symbol = UINT32_MAX;
+};
+struct Entry {
+  unsigned tag, offset = 0;
+  std::vector<AttributeValue> attrs;
+  std::vector<Entry *> children;
+  explicit Entry(unsigned tag) : tag(tag) {}
+  void attr(unsigned name, unsigned form, uint64_t n = 0) {
+    attrs.push_back({name, form, n});
+  }
+  void number(unsigned name, uint64_t value) {
+    attr(name, DW_FORM_udata, value);
+  }
+  void flag(unsigned name) { attr(name, DW_FORM_flag_present); }
+  void ref(unsigned name, Entry *to) {
+    if (!to)
+      return;
+    attr(name, DW_FORM_ref4);
+    attrs.back().ref = to;
+  }
+  void text(uint32_t symbol, uint64_t low, uint64_t high) {
+    attr(DW_AT_low_pc, DW_FORM_addr, low);
+    attrs.back().symbol = symbol;
+    attr(DW_AT_high_pc, DW_FORM_data4, high - low);
+  }
+  void expr(unsigned name, Bytes b, uint32_t symbol = UINT32_MAX) {
+    attr(name, DW_FORM_exprloc);
+    attrs.back().expression = std::move(b);
+    attrs.back().symbol = symbol;
+  }
+};
+
+// All references are local to one compilation unit. Allocate DIEs before
+// walking their children so mutually recursive types can refer forward.
+struct Tree {
+  std::deque<Entry> arena;
+  Entry *root = &arena.emplace_back(DW_TAG_compile_unit);
+  Section info, abbrev, strings;
+  StringMap<uint32_t> offsets;
+  std::map<std::vector<unsigned>, unsigned> codes;
+  std::vector<std::pair<unsigned, Entry *>> refs;
+  Entry *child(Entry *parent, unsigned tag) {
+    auto *e = &arena.emplace_back(tag);
+    parent->children.push_back(e);
+    return e;
+  }
+  void string(Entry *e, unsigned name, StringRef s) {
+    if (s.empty())
+      return;
+    auto [it, added] = offsets.try_emplace(s, strings.size());
+    if (added)
+      strings.string(s);
+    e->attr(name, DW_FORM_strp, it->second);
+  }
+  void emit(Entry *e) {
+    e->offset = info.size();
+    std::vector<unsigned> key{e->tag, !e->children.empty()};
+    for (const auto &a : e->attrs) {
+      key.push_back(a.name);
+      key.push_back(a.form);
+    }
+    auto [it, added] = codes.try_emplace(std::move(key), codes.size() + 1);
+    if (added) {
+      abbrev.uleb(it->second);
+      for (auto x : it->first)
+        abbrev.uleb(x);
+      abbrev.put(0, 2);
+    }
+    info.uleb(it->second);
+    for (const auto &a : e->attrs) {
+      switch (a.form) {
+      case DW_FORM_flag_present:
+        break;
+      case DW_FORM_addr:
+        info.address(a.symbol, a.value);
+        break;
+      case DW_FORM_ref4:
+        refs.emplace_back(info.size(), a.ref);
+        info.put(0, 4);
+        break;
+      case DW_FORM_strp:
+      case DW_FORM_sec_offset:
+      case DW_FORM_data4:
+        info.put(a.value, 4);
+        break;
+      case DW_FORM_data2:
+        info.put(a.value, 2);
+        break;
+      case DW_FORM_sdata:
+        info.sleb(a.value);
+        break;
+      case DW_FORM_udata:
+        info.uleb(a.value);
+        break;
+      case DW_FORM_exprloc:
+        info.uleb(a.expression.size());
+        if (a.symbol != UINT32_MAX)
+          info.relocs.push_back({uint32_t(info.size() + 1), a.symbol, false});
+        info.append(a.expression);
+        break;
+      default:
+        throw std::logic_error("unknown DWARF attribute form");
+      }
+    }
+    for (auto *c : e->children)
+      emit(c);
+    if (!e->children.empty())
+      info.byte(0);
+  }
+  void publish(uint64_t h) {
+    info.put(0, 4);
+    info.put(4, 2);
+    info.put(0, 4);
+    info.byte(8);
+    emit(root);
+    for (auto [at, target] : refs) {
+      if (!target->offset)
+        throw std::logic_error("unresolved DWARF type");
+      info.patch(at, target->offset);
+    }
+    info.patch(0, info.size() - 4);
+    abbrev.byte(0);
+    info.write(h, "__debug_info");
+    abbrev.write(h, "__debug_abbrev");
+    strings.write(h, "__debug_str");
+  }
+};
+
+struct FileTable {
+  std::vector<std::string> files;
+  StringMap<unsigned> indices;
+  unsigned index(const DIFile *file) {
+    if (!file || file->getFilename().empty())
+      return 0;
+    SmallString<128> path;
+    if (!sys::path::is_absolute(file->getFilename()))
+      path = file->getDirectory();
+    sys::path::append(path, file->getFilename());
+    auto [it, added] = indices.try_emplace(path, files.size() + 1);
+    if (added)
+      files.emplace_back(path.str());
+    return it->second;
+  }
+  void decl(Entry *e, const DIFile *file, unsigned line) {
+    if (auto id = index(file))
+      e->number(DW_AT_decl_file, id);
+    if (line)
+      e->number(DW_AT_decl_line, line);
+  }
+};
+
+struct Lines : FileTable {
+  Section body;
+  unsigned pc = 0, file = 1, column = 0;
+  int64_t line = 1;
+  bool prologue = false;
+  void begin(uint32_t symbol, unsigned base) {
+    pc = 0;
+    file = 1;
+    line = 1;
+    column = 0;
+    prologue = true;
+    body.byte(0);
+    body.uleb(9);
+    body.byte(DW_LNE_set_address);
+    body.address(symbol, base);
+  }
+  void advance(unsigned to) {
+    if (to < pc)
+      throw std::logic_error("non-monotonic source location");
+    if (to != pc) {
+      body.byte(DW_LNS_advance_pc);
+      body.uleb(to - pc);
+      pc = to;
+    }
+  }
+  void row(unsigned at, const DIFile *f, int64_t l, unsigned c, bool code) {
+    unsigned id = index(f);
+    if (!id)
+      return;
+    advance(at);
+    if (id != file) {
+      body.byte(DW_LNS_set_file);
+      body.uleb(id);
+      file = id;
+    }
+    if (line != l) {
+      body.byte(DW_LNS_advance_line);
+      body.sleb(l - line);
+      line = l;
+    }
+    if (column != c) {
+      body.byte(DW_LNS_set_column);
+      body.uleb(c);
+      column = c;
+    }
+    if (code && prologue && l) {
+      body.byte(DW_LNS_set_prologue_end);
+      prologue = false;
+    }
+    body.byte(DW_LNS_copy);
+  }
+  void end(unsigned size) {
+    advance(size);
+    body.byte(0);
+    body.uleb(1);
+    body.byte(DW_LNE_end_sequence);
+  }
+  void publish(uint64_t h) {
+    Section out;
+    out.put(0, 4);
+    out.put(4, 2);
+    out.put(0, 4);
+    // Minimum instruction length, maximum operations, default is_stmt,
+    // line base, line range, opcode base and standard operand counts.
+    out.append({1, 1, 1, 251, 14, 13, 0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1});
+    out.byte(0);
+    for (const auto &path : files) {
+      out.string(path);
+      out.put(0, 3);
+    }
+    out.byte(0);
+    out.patch(6, out.size() - 10);
+    for (auto r : body.relocs) {
+      r.at += out.size();
+      out.relocs.push_back(r);
+    }
+    out.append(body);
+    out.patch(0, out.size() - 4);
+    out.write(h, "__debug_line");
+  }
+};
+
+struct Types : Tree {
+  Lines lines;
+  DenseMap<const Metadata *, Entry *> entries;
+  Entry *space(const DIScope *s) {
+    if (!s || isa<DIFile, DICompileUnit>(s))
+      return root;
+    if (auto *e = entries.lookup(s))
+      return e;
+    if (auto *ns = dyn_cast<DINamespace>(s)) {
+      auto *e = child(space(ns->getScope()), DW_TAG_namespace);
+      entries[ns] = e;
+      string(e, DW_AT_name, ns->getName());
+      return e;
+    }
+    if (auto *t = dyn_cast<DIType>(s))
+      return type(t);
+    return root;
+  }
+
+  void templates(Entry *e, DITemplateParameterArray params) {
+    for (auto *p : params) {
+      if (!p)
+        continue;
+      auto *a = child(e, p->getTag());
+      string(a, DW_AT_name, p->getName());
+      a->ref(DW_AT_type, type(p->getType()));
+      if (auto *v = dyn_cast<DITemplateValueParameter>(p))
+        if (auto *c = mdconst::dyn_extract_or_null<ConstantInt>(v->getValue()))
+          constant(a, DW_AT_const_value, c->getValue(), true);
+    }
+  }
+
+  static void constant(Entry *e, unsigned field, const APInt &bits,
+                       bool isUnsigned) {
+    if (isUnsigned && bits.isIntN(64))
+      e->number(field, bits.getZExtValue());
+    else if (!isUnsigned && bits.isSignedIntN(64))
+      e->attr(field, DW_FORM_sdata, bits.getSExtValue());
+    else
+      throw std::runtime_error("DWARF constant wider than 64 bits");
+  }
+
+  Entry *member(Entry *p, const DIDerivedType *m) {
+    auto *e = child(p, DW_TAG_member);
+    string(e, DW_AT_name, m->getName());
+    lines.decl(e, m->getFile(), m->getLine());
+    if (m->isArtificial())
+      e->flag(DW_AT_artificial);
+    if (m->getOffsetInBits() % 8)
+      throw std::runtime_error("DWARF bit field");
+    e->number(DW_AT_data_member_location, m->getOffsetInBits() / 8);
+    e->ref(DW_AT_type, type(m->getBaseType()));
+    return e;
+  }
+
+  void composite(Entry *e, const DICompositeType *c) {
+    e->ref(DW_AT_type, type(c->getBaseType()));
+    if (auto *d = c->getDiscriminator())
+      e->ref(DW_AT_discr, member(e, d));
+    for (auto *element : c->getElements()) {
+      if (auto *m = dyn_cast<DIDerivedType>(element);
+          m && m->getTag() == DW_TAG_member) {
+        Entry *p = e;
+        if (c->getTag() == DW_TAG_variant_part) {
+          p = child(e, DW_TAG_variant);
+          if (auto *v =
+                  mdconst::dyn_extract_or_null<ConstantInt>(m->getExtraData()))
+            constant(p, DW_AT_discr_value, v->getValue(), true);
+        }
+        member(p, m);
+      } else if (auto *v = dyn_cast<DIEnumerator>(element)) {
+        auto *a = child(e, DW_TAG_enumerator);
+        string(a, DW_AT_name, v->getName());
+        constant(a, DW_AT_const_value, v->getValue(), v->isUnsigned());
+      } else if (auto *r = dyn_cast<DISubrange>(element)) {
+        auto *a = child(e, DW_TAG_subrange_type);
+        if (auto *n =
+                mdconst::dyn_extract_or_null<ConstantInt>(r->getRawCountNode());
+            n && !n->isNegative())
+          a->number(DW_AT_count, n->getZExtValue());
+        if (auto *n = mdconst::dyn_extract_or_null<ConstantInt>(
+                r->getRawLowerBound()))
+          a->attr(DW_AT_lower_bound, DW_FORM_sdata, n->getSExtValue());
+      } else if (auto *t = dyn_cast<DIType>(element)) {
+        type(t);
+      } else
+        throw std::runtime_error("unsupported DWARF composite member");
+    }
+    templates(e, c->getTemplateParams());
+  }
+
+  Entry *type(const DIType *t) {
+    if (!t)
+      return nullptr;
+    if (auto *known = entries.lookup(t))
+      return known;
+    // Resolve the scope first. A container may itself discover this type.
+    auto *parent = space(t->getScope());
+    if (auto *known = entries.lookup(t))
+      return known;
+    auto *e = child(parent, t->getTag());
+    entries[t] = e;
+    string(e, DW_AT_name, t->getName());
+    lines.decl(e, t->getFile(), t->getLine());
+    if (t->isForwardDecl())
+      e->flag(DW_AT_declaration);
+    if (t->getTag() != DW_TAG_variant_part && !isa<DISubroutineType>(t) &&
+        !t->isForwardDecl())
+      e->number(DW_AT_byte_size, (t->getSizeInBits() + 7) / 8);
+    if (auto *b = dyn_cast<DIBasicType>(t)) {
+      if (b->getEncoding())
+        e->number(DW_AT_encoding, b->getEncoding());
+    } else if (auto *d = dyn_cast<DIDerivedType>(t)) {
+      e->ref(DW_AT_type, type(d->getBaseType()));
+    } else if (auto *c = dyn_cast<DICompositeType>(t)) {
+      composite(e, c);
+    } else if (auto *s = dyn_cast<DISubroutineType>(t)) {
+      unsigned i = 0;
+      for (auto *arg : s->getTypeArray()) {
+        if (!i++)
+          e->ref(DW_AT_type, type(arg));
+        else if (!arg)
+          child(e, DW_TAG_unspecified_parameters);
+        else
+          child(e, DW_TAG_formal_parameter)->ref(DW_AT_type, type(arg));
+      }
+    } else
+      throw std::runtime_error("unsupported DWARF type");
+    return e;
+  }
+
+  Entry *subprogram(const DISubprogram *sp, bool abstract) {
+    if (abstract)
+      if (auto *prior = entries.lookup(sp))
+        return prior;
+    auto *e = child(space(sp->getScope()), DW_TAG_subprogram);
+    if (abstract) {
+      e->number(DW_AT_inline, DW_INL_inlined);
+      entries[sp] = e;
+    }
+    string(e, DW_AT_name, sp->getName());
+    string(e, DW_AT_linkage_name, sp->getLinkageName());
+    lines.decl(e, sp->getFile(), sp->getLine());
+    if (!sp->isLocalToUnit())
+      e->flag(DW_AT_external);
+    if (sp->isArtificial())
+      e->flag(DW_AT_artificial);
+    if (auto *t = sp->getType(); t && t->getTypeArray().size())
+      e->ref(DW_AT_type, type(t->getTypeArray()[0]));
+    templates(e, sp->getTemplateParams());
+    return e;
+  }
+};
+
+struct Place {
+  const DbgVariableRecord *record;
+  const Value *value;
+  uint32_t cir;
+  int64_t displacement;
+};
+struct Range {
+  uint32_t start, end;
+};
+struct Block {
+  Entry *entry;
+  Block *parent;
+  SmallVector<Range, 2> ranges;
+  void include(uint32_t start, uint32_t end) {
+    if (start >= end)
+      return;
+    if (!ranges.empty() && ranges.back().end == start)
+      ranges.back().end = end;
+    else
+      ranges.push_back({start, end});
+    if (parent)
+      parent->include(start, end);
+  }
+};
+
+using Scope = std::pair<const DILocalScope *, const DILocation *>;
+struct Scopes {
+  Types &types;
+  DenseMap<Scope, Block *> byScope;
+  std::deque<Block> blocks;
+  static Scope key(const DILocalScope *s, const DILocation *inlined) {
+    while (auto *f = dyn_cast<DILexicalBlockFile>(s))
+      s = f->getScope();
+    return {s, inlined};
+  }
+  Scopes(Types &types, const DISubprogram *sp, Entry *e) : types(types) {
+    byScope[key(sp, nullptr)] = &blocks.emplace_back(e, nullptr);
+  }
+  Block *get(Scope k) {
+    if (auto *b = byScope.lookup(k))
+      return b;
+    auto [s, at] = k;
+    Block *parent;
+    Entry *e;
+    if (auto *lex = dyn_cast<DILexicalBlock>(s)) {
+      parent = get(key(lex->getScope(), at));
+      e = types.child(parent->entry, DW_TAG_lexical_block);
+    } else if (auto *sp = dyn_cast<DISubprogram>(s); sp && at) {
+      parent = get(key(at->getScope(), at->getInlinedAt()));
+      e = types.child(parent->entry, DW_TAG_inlined_subroutine);
+      e->ref(DW_AT_abstract_origin, types.subprogram(sp, true));
+      if (auto id = types.lines.index(at->getFile()))
+        e->number(DW_AT_call_file, id);
+      if (at->getLine())
+        e->number(DW_AT_call_line, at->getLine());
+      if (at->getColumn())
+        e->number(DW_AT_call_column, at->getColumn());
+    } else
+      throw std::runtime_error("unrelated DWARF scope");
+    auto *b = &blocks.emplace_back(e, parent);
+    byScope[k] = b;
+    return b;
+  }
+};
+} // namespace
+
+struct DebugWriter::Unit : Types {
+  Module &module;
+  uint64_t h;
+  DICompileUnit *cu;
+  uint32_t first = UINT32_MAX, base = 0, end = 0;
+  Section ranges, locations;
+  std::vector<Place> variables;
+  DenseMap<uint32_t, unsigned> tracked;
+  // Changes to each tracked value, indexed by the function's code offset.
+  using Changes = SmallVector<std::pair<uint32_t, uint64_t>, 4>;
+  std::vector<Changes> changes;
+
+  Unit(Module &m, uint64_t h) : module(m), h(h) {
+    auto *units = m.getNamedMetadata("llvm.dbg.cu");
+    if (!units || units->getNumOperands() != 1)
+      throw std::runtime_error("expected one Rust DWARF compile unit");
+    cu = cast<DICompileUnit>(units->getOperand(0));
+    if (cu->isNoDebug() || cu->isDebugDirectivesOnly() || !cu->getFile())
+      throw std::runtime_error("unsupported DWARF emission kind");
+    sg_enable_debug(h);
+    string(root, DW_AT_producer, cu->getProducer());
+    root->attr(DW_AT_language, DW_FORM_data2, DW_LANG_Rust);
+    string(root, DW_AT_name, cu->getFile()->getFilename());
+    string(root, DW_AT_comp_dir, cu->getFile()->getDirectory());
+    lines.index(cu->getFile());
+    root->attr(DW_AT_stmt_list, DW_FORM_sec_offset, 0);
+    for (auto *t : cu->getEnumTypes())
+      type(t);
+    for (auto *s : cu->getRetainedTypes())
+      if (auto *t = dyn_cast<DIType>(s))
+        type(t);
+  }
+
+  void prepare(Function &fn, const DenseMap<const Value *, uint32_t> &ids) {
+    variables.clear();
+    tracked.clear();
+    changes.clear();
+    for (auto &b : fn)
+      for (auto &i : b)
+        for (auto &record : i.getDbgRecordRange()) {
+          auto *r = dyn_cast<DbgVariableRecord>(&record);
+          if (!r)
+            continue;
+          if ((!r->isDbgDeclare() && !r->isDbgValue()) ||
+              r->getNumVariableLocationOps() != 1)
+            throw std::runtime_error("unsupported Rust debug record");
+          if (r->isKillLocation())
+            continue;
+          auto *v = r->getVariableLocationOp(0);
+          APInt displacement(64, 0);
+          if (v->getType()->isPointerTy())
+            v = v->stripAndAccumulateConstantOffsets(module.getDataLayout(),
+                                                     displacement, false);
+          auto id = ids.find(v);
+          auto cir = id == ids.end() ? UINT32_MAX : id->second;
+          variables.push_back({r, v, cir, displacement.getSExtValue()});
+          if (cir == UINT32_MAX)
+            continue;
+          if (auto *a = dyn_cast<AllocaInst>(v);
+              a && a->getAlign().value() <= 16)
+            continue;
+          if (tracked.try_emplace(cir, tracked.size()).second)
+            sg_track(h, cir);
+        }
+  }
+
+  static void fbreg(Bytes &b, int64_t offset) {
+    b.byte(DW_OP_fbreg);
+    b.sleb(offset);
+  }
+  // A declare record describes an address. A value record describes
+  // the value itself, which may in turn be a pointer to a frame object.
+  Bytes expression(const Place &p, uint64_t where = 0) {
+    Bytes b;
+    bool value = p.record->isDbgValue();
+    auto ops = p.record->getExpression()->getElements();
+    if (!ops.empty() && ops.front() == DW_OP_LLVM_fragment)
+      ops = {};
+    if (auto *n = dyn_cast<ConstantInt>(p.value);
+        n && value && n->getBitWidth() <= 64) {
+      b.byte(DW_OP_constu);
+      b.uleb(n->getZExtValue());
+    } else if (isa<ConstantPointerNull>(p.value) && value)
+      b.byte(DW_OP_lit0);
+    else if (p.cir == UINT32_MAX)
+      return b;
+    else if (!tracked.contains(p.cir)) {
+      int64_t offset = sg_stack_offset(h, p.cir);
+      if (!offset)
+        return b;
+      fbreg(b, offset + p.displacement);
+    } else if (!where)
+      return b;
+    else if ((where >> 56) == 1) {
+      unsigned reg = uint32_t(where);
+      if (reg >= 32)
+        return b;
+      if (value && !p.displacement && ops.empty()) {
+        b.byte(DW_OP_reg0 + reg);
+        return b;
+      }
+      b.byte(DW_OP_breg0 + reg);
+      b.sleb(p.displacement);
+    } else {
+      fbreg(b, int32_t(where));
+      if (value && !p.displacement && ops.empty())
+        return b;
+      b.byte(DW_OP_deref);
+      if (p.displacement) {
+        b.byte(DW_OP_consts);
+        b.sleb(p.displacement);
+        b.byte(DW_OP_plus);
+      }
+    }
+    while (!ops.empty()) {
+      auto code = ops.front();
+      ops = ops.drop_front();
+      if (code == DW_OP_LLVM_fragment)
+        break;
+      if (code == DW_OP_plus_uconst && !ops.empty()) {
+        b.byte(code);
+        b.uleb(ops.front());
+        ops = ops.drop_front();
+      } else if (code == DW_OP_deref) {
+        if (value && ops.empty()) {
+          value = false;
+          break;
+        }
+        b.byte(code);
+      } else if (code == DW_OP_stack_value)
+        value = true;
+      else
+        throw std::runtime_error("unsupported Rust debug expression");
+    }
+    if (value)
+      b.byte(DW_OP_stack_value);
+    return b;
+  }
+
+  // Stitch together a composite location over all code intervals where
+  // its pieces stay put. Unavailable pieces use an empty DW_OP_piece.
+  void locate(Entry *e, SmallVectorImpl<Place *> &pieces, uint32_t offset,
+              uint32_t size) {
+    auto fragment = [](Place *p) {
+      return p->record->getExpression()->getFragmentInfo();
+    };
+    if (pieces.size() > 1) {
+      for (auto *piece : pieces)
+        if (!fragment(piece))
+          throw std::runtime_error("multiple locations for one Rust variable");
+      llvm::sort(pieces, [&](Place *a, Place *b) {
+        return fragment(a)->OffsetInBits < fragment(b)->OffsetInBits;
+      });
+    }
+    SmallVector<uint32_t> points{0, size};
+    for (auto *p : pieces)
+      if (auto it = tracked.find(p->cir); it != tracked.end())
+        for (auto [at, _] : changes[it->second])
+          points.push_back(at);
+    llvm::sort(points);
+    points.erase(std::unique(points.begin(), points.end()), points.end());
+    auto locStart = locations.size();
+    for (size_t i = 0; i + 1 < points.size(); ++i) {
+      uint32_t start = points[i], stop = points[i + 1];
+      Bytes b;
+      bool available = false;
+      uint64_t pos = 0;
+      for (auto *p : pieces) {
+        uint64_t where = 0;
+        if (auto it = tracked.find(p->cir); it != tracked.end()) {
+          for (auto [at, w] : changes[it->second]) {
+            if (at > start)
+              break;
+            where = w;
+          }
+        }
+        auto part = expression(*p, where);
+        available |= !part.empty();
+        if (auto frag = fragment(p)) {
+          auto bit = frag->OffsetInBits, n = frag->SizeInBits;
+          if (bit < pos || bit % 8 || n % 8)
+            throw std::runtime_error(
+                "overlapping or unaligned Rust debug fragments");
+          if (bit > pos) {
+            b.byte(DW_OP_piece);
+            b.uleb((bit - pos) / 8);
+          }
+          b.append(part);
+          b.byte(DW_OP_piece);
+          b.uleb(n / 8);
+          pos = bit + n;
+        } else
+          b.append(part);
+      }
+      if (!available)
+        continue;
+      if (points.size() == 2) {
+        e->expr(DW_AT_location, std::move(b));
+        return;
+      }
+      locations.put(offset - base + start, 8);
+      locations.put(offset - base + stop, 8);
+      locations.put(b.size(), 2);
+      locations.append(b);
+    }
+    if (locations.size() != locStart) {
+      locations.put(0, 16);
+      e->attr(DW_AT_location, DW_FORM_sec_offset, locStart);
+    }
+  }
+
+  void locals(Scopes &scopes, uint32_t offset, uint32_t size) {
+    changes.resize(tracked.size());
+    int64_t count;
+    auto *data = sg_debug_data(h, 1, &count);
+    for (int64_t i = 0; i < count; i += 3)
+      changes.at(data[i]).emplace_back(data[i + 1], data[i + 2]);
+    using Key = std::pair<const DILocalVariable *, const DILocation *>;
+    DenseMap<Key, unsigned> index;
+    std::vector<SmallVector<Place *, 2>> groups;
+    for (auto &p : variables) {
+      auto *at = p.record->getDebugLoc().get();
+      Key k{p.record->getVariable(), at ? at->getInlinedAt() : nullptr};
+      auto [it, added] = index.try_emplace(k, groups.size());
+      if (added)
+        groups.emplace_back();
+      // Rust repeats the same binding on separate paths through inlined
+      // code. It still describes a single location, not a second piece.
+      auto &group = groups[it->second];
+      if (!llvm::any_of(group, [&](const Place *q) {
+            return p.value == q->value && p.displacement == q->displacement &&
+                   p.record->isDbgValue() == q->record->isDbgValue() &&
+                   p.record->getExpression() == q->record->getExpression();
+          }))
+        group.push_back(&p);
+    }
+    for (auto &group : groups) {
+      auto *r = group.front()->record;
+      auto *v = r->getVariable();
+      auto *at = r->getDebugLoc().get();
+      auto key = Scopes::key(v->getScope(), at ? at->getInlinedAt() : nullptr);
+      auto *b = scopes.byScope.lookup(key);
+      // Scopes that produced no instructions have no live location.
+      if (!b)
+        continue;
+      auto *e = child(b->entry,
+                      v->getArg() ? DW_TAG_formal_parameter : DW_TAG_variable);
+      string(e, DW_AT_name, v->getName());
+      lines.decl(e, v->getFile(), v->getLine());
+      if (v->isArtificial())
+        e->flag(DW_AT_artificial);
+      e->ref(DW_AT_type, type(v->getType()));
+      locate(e, group, offset, size);
+    }
+  }
+
+  void finish(Function &fn, uint32_t symbol) {
+    uint32_t offset = sg_symbol_offset(h, symbol),
+             size = sg_symbol_size(h, symbol);
+    if (first == UINT32_MAX) {
+      first = symbol;
+      base = offset;
+    }
+    end = offset + size;
+    auto *sp = fn.getSubprogram();
+    if (!sp)
+      return;
+    auto *e = subprogram(sp, false);
+    e->text(symbol, offset, end);
+    Bytes frame;
+    frame.byte(DW_OP_reg29);
+    e->expr(DW_AT_frame_base, std::move(frame));
+    Scopes scopes(*this, sp, e);
+    lines.begin(symbol, offset);
+    int64_t count;
+    auto *rows = sg_debug_data(h, 0, &count);
+    if (!count || rows[0])
+      lines.row(0, sp->getFile(), sp->getLine(), 0, false);
+    for (int64_t i = 0; i < count; i += 2) {
+      uint32_t start = rows[i], stop = i + 2 < count ? rows[i + 2] : size;
+      if (start == stop)
+        continue;
+      auto *loc = reinterpret_cast<const DILocation *>(rows[i + 1]);
+      lines.row(start, loc->getFile(), loc->getLine(), loc->getColumn(), true);
+      auto *b = scopes.get(Scopes::key(loc->getScope(), loc->getInlinedAt()));
+      b->include(offset + start, offset + stop);
+    }
+    lines.end(size);
+    for (auto &b : scopes.blocks) {
+      if (!b.parent)
+        continue;
+      if (b.ranges.size() == 1) {
+        auto r = b.ranges.front();
+        b.entry->text(symbol, r.start, r.end);
+      } else {
+        b.entry->attr(DW_AT_ranges, DW_FORM_sec_offset, ranges.size());
+        for (auto r : b.ranges) {
+          ranges.put(r.start - base, 8);
+          ranges.put(r.end - base, 8);
+        }
+        ranges.put(0, 16);
+      }
+    }
+    locals(scopes, offset, size);
+  }
+
+  void publish(const DenseMap<const GlobalValue *, uint32_t> &globals) {
+    if (first != UINT32_MAX)
+      root->text(first, base, end);
+    for (auto &global : module.globals()) {
+      if (global.isDeclaration())
+        continue;
+      SmallVector<DIGlobalVariableExpression *> exprs;
+      global.getDebugInfo(exprs);
+      for (auto *expr : exprs) {
+        if (!expr->getExpression()->getElements().empty())
+          throw std::runtime_error("nontrivial Rust global debug expression");
+        auto *v = expr->getVariable();
+        auto *e = child(space(v->getScope()), DW_TAG_variable);
+        string(e, DW_AT_name, v->getName());
+        string(e, DW_AT_linkage_name, v->getLinkageName());
+        lines.decl(e, v->getFile(), v->getLine());
+        if (!v->isLocalToUnit())
+          e->flag(DW_AT_external);
+        e->ref(DW_AT_type, type(v->getType()));
+        Bytes addr;
+        addr.byte(DW_OP_addr);
+        addr.put(0, 8);
+        e->expr(DW_AT_location, std::move(addr), globals.at(&global));
+      }
+    }
+    Tree::publish(h);
+    lines.publish(h);
+    ranges.write(h, "__debug_ranges");
+    locations.write(h, "__debug_loc");
+  }
+};
+
+DebugWriter::DebugWriter(Module &module, uint64_t h)
+    : unit(std::make_unique<Unit>(module, h)) {}
+DebugWriter::~DebugWriter() = default;
+void DebugWriter::prepare(Function &fn,
+                          const DenseMap<const Value *, uint32_t> &values) {
+  unit->prepare(fn, values);
+}
+void DebugWriter::finish(Function &fn, uint32_t symbol) {
+  unit->finish(fn, symbol);
+}
+void DebugWriter::publish(
+    const DenseMap<const GlobalValue *, uint32_t> &globals) {
+  unit->publish(globals);
+}
+} // namespace stogir

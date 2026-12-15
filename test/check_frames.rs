@@ -94,6 +94,31 @@ fn main() {
     packed(frames::read5, frames::write5);
     packed(frames::read6, frames::write6);
     packed(frames::read7, frames::write7);
+    for i in 0..257 {
+        assert_eq!(frames::lookup(i), i as u32 * 71);
+        assert_eq!(frames::change(i, 123), if i == 49 { 123 } else { 49 * 71 });
+    }
+    assert_eq!(frames::pass_to_caller(|t| t[49] = 456), 456);
+    assert_eq!(frames::lookup(49), 49 * 71);
+    let pair_drops = Cell::new(0);
+    let pair = |i: u64| (i, i + 1);
+    assert_eq!(frames::guarded_pair(pair, 0, &pair_drops), (1, 0));
+    assert_eq!(frames::guarded_pair(pair, 6, &pair_drops), (6 ^ 7, 7 ^ 8));
+    assert_eq!(pair_drops.get(), 2);
+    for start in [8, 7] {
+        let fail_at_eight = |i: u64| {
+            if i == 8 {
+                panic_any(i);
+            }
+            (i, i + 1)
+        };
+        let error = catch_unwind(AssertUnwindSafe(|| {
+            frames::guarded_pair(fail_at_eight, start, &pair_drops)
+        }))
+        .unwrap_err();
+        assert_eq!(error.downcast_ref::<u64>(), Some(&8));
+    }
+    assert_eq!(pair_drops.get(), 4);
     let drops = Cell::new(0);
     let returned = frames::outer(return_after_walk, SEED, &drops, 1.25);
     assert_eq!(returned, (((0x321 * 13) + (SEED ^ 0x7f)) ^ SEED, 3.125));

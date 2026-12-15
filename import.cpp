@@ -1,4 +1,5 @@
 #include "bridge.h"
+#include "dwarf.h"
 #include "ops.h"
 #include <algorithm>
 #include <chrono>
@@ -8,6 +9,7 @@
 #include <llvm-c/Core.h>
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/PostOrderIterator.h>
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/MemoryBuiltins.h>
 #include <llvm/IR/Constants.h>
@@ -21,6 +23,7 @@
 #include <llvm/IR/Operator.h>
 #include <llvm/Support/MathExtras.h>
 #include <llvm/Support/raw_ostream.h>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -118,19 +121,104 @@ struct Fixup {
 };
 struct Import {
   const DataLayout &dl;
-  uint64_t h = sg_create();
+  uint64_t h;
   int level;
   std::deque<std::string> names;
   DenseMap<const GlobalValue *, Id> globals;
+  std::unique_ptr<stogir::DebugWriter> debug;
   DenseMap<const BasicBlock *, Id> blocks;
   DenseMap<const Value *, Id> vals, high;
   Id va = none;
   Id resume = none;
   DenseMap<const BasicBlock *, Id> exceptionVars;
+  SmallPtrSet<const MemCpyInst *, 8> directCopies;
+  SmallPtrSet<const InvokeInst *, 8> plainInvokes;
+  DenseMap<const Function *, bool> noUnwind;
   uint64_t nfun = 0, ninst = 0;
   double gen = 0;
-  Import(Module &m, int l) : dl(m.getDataLayout()), level(l) {}
+  Import(Module &m, int l) : dl(m.getDataLayout()), h(sg_create(l)), level(l) {}
   ~Import() { sg_release(h); }
+
+  // Rust often attaches a personality even to a leaf with no exception
+  // edges. Prove no-throw through local wrappers as well as their leaves.
+  // An external definition, recursive cycle or unknown operation keeps
+  // the invoke and its original cleanup edge.
+  bool cannotUnwind(const CallBase &call, unsigned depth = 0) {
+    if (call.doesNotThrow())
+      return true;
+    auto *fn = call.getCalledFunction();
+    if (!fn || !fn->hasLocalLinkage() || fn->isDeclaration() || depth >= 64)
+      return false;
+    auto [it, inserted] = noUnwind.try_emplace(fn, false);
+    if (!inserted)
+      return it->second;
+    for (const auto &block : *fn)
+      for (const auto &inst : block) {
+        if (auto *other = dyn_cast<CallBase>(&inst)) {
+          if (!cannotUnwind(*other, depth + 1))
+            return false;
+        } else if (inst.mayThrow())
+          return false;
+      }
+    noUnwind[fn] = true;
+    return true;
+  }
+
+  // Rust materializes value-typed constant arrays on the stack before
+  // indexing them. If the copy completely initializes a private slot and
+  // only its contents are observed, use the original immutable address
+  // when lowering to CIR. Never change the LLVM module used for fallback.
+  const GlobalVariable *constantStorage(AllocaInst &slot, uint64_t bytes) {
+    const MemCpyInst *init = nullptr;
+    SmallVector<const Value *> addresses{&slot};
+    SmallVector<const LoadInst *> reads;
+    while (!addresses.empty()) {
+      const Value *address = addresses.pop_back_val();
+      for (const User *use : address->users()) {
+        if (isa<LifetimeIntrinsic>(use))
+          continue;
+        if (auto *gep = dyn_cast<GetElementPtrInst>(use);
+            gep && gep->isInBounds() && gep->getPointerOperand() == address) {
+          addresses.push_back(gep);
+        } else if (auto *load = dyn_cast<LoadInst>(use);
+                   load && load->isSimple()) {
+          reads.push_back(load);
+        } else if (auto *copy = dyn_cast<MemCpyInst>(use);
+                   copy && !init && address == &slot && !copy->isVolatile() &&
+                   copy->getRawDest() == &slot &&
+                   isa<ConstantInt>(copy->getLength()) &&
+                   cast<ConstantInt>(copy->getLength())->equalsInt(bytes)) {
+          init = copy;
+        } else {
+          return nullptr;
+        }
+      }
+    }
+    if (!init || reads.empty())
+      return nullptr;
+    auto *source = dyn_cast<GlobalVariable>(init->getRawSource());
+    if (!source || !source->isConstant() || !source->hasLocalLinkage() ||
+        !source->hasInitializer() || source->isExternallyInitialized() ||
+        source->getAlign().value_or(
+            dl.getABITypeAlign(source->getValueType())) < slot.getAlign() ||
+        dl.getTypeAllocSize(source->getValueType()) != bytes)
+      return nullptr;
+    // Prove dominance on straight-line paths, including through bounds
+    // checks. A merge or loop outside this proof keeps the original copy.
+    for (const LoadInst *read : reads) {
+      const BasicBlock *block = read->getParent();
+      unsigned left = slot.getFunction()->size();
+      while (block != init->getParent()) {
+        block = block->getSinglePredecessor();
+        if (!block || !left--)
+          return nullptr;
+      }
+      if (block == read->getParent() && !init->comesBefore(read))
+        return nullptr;
+    }
+    directCopies.insert(init);
+    return source;
+  }
   unsigned privateID = 0;
   void declare(GlobalValue &g) {
     if ((!g.hasLocalLinkage() && !g.hasExternalLinkage()) ||
@@ -471,12 +559,105 @@ struct Import {
            constraints == "=&r,0,~{cc},~{memory}";
   }
 
+  // An invoke has an additional exceptional result and a second control
+  // edge. An ordinary inliner cannot just splice in the callee's returns.
+  // While importing small local callees without their own handlers, route
+  // every potentially throwing call to the original Rust cleanup.
+  struct Handler {
+    Id block, exception;
+    unsigned action;
+  };
+  struct Expansion {
+    Function *callee;
+    Handler handler;
+    Id join, lo = none, hi = none;
+    Expansion *parent;
+  };
+  Id current = none;
+  Expansion *enclosing = nullptr;
+  unsigned expanded = 0;
+  void position(Id block) {
+    current = block;
+    sg_position(h, block);
+  }
+  bool expandInvoke(CallBase &c, Function *fn) {
+    if (level < 2 || !fn || !fn->hasLocalLinkage() || fn->isDeclaration() ||
+        fn->hasPersonalityFn() || fn->isVarArg() ||
+        fn->getFunctionType() != c.getFunctionType() ||
+        c.hasFnAttr(Attribute::NoInline) ||
+        fn->hasFnAttribute(Attribute::NoInline) ||
+        fn->hasFnAttribute(Attribute::OptimizeNone) ||
+        fn->hasFnAttribute(Attribute::ReturnsTwice) || fn->doesNotReturn())
+      return false;
+    // A landing pad with incoming PHIs would need every new exceptional
+    // predecessor recorded. Retain the original invoke in that case.
+    if (auto *i = dyn_cast<InvokeInst>(&c);
+        i && !i->getUnwindDest()->phis().empty())
+      return false;
+    unsigned depth = 0;
+    for (auto *e = enclosing; e; e = e->parent)
+      if (fn == e->callee || ++depth >= 5)
+        return false;
+    unsigned size = fn->getInstructionCount();
+    if (size > 1200 - expanded ||
+        !(fn->hasFnAttribute(Attribute::AlwaysInline) ||
+          (fn->hasOneUse() && size <= 300) || size <= 40))
+      return false;
+    for (auto *block : ReversePostOrderTraversal<Function *>(fn))
+      if (isa<ReturnInst>(block->getTerminator())) {
+        expanded += size;
+        return true;
+      }
+    return false;
+  }
+  Id expand(CallBase &site, Function &fn, Handler handler) {
+    Expansion inner{&fn, handler, sg_block(h), none, none, enclosing};
+    auto *type = site.getType();
+    if (resultPair(type)) {
+      inner.lo = sg_variable(h, ty(pairElement(type, 0)));
+      inner.hi = sg_variable(h, ty(pairElement(type, 1)));
+    } else if (!type->isVoidTy())
+      inner.lo = sg_variable(h, ty(type));
+    // Keep the caller's SSA namespace intact. Nested or repeated expansions
+    // of the same definition must each build fresh CIR values and blocks.
+    decltype(vals) args, more;
+    for (auto &a : fn.args()) {
+      auto *operand = site.getArgOperand(a.getArgNo());
+      args[&a] = val(operand);
+      if (pairTy(a.getType()))
+        more[&a] = upper(operand);
+    }
+    decltype(blocks) savedBlocks;
+    decltype(vectors) savedVectors;
+    vals.swap(args);
+    high.swap(more);
+    blocks.swap(savedBlocks);
+    vectors.swap(savedVectors);
+    enclosing = &inner;
+    body(fn, none);
+    enclosing = inner.parent;
+    vals.swap(args);
+    high.swap(more);
+    blocks.swap(savedBlocks);
+    vectors.swap(savedVectors);
+    position(inner.join);
+    auto lo = inner.lo == none ? none : sg_varread(h, inner.lo);
+    if (inner.hi != none)
+      high[&site] = sg_varread(h, inner.hi);
+    if (auto *invoke = dyn_cast<InvokeInst>(&site))
+      sg_branch(h, blocks.at(invoke->getNormalDest()));
+    return lo;
+  }
+
   Id call(CallBase &c) {
     auto *invoke = dyn_cast<InvokeInst>(&c);
     if (invoke &&
         (c.isInlineAsm() || c.getIntrinsicID() != Intrinsic::not_intrinsic ||
          !invoke->getLandingPadInst()))
       unsupported("invoke target", &c);
+    auto *plain = invoke && plainInvokes.contains(invoke) ? invoke : nullptr;
+    if (plain)
+      invoke = nullptr;
     auto *fn = dyn_cast<Function>(c.getCalledOperand());
     if (c.isInlineAsm()) {
       auto *ia = cast<InlineAsm>(c.getCalledOperand());
@@ -670,14 +851,30 @@ struct Import {
         if (!cast<ConstantInt>(c.getArgOperand(3))->isZero())
           unsupported("volatile memory intrinsic", &c);
         auto id = fn->getIntrinsicID();
+        if (auto *copy = dyn_cast<MemCpyInst>(&c);
+            copy && directCopies.contains(copy))
+          return none;
+        if (auto *size = dyn_cast<ConstantInt>(c.getArgOperand(2));
+            size && size->getValue().ule(INT32_MAX)) {
+          if (size->isZero())
+            return none;
+          if (id == Intrinsic::memcpy)
+            return emit(OP_MEMCPY, T_VOID, arg(0), arg(1), none,
+                        size->getZExtValue());
+          if (id == Intrinsic::memset && isa<ConstantInt>(c.getArgOperand(1)) &&
+              cast<ConstantInt>(c.getArgOperand(1))->isZero())
+            return emit(OP_MEMZERO, T_VOID, arg(0), none, none,
+                        size->getZExtValue());
+        }
         int op = id == Intrinsic::memcpy   ? OP_MEMCPYV
                  : id == Intrinsic::memset ? OP_MEMSETV
                                            : OP_MEMMOVEV;
-        // A variable-length copy already calls libc. Expose tail candidates
-        // as normal calls so the backend can check the return path and frame
-        // escapes before replacing a call and return by a sibling branch.
-        // Keep fixed lengths available for inline copies.
-        if (c.isTailCall() && !isa<ConstantInt>(c.getArgOperand(2)) &&
+        // A variable-length copy already calls libc. A trailing
+        // intrinsic is also a candidate. CIR checks frame escapes before
+        // turning a candidate into a sibling branch.
+        if ((c.isTailCall() || isa_and_nonnull<ReturnInst>(c.getNextNode())) &&
+            !cast<CallInst>(c).isNoTailCall() &&
+            !isa<ConstantInt>(c.getArgOperand(2)) &&
             c.getArgOperand(2)->getType()->isIntegerTy(64)) {
           Id values[] = {arg(0), arg(1), arg(2)};
           Id flags[] = {0, 0, 0};
@@ -729,6 +926,15 @@ struct Import {
         unsupported("intrinsic", &c);
       }
     }
+    std::optional<Handler> handler;
+    if (invoke) {
+      auto *pad = invoke->getUnwindDest();
+      handler = Handler{blocks.at(pad), exceptionVars.at(pad),
+                        ehAction(*invoke->getLandingPadInst())};
+    } else if (enclosing && !cannotUnwind(c))
+      handler = enclosing->handler;
+    if (handler && expandInvoke(c, fn))
+      return expand(c, *fn, *handler);
     unsigned nr = c.getFunctionType()->getNumParams();
     SmallVector<Id, 12> values, flags;
     for (unsigned i = 0; i < c.arg_size(); i++) {
@@ -756,8 +962,8 @@ struct Import {
     bool pair = resultPair(rt);
     SmallVector<uint8_t, 4> results;
     unsigned action = 0;
-    if (invoke) {
-      action = ehAction(*invoke->getLandingPadInst());
+    if (handler) {
+      action = handler->action;
       // x0 carries the normal result or the exception, x1 distinguishes
       // the two edges. A normal second integer word is moved to x2.
       results.append({T_I64, T_I64});
@@ -765,7 +971,7 @@ struct Import {
     unsigned ints = 0;
     auto addResult = [&](Type *t) -> unsigned {
       unsigned kind = ty(t);
-      if (invoke && kind == T_I64) {
+      if (handler && kind == T_I64) {
         if (ints++ == 0)
           return 0;
         action |= 4;
@@ -777,7 +983,7 @@ struct Import {
     if (pair) {
       lo = addResult(pairElement(rt, 0));
       hi = addResult(pairElement(rt, 1));
-    } else if (invoke && rt->isIntegerTy(128)) {
+    } else if (handler && rt->isIntegerTy(128)) {
       action |= 4;
       hi = results.size();
       results.push_back(T_I64);
@@ -796,17 +1002,20 @@ struct Import {
       };
       result = word(0, lo);
       high[&c] = word(1, hi);
-    } else if (invoke && rt->isIntegerTy(128))
+    } else if (handler && rt->isIntegerTy(128))
       result = emit(OP_PAIR, T_I128, raw, get(hi));
     else if (!rt->isVoidTy())
       result = rt->isIntegerTy() && !rt->isIntegerTy(128)
                    ? norm(get(lo), bits(rt))
                    : get(lo);
-    if (invoke) {
-      auto *pad = invoke->getUnwindDest();
-      sg_varwrite(h, exceptionVars.at(pad), blocks.at(c.getParent()), raw);
-      sg_ifbr(h, get(1), blocks.at(invoke->getNormalDest()), blocks.at(pad));
-    }
+    if (handler) {
+      Id next = invoke ? blocks.at(invoke->getNormalDest()) : sg_block(h);
+      sg_varwrite(h, handler->exception, current, raw);
+      sg_ifbr(h, get(1), next, handler->block);
+      if (!invoke)
+        position(next);
+    } else if (plain)
+      sg_branch(h, blocks.at(plain->getNormalDest()));
     return result;
   }
   // A scalar or a vector lane may occupy exactly 3, 5, 6 or 7 bytes.
@@ -1269,6 +1478,9 @@ struct Import {
         unsupported("alloca size", &ai);
       uint64_t bytes = std::max<uint64_t>(n->getFixedValue(), 1);
       uint64_t alignment = ai.getAlign().value();
+      if (level >= 2 && n->getFixedValue())
+        if (auto *source = constantStorage(ai, bytes))
+          return val(source);
       if (alignment <= 16)
         return sg_slot(h, bytes, alignment);
       // Round up within a fixed-size frame slot, keeping its full extent live.
@@ -1486,6 +1698,14 @@ struct Import {
       return none;
     }
     case Instruction::Ret: {
+      if (enclosing) {
+        if (enclosing->lo != none)
+          sg_varwrite(h, enclosing->lo, current, a());
+        if (enclosing->hi != none)
+          sg_varwrite(h, enclosing->hi, current, upper(i.getOperand(0)));
+        sg_branch(h, enclosing->join);
+        return none;
+      }
       if (i.getNumOperands() == 0)
         sg_ret(h, none);
       else if (resultPair(source()))
@@ -1527,59 +1747,30 @@ struct Import {
       unsupported("opcode", &i);
     }
   }
-  void function(Function &fn) {
-    if (fn.getCallingConv() != CallingConv::C && !darwinFast(&fn))
-      reject(Twine("function ABI calling convention: ") + fn.getName());
-    Id personalityId = none;
-    if (fn.hasPersonalityFn()) {
-      auto *personality =
-          dyn_cast<Function>(fn.getPersonalityFn()->stripPointerCasts());
-      if (!personality || personality->getName() != "rust_eh_personality")
-        reject(Twine("unknown unwind personality: ") + fn.getName());
-      personalityId = sym(personality);
+  void body(Function &fn, Id personalityId) {
+    ReversePostOrderTraversal<Function *> rpo(&fn);
+    SmallPtrSet<const BasicBlock *, 32> live;
+    SmallVector<BasicBlock *> pending;
+    const bool simplify = level >= 2 && fn.hasPersonalityFn();
+    if (simplify)
+      pending.push_back(&fn.getEntryBlock());
+    while (!pending.empty()) {
+      auto *block = pending.pop_back_val();
+      if (!live.insert(block).second)
+        continue;
+      if (auto *call = dyn_cast<InvokeInst>(block->getTerminator());
+          call && cannotUnwind(*call)) {
+        plainInvokes.insert(call);
+        pending.push_back(call->getNormalDest());
+      } else
+        for (auto *succ : successors(block))
+          pending.push_back(succ);
     }
-    if (fn.hasPrefixData() || fn.hasPrologueData())
-      reject(Twine("function prefix or prologue data: ") + fn.getName());
-    if (fn.hasGC())
-      reject(Twine("function garbage collection: ") + fn.getName());
-    if (fn.getSubprogram())
-      reject(Twine("DWARF debug info: ") + fn.getName());
-    if (fn.getAlign().valueOrOne().value() > 4)
-      reject(Twine("function alignment: ") + fn.getName());
-    for (auto k : {Attribute::StackProtect, Attribute::StackProtectReq,
-                   Attribute::StackProtectStrong, Attribute::SafeStack,
-                   Attribute::Naked, Attribute::StrictFP,
-                   Attribute::SanitizeAddress, Attribute::SanitizeMemory,
-                   Attribute::SanitizeThread, Attribute::ShadowCallStack})
-      if (fn.hasFnAttribute(k))
-        reject(Twine("unsupported function attribute ") +
-               fn.getFnAttribute(k).getAsString());
-    checkABI(fn.getAttributes(), fn.arg_size());
-    if (!resultPair(fn.getReturnType()))
-      ty(fn.getReturnType());
-    Id s = sym(&fn);
-    sg_begin(h, s);
-    vals.clear();
-    high.clear();
-    vectors.clear();
-    blocks.clear();
-    va = none;
-    for (auto &a : fn.args()) {
-      auto *t = a.getType();
-      if (pairTy(t)) {
-        vals[&a] = sg_arg(h, T_I64, 1 << 16);
-        high[&a] = sg_arg(h, T_I64, 0);
-      } else {
-        bool sx = a.hasAttribute(Attribute::SExt);
-        unsigned flags = abi(t, sx) | (a.hasStructRetAttr() ? 256 : 0);
-        vals[&a] = sg_arg(h, ty(t), flags);
-      }
-    }
-    if (fn.isVarArg())
-      va = sg_vaarea(h);
-    ReversePostOrderTraversal<Function *> order(&fn);
-    exceptionVars.clear();
-    for (auto *b : order) {
+    SmallVector<BasicBlock *> order;
+    for (auto *b : rpo) {
+      if (simplify && !live.contains(b))
+        continue;
+      order.push_back(b);
       blocks[b] = sg_block(h);
       if (b->isEHPad()) {
         auto *pad = b->getLandingPadInst();
@@ -1589,9 +1780,14 @@ struct Import {
         exceptionVars[b] = sg_variable(h, T_I64);
       }
     }
+    if (enclosing)
+      sg_branch(h, blocks.at(&fn.getEntryBlock()));
+    // A call carrying the outer cleanup may split an LLVM block. PHIs
+    // need the final CIR predecessor, whereas branches use its entry.
+    DenseMap<const BasicBlock *, Id> exits;
     SmallVector<std::pair<PHINode *, Lanes>> phis;
     for (auto *b : order) {
-      sg_position(h, blocks.at(b));
+      position(blocks.at(b));
       if (b == &fn.getEntryBlock()) {
         for (auto &a : fn.args())
           if (a.getType()->isIntegerTy() && !a.getType()->isIntegerTy(128))
@@ -1599,6 +1795,9 @@ struct Import {
       }
       for (auto &i : *b) {
         ++ninst;
+        if (debug)
+          sg_set_location(h,
+                          reinterpret_cast<uintptr_t>(i.getDebugLoc().get()));
         if (auto *p = dyn_cast<PHINode>(&i)) {
           auto *t = p->getType();
           Lanes vars;
@@ -1624,11 +1823,12 @@ struct Import {
             vals[&i] = result;
         }
       }
+      exits[b] = current;
     }
     for (auto &[p, var] : phis)
       for (unsigned k = 0; k < p->getNumIncomingValues(); k++) {
-        auto found = blocks.find(p->getIncomingBlock(k));
-        if (found == blocks.end())
+        auto found = exits.find(p->getIncomingBlock(k));
+        if (found == exits.end())
           continue;
         auto *value = p->getIncomingValue(k);
         if (p->getType()->isVectorTy()) {
@@ -1641,9 +1841,84 @@ struct Import {
             sg_varwrite(h, var[1], found->second, upper(value));
         }
       }
+  }
+  void function(Function &fn) {
+    if (fn.getCallingConv() != CallingConv::C && !darwinFast(&fn))
+      reject(Twine("function ABI calling convention: ") + fn.getName());
+    Id personalityId = none;
+    if (fn.hasPersonalityFn()) {
+      auto *personality =
+          dyn_cast<Function>(fn.getPersonalityFn()->stripPointerCasts());
+      if (!personality || personality->getName() != "rust_eh_personality")
+        reject(Twine("unknown unwind personality: ") + fn.getName());
+      personalityId = sym(personality);
+    }
+    if (fn.hasPrefixData() || fn.hasPrologueData())
+      reject(Twine("function prefix or prologue data: ") + fn.getName());
+    if (fn.hasGC())
+      reject(Twine("function garbage collection: ") + fn.getName());
+    if (!debug && fn.getSubprogram())
+      reject(Twine("missing DWARF compile unit: ") + fn.getName());
+    if (fn.getAlign().valueOrOne().value() > 4)
+      reject(Twine("function alignment: ") + fn.getName());
+    for (auto k : {Attribute::StackProtect, Attribute::StackProtectReq,
+                   Attribute::StackProtectStrong, Attribute::SafeStack,
+                   Attribute::Naked, Attribute::StrictFP,
+                   Attribute::SanitizeAddress, Attribute::SanitizeMemory,
+                   Attribute::SanitizeThread, Attribute::ShadowCallStack})
+      if (fn.hasFnAttribute(k))
+        reject(Twine("unsupported function attribute ") +
+               fn.getFnAttribute(k).getAsString());
+    checkABI(fn.getAttributes(), fn.arg_size());
+    if (!resultPair(fn.getReturnType()))
+      ty(fn.getReturnType());
+    Id s = sym(&fn);
+    sg_begin(h, s);
+    vals.clear();
+    directCopies.clear();
+    high.clear();
+    vectors.clear();
+    blocks.clear();
+    va = none;
+    for (auto &a : fn.args()) {
+      auto *t = a.getType();
+      if (pairTy(t)) {
+        vals[&a] = sg_arg(h, T_I64, 1 << 16);
+        high[&a] = sg_arg(h, T_I64, 0);
+      } else {
+        bool sx = a.hasAttribute(Attribute::SExt);
+        unsigned flags = abi(t, sx) | (a.hasStructRetAttr() ? 256 : 0);
+        vals[&a] = sg_arg(h, ty(t), flags);
+      }
+    }
+    if (fn.isVarArg())
+      va = sg_vaarea(h);
+    exceptionVars.clear();
+    plainInvokes.clear();
+    expanded = 0;
+    body(fn, personalityId);
     ++nfun;
+    // Inlining a body with Rust landing pads would require merging its
+    // exception regions into the caller. Keep that function's own frame.
+    bool never = !exceptionVars.empty() || fn.isVarArg() ||
+                 fn.hasFnAttribute(Attribute::NoInline) ||
+                 fn.hasFnAttribute(Attribute::OptimizeNone);
+    for (auto *user : fn.users())
+      if (auto *call = dyn_cast<CallBase>(user);
+          call && call->getCalledOperand() == &fn &&
+          (call->getFunctionType() != fn.getFunctionType() ||
+           call->hasFnAttr(Attribute::NoInline))) {
+        never = true;
+        break;
+      }
+    bool always = fn.hasFnAttribute(Attribute::AlwaysInline);
+    bool local = fn.hasLocalLinkage() && !fn.hasAddressTaken();
+    if (debug)
+      debug->prepare(fn, vals);
     auto now = Clock::now();
-    sg_compile(h, s, level, personalityId);
+    sg_finish_function(h, s, personalityId, never, always, local);
+    if (debug)
+      debug->finish(fn, s);
     gen +=
         std::chrono::duration<double, std::milli>(Clock::now() - now).count();
   }
@@ -1655,8 +1930,11 @@ struct Import {
         dl.getPointerSize() != 8 || !dl.isLittleEndian() ||
         dl.getIndexSizeInBits(0) != 64 || dl.isDefault())
       reject("expected arm64 macOS data layout");
-    if (m.getNamedMetadata("llvm.dbg.cu"))
-      reject("DWARF debug info");
+    if (m.getNamedMetadata("llvm.dbg.cu")) {
+      if (level >= 2)
+        reject("optimized DWARF debug info");
+      debug = std::make_unique<stogir::DebugWriter>(m, h);
+    }
     if (!m.ifunc_empty())
       reject("indirect functions");
     if (!m.getModuleInlineAsm().empty())
@@ -1678,10 +1956,16 @@ struct Import {
     for (auto &fn : m)
       if (!fn.isDeclaration())
         function(fn);
+    auto lowering = Clock::now();
+    auto compiled = sg_finish_module(h);
+    gen += std::chrono::duration<double, std::milli>(Clock::now() - lowering)
+               .count();
     for (auto &alias : m.aliases())
       if (!sg_define_alias(h, sym(&alias),
                            sym(cast<GlobalObject>(alias.getAliasee()))))
         reject("undefined alias target");
+    if (debug)
+      debug->publish(globals);
     auto ready = Clock::now();
     auto size = sg_object(h);
     auto obj = LLVMCreateMemoryBufferWithMemoryRangeCopy(
@@ -1693,10 +1977,13 @@ struct Import {
       double write =
           std::chrono::duration<double, std::milli>(done - ready).count();
       fprintf(stderr,
-              "Stogir functions=%llu instructions=%llu import=%.3f gen=%.3f "
+              "Stogir functions=%llu compiled=%llu instructions=%llu "
+              "import=%.3f gen=%.3f "
               "object=%.3f total=%.3f\n",
-              (unsigned long long)nfun, (unsigned long long)ninst,
-              total - gen - write, gen, write, total);
+              (unsigned long long)nfun,
+              (unsigned long long)(level < 2 ? nfun : compiled),
+              (unsigned long long)ninst, total - gen - write, gen, write,
+              total);
     }
     return obj;
   }

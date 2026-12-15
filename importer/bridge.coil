@@ -10,19 +10,35 @@
 (import "native-backend.machine-a64" :as a64)
 (import "rustc.writer" :as writer)
 (import "rustc.unwind" :as unwind)
-(defstruct Unit [(ta asm/Asm) (work (ptr a64/Work)) (func cir/Func) (vis (ArrayList u8)) (out buf/Buf) (eh unwind/State)])
+(defstruct Unit
+  [(ta asm/Asm) (level i32) (work (ptr a64/Work)) (func cir/Func)
+   (module (ptr a64/Module)) (personalities (ArrayList u32)) (debug bool)
+   (vis (ArrayList u8)) (out buf/Buf) (eh unwind/State)])
 (defn u :inline (Always) [(h u64)] (-> (ptr Unit)) (p/cast (ptr Unit) h))
 (defn f :inline (Always) [(h u64)] (-> (ptr cir/Func)) (field (u h) func))
 (defn a :inline (Always) [(h u64)] (-> (ptr asm/Asm)) (field (u h) ta))
 
-(defn create [] (-> u64)
+(defn create [(level i32)] (-> u64)
   (let [unit (box! (malloc-allocator) Unit
-               (Unit :ta (asm/Asm::new) :work (a64/work-create) :func (cir/Func::new)
+               (Unit :ta (asm/Asm::new) :level level :func (cir/Func::new)
+                     :work (if (< level 2) (a64/work-create) (p/cast (ptr a64/Work) 0))
+                     :module (if (< level 2) (p/cast (ptr a64/Module) 0)
+                                 (box! (malloc-allocator) a64/Module (a64/module-create)))
+                     :personalities (ArrayList::new [u32] (malloc-allocator)) :debug false
                      :vis (ArrayList::new [u8] (malloc-allocator)) :out (buf/Buf::new) :eh (unwind/state)))]
     (unwind/init! (field unit ta))
     (p/cast u64 unit)))
 (defn release [(h u64)] (-> void)
-  (a64/work-free! (.work (u h)))
+  (if (< (.level (u h)) 2)
+      (a64/work-free! (.work (u h)))
+      (let [m (.module (u h))]
+        (for s (.order m)
+          (let [saved (get (.functions m) (cast i64 s))]
+            (cir/func-free! saved)
+            (alloc/destroy [cir/Func] (malloc-allocator) saved)))
+        (a64/module-free! m)
+        (alloc/destroy [a64/Module] (malloc-allocator) m)))
+  (free! (field (u h) personalities))
   (cir/func-free! (f h))
   (asm/asm-free! (a h))
   (free! (field (u h) vis))
@@ -43,11 +59,60 @@
 (defn reloc [(h u64) (sect i64) (off i64) (target u32) (add i64)] (-> void)
   (asm/reloc! (a h) sect off target asm/R-ABS64 add))
 (defn begin [(h u64) (s u32)] (-> void)
+  (when (.debug (u h)) (clear! (mut (.track (.work (u h))))))
   (cir/reset! (f h) (.name (asm/sym-at (a h) s))))
-(defn compile [(h u64) (s u32) (level i32) (personality u32)] (-> void)
+(defn finish-function [(h u64) (s u32) (personality u32) (never i32) (always i32) (private i32)] (-> void)
   (cir/finish! (f h))
-  (a64/compile! (f h) (a h) s level (.work (u h)))
-  (unwind/record! (a h) s (field (u h) eh) personality (.unwind (.out (.work (u h))))))
+  (if (< (.level (u h)) 2)
+      (do (a64/compile-one! (f h) (a h) s (.level (u h)) (.debug (u h)) (.work (u h)))
+          (unwind/record! (a h) s (field (u h) eh) personality (.unwind (.out (.work (u h))))))
+      ; Keep a compact, immutable body for the inliner. The builder's
+      ; scratch lists can be reused immediately by the next function.
+      (let [saved (box! (malloc-allocator) cir/Func (zeroed cir/Func))]
+        (cir/copy-finished! saved (f h))
+        (a64/module-add! (.module (u h)) saved s (!= never 0) (!= always 0) (!= private 0))
+        (push! (mut (field (u h) personalities)) personality))))
+
+;;; rustc already parallelizes units. Compile one wave at a time inside
+;;; this worker, following the actual references left after inlining.
+;;; Nonlocal or address-taken functions (including aliases and data
+;;; relocations) are roots. Emission order is always the input order.
+(defn finish-module [(h u64)] (-> i64)
+  (if (< (.level (u h)) 2) 0
+      (let [m (.module (u h))
+            n (len (.functions m))
+            (mut live) (ArrayList::new [bool] (malloc-allocator))
+            (mut wave) (ArrayList::new [u32] (malloc-allocator))
+            (mut refs) (ArrayList::new [u32] (malloc-allocator))
+            (mut count) 0]
+        (a64/module-count! m)
+        (for _ (range 0 n) (push! (mut live) false))
+        (for s (.order m)
+          (unless (get (.private m) (cast i64 s))
+            (set! (mut live) (cast i64 s) true)
+            (push! (mut wave) s)))
+        (while (> (len wave) 0)
+          (a64/compile-wave! m (a h) (.level (u h)) 1 (slice wave))
+          (set! count (+ count (len wave)))
+          (clear! (mut refs))
+          (for s wave (a64/references! m s (mut refs)))
+          (clear! (mut wave))
+          (for s refs
+            (let [i (cast i64 s)]
+              (when (and (< i n) (not (get live i)) (>= (get (.position m) i) 0))
+                (set! (mut live) i true)
+                (push! (mut wave) s)))))
+        (for s (.order m)
+          (let [i (cast i64 s)]
+            (when (get live i)
+              (let [body (elem (mut (.compiled m)) i)
+                    personality (get (.personalities (u h)) (get (.position m) i))]
+                (a64/place-code! (a h) s body)
+                (unwind/record! (a h) s (field (u h) eh) personality (.unwind body))))))
+        (free! (mut live))
+        (free! (mut wave))
+        (free! (mut refs))
+        count)))
 (defn object [(h u64)] (-> i64)
   (buf/buf-free! (field (u h) out))
   (set! (.out (u h)) (writer/emit-macho! (a h) (.vis (u h))))
@@ -98,7 +163,8 @@
 (export-c [data :as "sg_data"])
 (export-c [reloc :as "sg_reloc"])
 (export-c [begin :as "sg_begin"])
-(export-c [compile :as "sg_compile"])
+(export-c [finish-function :as "sg_finish_function"])
+(export-c [finish-module :as "sg_finish_module"])
 (export-c [object :as "sg_object"])
 (export-c [bytes :as "sg_bytes"])
 (export-c [block :as "sg_block"])
@@ -143,3 +209,40 @@
         (: 0 i32)
         (do (asm/sym-def! (a h) s (.sect t) (.off t) (.size t)) (: 1 i32)))))
 (export-c [define-alias :as "sg_define_alias"])
+
+;;; The direct compiler keeps debug rows, frame offsets and tracked values
+;;; until the next function. Source locations are opaque to the backend.
+(defn enable-debug [(h u64)] (-> void)
+  (set! (.debug (u h)) true))
+(defn set-location [(h u64) (token u64)] (-> void)
+  (cir/set-loc! (f h) token))
+(defn track [(h u64) (value u32)] (-> void)
+  (push! (mut (.track (.work (u h)))) value))
+(defn symbol-offset [(h u64) (s u32)] (-> i64) (.off (asm/sym-at (a h) s)))
+(defn symbol-size [(h u64) (s u32)] (-> i64) (.size (asm/sym-at (a h) s)))
+(defn stack-offset [(h u64) (value u32)] (-> i64)
+  (let [slot (cir/val (f h) value)]
+    (if (= (cast i64 (.op slot)) op/OP-ALLOCA)
+        (get (.objects (.out (.work (u h)))) (cast i64 (.next slot))) 0)))
+(defn debug-data [(h u64) (locations i32) (count (ptr i64))] (-> (ptr u64))
+  (let [out (field (.work (u h)) out)
+        rows (if (= locations 0) (field out rows) (field out locs))
+        n (len (p/load rows))]
+    (p/store! count n)
+    (if (= n 0) (p/cast (ptr u64) 0) (elem rows 0))))
+(defn debug-section [(h u64) (name (ptr i8)) (data (ptr u8)) (n i64)] (-> i64)
+  (let [sect (len (.sects (a h)))]
+    (push! (mut (.sects (a h))) (asm/mk-section "__DWARF" (str/from-cstr name) 0 (: 0x02000000 u32)))
+    (buf/emit-bytes! (asm/sect-buf (a h) sect) data n)
+    sect))
+(defn debug-reloc [(h u64) (sect i64) (off i64) (symbol u32)] (-> void)
+  (asm/reloc! (a h) sect off symbol unwind/R-TEXT64 0))
+(export-c [enable-debug :as "sg_enable_debug"])
+(export-c [set-location :as "sg_set_location"])
+(export-c [track :as "sg_track"])
+(export-c [symbol-offset :as "sg_symbol_offset"])
+(export-c [symbol-size :as "sg_symbol_size"])
+(export-c [stack-offset :as "sg_stack_offset"])
+(export-c [debug-data :as "sg_debug_data"])
+(export-c [debug-section :as "sg_debug_section"])
+(export-c [debug-reloc :as "sg_debug_reloc"])

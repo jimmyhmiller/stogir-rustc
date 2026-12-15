@@ -32,6 +32,23 @@ pub fn outer(f: Callback, seed: u64, drops: &Cell<u32>, scale: f64) -> (u64, f64
     (result ^ seed, scale * 2.5)
 }
 
+// Both indirect calls can throw. After inlining this helper their different
+// continuations must still go through guarded_pair's one cleanup on panic.
+fn pair_helper(f: fn(u64) -> (u64, u64), seed: u64) -> (u64, u64) {
+    let (lo, hi) = f(seed);
+    if lo == 0 {
+        return (hi, seed);
+    }
+    let (a, b) = f(hi);
+    (lo ^ a, hi ^ b)
+}
+
+#[inline(never)]
+pub fn guarded_pair(f: fn(u64) -> (u64, u64), seed: u64, drops: &Cell<u32>) -> (u64, u64) {
+    let _guard = Guard(drops);
+    pair_helper(f, seed)
+}
+
 // Cross the same stock / Stogir boundary with unaligned, packed values.
 // Optimized rustc represents these by i24, i40, i48 and i56 respectively.
 macro_rules! packed {
@@ -55,6 +72,38 @@ packed!(read7, write7, 7);
 #[inline(never)]
 pub fn private_literal() -> &'static [u8] {
     b"linked private data"
+}
+
+// A const array in value position initially becomes a full copy into a
+// stack slot. Its read-only copy can use the original storage. The mutable
+// and escaping copies below must stay independent.
+const TABLE: [u32; 257] = {
+    let mut t = [0; 257];
+    let mut i = 0;
+    while i < t.len() {
+        t[i] = i as u32 * 71;
+        i += 1;
+    }
+    t
+};
+
+#[inline(never)]
+pub fn lookup(index: usize) -> u32 {
+    TABLE[index]
+}
+
+#[inline(never)]
+pub fn change(index: usize, value: u32) -> u32 {
+    let mut t = TABLE;
+    t[index] = value;
+    t[49]
+}
+
+#[inline(never)]
+pub fn pass_to_caller(edit: fn(&mut [u32; 257])) -> u32 {
+    let mut t = TABLE;
+    edit(&mut t);
+    t[49]
 }
 
 #[inline(never)]

@@ -27,6 +27,7 @@ fi
 if [[ ${1:-all} != link && ${1:-all} != rustc ]]; then
     python3 "$root/tools/opnames.py"
     clang++ "${cxxflags[@]}" -I. -c "$root/import.cpp" -o import.o
+    clang++ "${cxxflags[@]}" -I. -c "$root/dwarf.cpp" -o dwarf.o
 fi
 if [[ ${1:-all} == all || ${1:-all} == rustc ]]; then
     python3 "$root/night/prepare.py"
@@ -41,7 +42,7 @@ fi
 # Both components bind to the compiler's LLVM. Resolve the C++ exception
 # boundary inside the importer before returning to Rust.
 clang++ "${cxxflags[@]}" -c "$root/night/emit.cpp" -o night/emit.o
-clang++ -dynamiclib -o night/libstogir_import.dylib night/emit.o import.o libbridge.a \
+clang++ -dynamiclib -o night/libstogir_import.dylib night/emit.o import.o dwarf.o libbridge.a \
   -L"$sys/lib" -lLLVM -Wl,-rpath,"$sys/lib" -Wl,-install_name,@loader_path/libstogir_import.dylib
 clang++ -dynamiclib -o night/libstogir.dylib night/stogir_backend.o night/*Wrapper.o \
   night/Linker.o -Lnight -lstogir_import -L"$sys/lib" -lLLVM "$sys"/lib/librustc_driver*.dylib \

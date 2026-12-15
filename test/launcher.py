@@ -48,13 +48,76 @@ def verify(rows, backend, level=None):
         raise SystemExit("the caller's optimization level was lost")
 
 
+def check_decline(folder, level):
+    # An executable inline assembly instruction is outside the CIR subset.
+    # Check the original module still reaches LLVM on a normal decline,
+    # and the strict route fails before the LLVM optimizer can run.
+    source = folder / "fallback.rs"
+    source.write_text('fn main() { unsafe { core::arch::asm!("nop"); } println!("ok"); }\n')
+    backend = root.parent / "out/rustc/night/libstogir.dylib"
+    sdk = subprocess.check_output([root / "tools/sdk.sh"], text=True).strip()
+    for strict in (False, True):
+        out = folder / f"decline-{level}-{strict}"
+        out.mkdir()
+        log, phases = out / "trace", out / "phases"
+        env = dict(base, SG_LOG=str(log), SG_PHASES=str(phases), SDKROOT=sdk)
+        if strict:
+            env["SG_ONLY"] = "1"
+        cmd = [
+            "rustc",
+            "+nightly-2026-08-20",
+            f"-Zcodegen-backend={backend}",
+            "-Cembed-bitcode=no",
+            "-Ccodegen-units=1",
+            f"-Copt-level={level}",
+            *(["-g"] if not level else []),
+            source,
+            "--out-dir",
+            out,
+        ]
+        p = subprocess.run(cmd, env=env, capture_output=True, text=True, check=False)
+        records = [s.split("\t") for s in log.read_text().splitlines()]
+        events = [s.split("\t")[2] for s in phases.read_text().splitlines()]
+        declined = [r for r in records if r[0] != "stogir"]
+        if len(declined) != 1 or "assembly:" not in declined[0][-1]:
+            raise SystemExit(f"Unexpected decline: {records}")
+        used = [e for e in events if e in ("pre", "post", "llvm_emit")]
+        if strict:
+            if (
+                not p.returncode
+                or declined[0][0] != "rejected"
+                or used
+                or (out / "fallback").exists()
+            ):
+                raise SystemExit("Strict rejection reached LLVM")
+        elif (
+            p.returncode
+            or declined[0][0] != "llvm"
+            or used != ["pre", "llvm_emit"]
+            or events.count("decline") != 1
+            or subprocess.check_output([out / "fallback"]) != b"ok\n"
+        ):
+            raise SystemExit(f"Broken LLVM fallback {events}\n{p.stderr}")
+    print(f"-O{level} normal decline and strict rejection verified", flush=True)
+
+
 with tempfile.TemporaryDirectory(prefix="stogir-launch-") as tmp:
     folder = Path(tmp)
+    for level in (0, 3):
+        check_decline(folder, level)
     verify(run("forced", SG_FORCE_LLVM="1"), "llvm", 3)
     verify(run("strict", SG_ONLY="1"), "stogir", 3)
     if run("cached", SG_ONLY="1"):
         raise SystemExit("fresh objects in an unchanged build")
     verify(run("flags", SG_ONLY="1", RUSTFLAGS="-Copt-level=2"), "stogir", 2)
     verify(run("encoded", SG_ONLY="1", CARGO_ENCODED_RUSTFLAGS="-C\x1fopt-level=1"), "stogir", 1)
-    verify(run("debug", release=False), "llvm")
-    run("debug-strict", release=False, SG_ONLY="1", refusal="DWARF debug info")
+    verify(run("debug", release=False), "stogir", 0)
+    verify(run("debug-strict", release=False, SG_ONLY="1"), "stogir", 0)
+    verify(run("optimized-debug", CARGO_PROFILE_RELEASE_DEBUG="2"), "llvm", 3)
+    run(
+        "optimized-strict",
+        CARGO_PROFILE_RELEASE_DEBUG="2",
+        SG_ONLY="1",
+        refusal="optimized DWARF debug info",
+    )
+    run("thinlto", SG_ONLY="1", CARGO_PROFILE_RELEASE_LTO="thin", refusal="explicit LLVM LTO")

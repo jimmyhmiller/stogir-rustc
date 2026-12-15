@@ -70,7 +70,8 @@ def check(example, test, binary, data):
         shutil.copytree(root / "examples" / example, app, ignore=shutil.ignore_patterns("target"))
         shutil.copyfile(root / "test" / (test + ".rs"), app / "src/main.rs")
         expected = None
-        for level in (3, 2):
+        for level in (0, 2, 3):
+            profile = "release" if level else "debug"
             for native in (False, True):
                 folder = Path(tmp) / f"{level}-{native}"
                 settings = dict(
@@ -85,7 +86,7 @@ def check(example, test, binary, data):
                 cmd.extend(
                     [
                         "build",
-                        "--release",
+                        *(["--release"] if level else []),
                         "--offline",
                         "--locked",
                         "--target",
@@ -96,7 +97,7 @@ def check(example, test, binary, data):
                 )
                 subprocess.run(cmd, cwd=app, env=settings, check=True)
                 output = subprocess.check_output(
-                    [folder / target / "release" / binary], input=data, cwd=app, env=settings
+                    [folder / target / profile / binary], input=data, cwd=app, env=settings
                 )
                 if native and (
                     not log.stat().st_size
