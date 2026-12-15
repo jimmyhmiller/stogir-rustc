@@ -62,6 +62,7 @@ def wrap():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("manifest", type=Path)
+    parser.add_argument("--profile", choices=("debug", "release", "both"), default="both")
     parser.add_argument("--level", choices=["2", "3"])
     parser.add_argument("-j", "--jobs", type=int, default=2)
     parser.add_argument(
@@ -88,46 +89,54 @@ def main():
     sysroot = subprocess.check_output(
         ["rustc", "+nightly-2026-08-20", "--print", "sysroot"], text=True
     ).strip()
-    with tempfile.TemporaryDirectory(prefix="stogir-profile-") as tmp:
-        d = Path(tmp)
-        libs = env.get("DYLD_FALLBACK_LIBRARY_PATH", f"{Path.home()}/lib:/usr/local/lib:/usr/lib")
-        env.update(
-            CARGO_TARGET_DIR=str(d / "target"),
-            SG_PROFILE_DIR=tmp,
-            SG_PROFILE_LIBS=sysroot + "/lib:" + libs,
-            RUSTC_WRAPPER=str(Path(__file__).resolve()),
-            SG_FORCE_LLVM="1",
-        )
-        command = [
-            ROOT / "cargo-stogir",
-            "build",
-            "--release",
-            "--offline",
-            "--locked",
-            "--manifest-path",
-            manifest,
-            "--target",
-            TARGET,
-            "-j",
-            str(options.jobs),
-        ]
-        subprocess.run(command, cwd=manifest.parent, env=env, check=True)
-        records = [json.loads(p.read_text()) for p in d.glob("*.json")]
-    if not records:
-        raise SystemExit("No target objects passed through the rustc emission hook")
-    column = "emit_ms" if options.sort == "cpu" else "share_pct"
-    records.sort(key=lambda r: r[column], reverse=True)
-    print(
-        f"{'crate and version':36} {'objects':>7} {'rustc CPU ms':>13} {'emit CPU ms':>12} {'share':>7}"
-    )
-    for r in records:
-        label = f"{r['crate']} {r['version'] or ''}".rstrip()
+    profiles = ["debug", "release"] if options.profile == "both" else [options.profile]
+    all_records = []
+    for profile in profiles:
+        level = options.level if profile == "release" else None
+        print(f"{profile} -O{level}" if level else profile, flush=True)
+        with tempfile.TemporaryDirectory(prefix="stogir-profile-") as tmp:
+            d = Path(tmp)
+            libs = env.get(
+                "DYLD_FALLBACK_LIBRARY_PATH", f"{Path.home()}/lib:/usr/local/lib:/usr/lib"
+            )
+            env.update(
+                CARGO_TARGET_DIR=str(d / "target"),
+                SG_PROFILE_DIR=tmp,
+                SG_PROFILE_LIBS=sysroot + "/lib:" + libs,
+                RUSTC_WRAPPER=str(Path(__file__).resolve()),
+                SG_FORCE_LLVM="1",
+            )
+            command = [
+                ROOT / "cargo-stogir",
+                "build",
+                *(["--release"] if profile == "release" else []),
+                "--offline",
+                "--locked",
+                "--manifest-path",
+                manifest,
+                "--target",
+                TARGET,
+                "-j",
+                str(options.jobs),
+            ]
+            subprocess.run(command, cwd=manifest.parent, env=env, check=True)
+            records = [json.loads(p.read_text()) for p in d.glob("*.json")]
+        if not records:
+            raise SystemExit("No target objects passed through the rustc emission hook")
+        column = "emit_ms" if options.sort == "cpu" else "share_pct"
+        records.sort(key=lambda r: r[column], reverse=True)
         print(
-            f"{label:36} {r['objects']:7} {r['cpu_ms']:13.1f} "
-            f"{r['emit_ms']:12.1f} {r['share_pct']:6.1f}%"
+            f"{'crate and version':36} {'objects':>7} {'rustc CPU ms':>13} {'emit CPU ms':>12} {'share':>7}"
         )
+        for r in records:
+            label = f"{r['crate']} {r['version'] or ''}".rstrip()
+            print(
+                f"{label:36} {r['objects']:7} {r['cpu_ms']:13.1f} "
+                f"{r['emit_ms']:12.1f} {r['share_pct']:6.1f}%"
+            )
+        all_records.extend(dict(r, profile=profile, level_override=level) for r in records)
     if options.out:
-        options.out.write_text(json.dumps(records, indent=2) + "\n")
+        options.out.write_text(json.dumps(all_records, indent=2) + "\n")
 
 
 if __name__ == "__main__":

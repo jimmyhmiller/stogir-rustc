@@ -1,4 +1,9 @@
-# Rust build measurements on Apple silicon
+# Historical measurements with LLVM optimization
+
+These measurements used the earlier backend at `dc89506`. LLVM performed
+IR optimization and local ThinLTO before Stogir generated objects. See
+[the current debug and release comparison](BROTLI.md) for builds that
+hand off before those stages. The commands below describe the old checkout.
 
 Stogir saved **21% of clean build time** on a Brotli release build with two
 Cargo jobs. Rebuilding after a change to the decoder saved **26%**.

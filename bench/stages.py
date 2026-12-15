@@ -1,4 +1,4 @@
-"""Separate driver startup, metadata, optimized object output and link cost."""
+"""Separate driver startup, metadata, object output and link cost."""
 
 import argparse
 import json
@@ -13,6 +13,7 @@ from time import perf_counter
 root = Path(__file__).resolve().parents[1]
 build = root.parent / "out/rustc"
 parser = argparse.ArgumentParser()
+parser.add_argument("--profile", choices=("debug", "release", "both"), default="both")
 parser.add_argument("--pairs", type=int, default=15)
 parser.add_argument("--out", type=Path, default=build / "stages.json")
 parser.add_argument("--backend", type=Path, default=build / "night/libstogir.dylib")
@@ -50,11 +51,16 @@ def child():
     return 1000 * (use.ru_utime + use.ru_stime)
 
 
-def trial(arm, name, options, n, folder):
+def trial(profile, arm, name, options, n, folder):
     env = base.copy()
     cmd = [
         compiler,
-        "-O",
+        *(
+            ["-Copt-level=3"]
+            if profile == "release"
+            else ["-Copt-level=0", "-g", "-Csplit-debuginfo=unpacked"]
+        ),
+        "-Cembed-bitcode=no",
         "--edition=2021",
         "-Ztime-passes",
         "-Ztime-passes-format=json",
@@ -71,6 +77,7 @@ def trial(arm, name, options, n, folder):
     row = {
         "arm": arm,
         "case": name,
+        "profile": profile,
         "pair": n,
         "wall": 1000 * (perf_counter() - start),
         "cpu": child() - cpu,
@@ -88,7 +95,14 @@ def trial(arm, name, options, n, folder):
                 "codegen_crate",
                 "finish_ongoing_codegen",
             }:
-                row[event["pass"]] = 1000 * event["time"]
+                # rustc_codegen_ssa starts this clock at the first work
+                # dispatch for any backend. It includes waits and overlaps
+                # the driver's codegen/join. See breakdown.py for actual
+                # LLVM optimizer and writer CPU.
+                phase = event["pass"]
+                if phase == "LLVM_passes":
+                    phase = "backend_worker_span"
+                row[phase] = 1000 * event["time"]
     if (
         name == "bin-link"
         and subprocess.check_output([Path(folder) / "demo"]).strip() != b"3696561948022790267"
@@ -98,23 +112,30 @@ def trial(arm, name, options, n, folder):
 
 
 with TemporaryDirectory(dir=build) as folder:
-    for name, options in cases.items():
-        for n in range(args.pairs + 1):
-            order = arms[n % 3 :] + arms[: n % 3]
-            for arm in order if n % 2 == 0 else order[::-1]:
-                row = trial(arm, name, options, n, folder)
-                if n:
-                    records.append(row)
-        for arm in arms:
-            rows = [r for r in records if r["case"] == name and r["arm"] == arm]
-            print(
-                name,
-                arm,
-                {
-                    k: round(stats.median(r[k] for r in rows), 3)
-                    for k in rows[0]
-                    if k not in {"case", "arm", "pair"} and all(k in r for r in rows)
-                },
-                flush=True,
-            )
-        args.out.write_text(json.dumps(records, indent=2) + "\n")
+    profiles = ["debug", "release"] if args.profile == "both" else [args.profile]
+    for profile in profiles:
+        print(profile, flush=True)
+        for name, options in cases.items():
+            for n in range(args.pairs + 1):
+                order = arms[n % 3 :] + arms[: n % 3]
+                for arm in order if n % 2 == 0 else order[::-1]:
+                    row = trial(profile, arm, name, options, n, folder)
+                    if n:
+                        records.append(row)
+            for arm in arms:
+                rows = [
+                    r
+                    for r in records
+                    if r["case"] == name and r["arm"] == arm and r["profile"] == profile
+                ]
+                print(
+                    name,
+                    arm,
+                    {
+                        k: round(stats.median(r[k] for r in rows), 3)
+                        for k in rows[0]
+                        if k not in {"profile", "case", "arm", "pair"} and all(k in r for r in rows)
+                    },
+                    flush=True,
+                )
+            args.out.write_text(json.dumps(records, indent=2) + "\n")

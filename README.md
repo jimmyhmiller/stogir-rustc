@@ -1,18 +1,24 @@
 # Stogir for rustc on Apple silicon
 
 This experimental backend lets Cargo build Rust packages with Stogir on
-`aarch64-apple-darwin`. Start with a release build. The default dev profile
-still needs LLVM for debug information.
+`aarch64-apple-darwin`. Both Cargo's default dev profile with debug symbols
+and the release profile can run without any LLVM optimization or object
+generation for the compiled target crates.
 
-[Measured build times and object coverage](bench/RESULTS.md)
+[Debug and release measurements, including the Brotli breakdown](bench/BROTLI.md)
 
 ## Build and run
 
 Run these commands from the repository root. The build uses Coil, rustup,
 Python 3.11 or newer, patch, the macOS Command Line Tools and LLVM 23.1.4
-headers and tools. Use Coil 0.2.1 at `f3fc6ce614c7`. This checkout uses
-the `reader-provider` syntax, which changed in later builds of 0.2.1.
-Set `COIL` to the absolute path of that compiler if you have several builds.
+headers and tools. Use Coil 0.2.1 and its standard library at
+`f3fc6ce614c7`. Later revisions of 0.2.1 changed the reader and loop
+syntax. Set `COIL` to the absolute path of that compiler if you have
+several builds. A compiler in a changing checkout can pick up newer
+macros even when the executable stays the same. Check both
+`"$COIL" -V` and `"$COIL" --print-stdlib-path`. Use a matching
+installation outside this repository so Coil's namespace search sees
+only one copy of the backend.
 Set `LLVM_PREFIX` if LLVM lives outside
 `/opt/homebrew/opt/llvm`. The scripts select the Command Line Tools SDK
 when installed. The tested SDK was macOS 26.5.
@@ -20,7 +26,9 @@ when installed. The tested SDK was macOS 26.5.
 ```sh
 rustup toolchain install nightly-2026-08-20 --component rustc-dev --component rust-src
 ./rustc/build.sh
+SG_ONLY=1 ./rustc/cargo-stogir run --locked --manifest-path rustc/examples/brotli/Cargo.toml
 SG_ONLY=1 ./rustc/cargo-stogir run --release --locked --manifest-path rustc/examples/brotli/Cargo.toml
+SG_ONLY=1 ./rustc/cargo-stogir test --locked --manifest-path rustc/examples/rustc-unwind/Cargo.toml
 SG_ONLY=1 ./rustc/cargo-stogir test --release --locked --manifest-path rustc/examples/rustc-unwind/Cargo.toml
 ```
 
@@ -51,13 +59,28 @@ unchanged. Run `./rustc/build.sh` again after changing the backend.
 
 ## What gets compiled
 
-Rustc handles type checking, MIR, monomorphization, Rust ABI lowering and
-LLVM optimization, including local ThinLTO. At the point where rustc
-requests a native object, [the hook](night/rustc.patch) gives the live
-optimized LLVM module to [the importer](import.cpp). It constructs CIR in
-memory, runs the AArch64 backend and publishes a Mach-O object at rustc's
-usual output path. Cargo still controls caching and linking. The normal
-path needs no textual IR, saved bitcode or separate compiler process.
+Rustc handles expansion, type and borrow checking, MIR optimization,
+monomorphization and ABI lowering. The nightly's LLVM builder constructs
+the IR in memory. [The backend](night/pipeline.rs) hands that original
+module to [the importer](import.cpp) before rustc's LLVM optimizer would
+run. It disables implicit local ThinLTO for native sessions. There is no
+textual IR, bitcode round trip or additional compiler process on this path.
+The object goes directly to the path rustc expects. Cargo still controls
+caching and rustc invokes the usual linker.
+
+* At levels 0 and 1 the direct backend compiles one function at a time.
+  The [DWARF writer](dwarf.cpp) uses Rust's source metadata and Stogir's
+  instruction offsets, frame layout and variable locations. It emits
+  source lines, types, lexical and inlined scopes, globals and locals.
+* At levels 2 and 3 the [adapter](../adapter/rustc/bridge.coil) passes a
+  whole codegen unit to Stogir's module inliner. After inlining, it follows
+  references to compile the reachable private functions. The [optimizing
+  graph pipeline](../backend/plans.pipeline) handles simplification,
+  promotion, memory forwarding, loop and branch transforms, instruction
+  selection and register allocation. It cannot inline across codegen units.
+  The importer also handles a Rust-specific case where a helper's calls
+  need to unwind to the caller's cleanup. A callee with its own live
+  landing pads keeps its frame.
 
 The [adapter](../adapter/rustc/) emits compact unwind entries for frameless
 functions, DWARF frame records for stack frames, and exception tables for
@@ -70,20 +93,24 @@ while keeping the data they reference.
 
 The launcher configures the Apple silicon target. Host build scripts and
 procedural macros use the standard host backend. Prebuilt libraries such
-as `std` stay as supplied by rustup. Assembly, metadata and bitcode-only
-outputs are separate from the native object hook. This is an experimental
-subset of LLVM IR. Unsupported units go through the original LLVM writer
-as a whole. Examples include DWARF source information, size optimization
-(`s` and `z`), TLS, non-Rust exception personalities and some calling
-conventions, vector instructions, intrinsics and inline assembly.
+as `std` stay as supplied by rustup. Native standalone bitcode and IR
+outputs contain rustc's original IR. This is an experimental subset of
+LLVM IR. An unsupported unit can still use the per-module LLVM optimizer
+and writer on its original IR. A declined unit does not enable ThinLTO
+for the other units. Explicit LTO, assembly, profiling, size optimization
+(`s` and `z`) and source debug info at levels 2 and 3 use the LLVM
+pipeline for the session. Embedded bitcode, some debug expressions, TLS,
+non-Rust exception personalities, and some calling conventions, vector
+instructions, intrinsics and inline assembly also require fallback.
 
 | Environment variable | Effect |
 | --- | --- |
-| `SG_ONLY=1` | Fail if the plugin declines a requested target object. |
-| `SG_FORCE_LLVM=1` | Load the same plugin and use the original LLVM object writer for every unit. |
+| `SG_ONLY=1` | Reject LLVM optimization and object fallback in target crates. |
+| `SG_FORCE_LLVM=1` | Run the original LLVM pipeline, including its usual optimization and ThinLTO policy, through the same plugin. |
 | `SG_REPORT=1` | Print per-unit import, machine code and object times, or the reason for declining. |
 | `SG_LOG=/absolute/path.tsv` | Append emitter, object path, Stogir attempt time in ms, bytes, IR instruction count, optimization level and reason. |
-| `SG_TIMINGS=/absolute/path.tsv` | Append path, worker CPU ns and elapsed ns for the full object writer, including the selected emitter and file output. |
+| `SG_TIMINGS=/absolute/path.tsv` | Append path, worker CPU ns and elapsed ns for object output. Stogir includes import and its own optimization. The LLVM writer starts after LLVM IR optimization. |
+| `SG_PHASES=/absolute/path.tsv` | Trace one rustc process. The [breakdown tool](bench/breakdown.py) assigns separate files to each target crate. |
 
 Unset a mode variable to turn it off. The launcher keeps distinct backend
 paths for each build and mode so Cargo sees a changed flag on a switch.
@@ -124,12 +151,15 @@ local test records by [generate.py](examples/brotli/generate.py).
 for app in cargo-demo rustc-unwind brotli corpus regex; do
     cargo +nightly-2026-08-20 fetch --locked --manifest-path "rustc/examples/$app/Cargo.toml"
 done
-python3 rustc/test/rustc.py --out out/rustc-tests.json
+python3 rustc/test/rustc.py --strict --out out/rustc-tests.json
+python3 rustc/test/debug.py
 python3 rustc/test/differential.py
 python3 rustc/test/launcher.py
+python3 rustc/bench/breakdown.py --out out/breakdown.json
 python3 rustc/bench/stages.py --pairs 5 --out out/stages.json
-python3 rustc/bench/cargo.py brotli --strict --force-comparison --out out/brotli-release.json
+python3 rustc/bench/cargo.py brotli --strict --out out/brotli.json
 python3 rustc/bench/cargo.py brotli --strict --level 2 --out out/brotli-O2.json
+python3 rustc/bench/cargo.py brotli --strict --codegen-units 1 --out out/brotli-one-unit.json
 python3 rustc/bench/cargo.py brotli --strict -j 12 --out out/brotli-12.json
 python3 rustc/bench/cargo.py brotli --strict --edit-decoder --runs 3 --phase-pairs 0 --out out/decoder-edit.json
 python3 rustc/bench/cargo.py regex --strict --pairs 7 --runs 3 --out out/regex.json
@@ -137,24 +167,36 @@ python3 rustc/bench/cargo.py regex --strict --pairs 7 --runs 3 -j 12 --out out/r
 python3 rustc/bench/cargo.py corpus --strict --pairs 7 --runs 3 --out out/corpus.json
 python3 rustc/bench/cargo.py cargo-demo --strict --runs 3 --force-comparison --out out/demo.json
 python3 rustc/bench/decode.py --out out/decode.csv
+python3 rustc/bench/decode.py --codegen-units 1 --out out/decode-one-unit.csv
 ```
 
 The tests exercise a stock Rust caller and callback around three generated
 frames, a 40 KiB stack frame, drops during panic, typed payloads, a
 resumed panic and packed values passed across the compiler boundary.
-They compare stock and strict release results at levels
-2 and 3, and check fallback on ordinary dev builds. Separate tests compare
+They compare stock and strict dev and release results at levels
+0, 2 and 3. The debug test checks the objects and linked dSYM with
+`llvm-dwarfdump`, then uses LLDB to stop at a source line and inspect
+the function argument, a structure, a scalar and the caller. Separate tests compare
 28 Brotli streams, short buffers, truncated input, 50,006 floating-point
 serialization cases, 3,077 regex cases, caller flags and Cargo cache isolation.
 
-The default benchmark edits only the caller after each clean build.
+Benchmarks run both profiles by default. Use `--level 2` on the Cargo or
+decoder benchmark to change just the release optimization level. The
+same tools accept `--codegen-units 1` to let the inliner see each crate
+as a whole. This changes both profiles on both compilers and reduces
+the amount of work that can run in parallel within a crate. The
+default Cargo benchmark edits only the caller after each clean build.
 `--edit-decoder` uses a temporary path override for the locked version of
 `brotli-decompressor` and edits the library instead. The registry remains
 unchanged. Both arms check that the caller reports the modified success
 message and the same decoded content.
 
 `stages.py` compares startup, metadata, object-only and linked builds of
-the small examples with rustc pass reporting enabled. Use `profile.py`
+the small examples with rustc pass reporting enabled. Rustc labels the
+elapsed span from first worker dispatch to coordinator completion
+`LLVM_passes` for every backend. The script calls it `backend_worker_span`.
+It overlaps the driver's work and can appear even with zero LLVM passes.
+`breakdown.py` times the actual optimizer and emission calls. Use `profile.py`
 for the fraction of each crate that runs in the object writer.
 `decode.py` measures executable speed separately. It builds the same
 decoder example twice, checks native object coverage, then times 256

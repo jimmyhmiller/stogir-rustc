@@ -24,9 +24,13 @@ target = "aarch64-apple-darwin"
 channel = "nightly-2026-08-20"
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("crate", choices=["cargo-demo", "corpus", "brotli", "regex"])
+parser.add_argument("--profile", choices=("debug", "release", "both"), default="both")
 parser.add_argument("--pairs", type=int, default=9)
 parser.add_argument("--runs", type=int, default=5, help="runtime samples per clean build")
 parser.add_argument("-j", "--jobs", type=int, default=2)
+parser.add_argument(
+    "--codegen-units", type=int, help="set codegen units per crate on both compilers and profiles"
+)
 parser.add_argument("--out", type=Path)
 parser.add_argument("--level", type=int, choices=(2, 3), help="override Cargo's release opt level")
 parser.add_argument(
@@ -53,6 +57,8 @@ if args.phase_pairs < 0:
     parser.error("phase pairs cannot be negative")
 if min(args.pairs, args.runs, args.jobs) < 1:
     parser.error("pairs, runs and jobs must be positive")
+if args.codegen_units is not None and args.codegen_units < 1:
+    parser.error("codegen units must be positive")
 aliases = {
     "cargo-demo": "check-cargo",
     "corpus": "roundtrip",
@@ -84,17 +90,17 @@ base["PATH"] = str(sysroot / "bin") + os.pathsep + base["PATH"]
 base["RUSTC"] = str(sysroot / "bin/rustc")
 if args.level is not None:
     base["CARGO_PROFILE_RELEASE_OPT_LEVEL"] = str(args.level)
+if args.codegen_units is not None:
+    for profile_name in ("DEV", "RELEASE"):
+        base[f"CARGO_PROFILE_{profile_name}_CODEGEN_UNITS"] = str(args.codegen_units)
 expected = {}
 out = args.out or build / (args.crate + "-times.json")
-data = {
+metadata = {
     "crate": args.crate,
     "edit": "decoder" if args.edit_decoder else "caller",
     "jobs": args.jobs,
+    "codegen_units": args.codegen_units,
     "channel": channel,
-    "samples": [],
-    "phases": [],
-    "coverage": {},
-    "opt_level": args.level or 3,
     "compiler": subprocess.check_output([base["RUSTC"], "-Vv"], text=True).splitlines(),
 }
 
@@ -163,7 +169,8 @@ def local_decoder(app, env):
     return decoder / "src/state.rs"
 
 
-def measure(name, n, trace=False, phases=False):
+def measure(profile, name, n, trace=False, num_objects=None):
+    phases = num_objects is not None
     with tempfile.TemporaryDirectory(prefix="timing-", dir=build) as folder:
         d = Path(folder)
         app = d / "app"
@@ -192,7 +199,7 @@ def measure(name, n, trace=False, phases=False):
         cmd += [
             "build",
             "--quiet",
-            "--release",
+            *(["--release"] if profile == "release" else []),
             "--locked",
             "--offline",
             "-j",
@@ -200,7 +207,7 @@ def measure(name, n, trace=False, phases=False):
             "--target",
             target,
         ]
-        binary = tmp / target / "release" / aliases[args.crate]
+        binary = tmp / target / profile / aliases[args.crate]
         row = {"arm": name, "pair": n, "load": os.getloadavg()}
         command(cmd, app, env, row, "clean")
         row["bytes"] = binary.stat().st_size
@@ -233,7 +240,7 @@ def measure(name, n, trace=False, phases=False):
                     "cpu_ms": int(cpu) / 1e6,
                     "wall_ms": int(wall) / 1e6,
                 }
-            if len(records) != data["coverage"]["objects"]:
+            if len(records) != num_objects:
                 raise SystemExit("object count changed between trace and phase run")
             row["objects"] = list(records.values())
             row["emit_cpu_ms"] = sum(r["cpu_ms"] for r in records.values())
@@ -255,7 +262,7 @@ def measure(name, n, trace=False, phases=False):
         return row
 
 
-def summarize():
+def summarize(data):
     if data["phases"]:
         for key in ("emit_cpu_ms", "emit_cpu_pct"):
             print(
@@ -279,33 +286,59 @@ def summarize():
         print(key, {a: round(median(v), 3) for a, v in vals.items()}, f"{wins}/{args.pairs} lower")
 
 
-data["coverage"] = report = measure("stogir", -1, trace=True)
-print("target objects", report["stogir"], "/", report["objects"], "native", flush=True)
-data["result_sha256"] = hashlib.sha256(expected["clean"]).hexdigest()
+profiles = ["debug", "release"] if args.profile == "both" else [args.profile]
+results = {}
+
+
+def save():
+    out.write_text(json.dumps(dict(metadata, profiles=results), indent=2) + "\n")
+
+
+for profile in profiles:
+    report = measure(profile, "stogir", -1, trace=True)
+    print(profile, "target objects", report["stogir"], "/", report["objects"], "native", flush=True)
+    results[profile] = {
+        "coverage": report,
+        "opt_level": (args.level or 3) if profile == "release" else 0,
+        "samples": [],
+        "phases": [],
+    }
+metadata["result_sha256"] = hashlib.sha256(expected["clean"]).hexdigest()
 for n in range(args.pairs + 1):
-    for name in arms if n % 2 else arms[::-1]:
-        row = measure(name, n)
-        print(
-            n,
-            name,
-            *(
-                round(row[key], 2)
-                for key in (
-                    "clean_wall_ms",
-                    "clean_cpu_ms",
-                    "edit_wall_ms",
-                    "edit_cpu_ms",
-                    "run_cpu_ms",
-                )
-            ),
-            flush=True,
-        )
-        if n:
-            data["samples"].append(row)
+    for profile in profiles if n % 2 else reversed(profiles):
+        for name in arms if n % 2 else arms[::-1]:
+            row = measure(profile, name, n)
+            print(
+                profile,
+                n,
+                name,
+                *(
+                    round(row[key], 2)
+                    for key in (
+                        "clean_wall_ms",
+                        "clean_cpu_ms",
+                        "edit_wall_ms",
+                        "edit_cpu_ms",
+                        "run_cpu_ms",
+                    )
+                ),
+                flush=True,
+            )
+            if n:
+                results[profile]["samples"].append(row)
     if n:
-        out.write_text(json.dumps(data, indent=2) + "\n")
+        save()
 for n in range(1, args.phase_pairs + 1):
-    for name in ("forced", "stogir") if n % 2 else ("stogir", "forced"):
-        data["phases"].append(measure(name, n, phases=True))
-    out.write_text(json.dumps(data, indent=2) + "\n")
-summarize()
+    for profile in profiles:
+        data = results[profile]
+        for name in ("forced", "stogir") if n % 2 else ("stogir", "forced"):
+            data["phases"].append(
+                measure(profile, name, n, num_objects=data["coverage"]["objects"])
+            )
+    save()
+for profile, data in results.items():
+    print(
+        f"{args.crate} {profile} -O{data['opt_level']}, edit {metadata['edit']}, "
+        f"jobs={args.jobs}, codegen-units={args.codegen_units or 'default'}"
+    )
+    summarize(data)
