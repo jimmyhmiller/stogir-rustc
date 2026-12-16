@@ -440,10 +440,11 @@ fn instruction!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], code: i32) -
     else => operation(s, i, code);
   });
 }
-fn fill-block!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], b: ref[llvm::LLVMOpaqueBasicBlock]) -> void {
+fn fill-block!(s: ref[held::State], d: ref[debug::Debug], f: ref[llvm::LLVMOpaqueValue], b: ref[llvm::LLVMOpaqueBasicBlock]) -> void {
   bind { stops = traps?(s, b); var i = llvm::LLVMGetFirstInstruction(b); var open = true; } {
     while(open) {
       bind { code = llvm::LLVMGetInstructionOpcode(i); } {
+        when(s.variables and s.level >= 2) { debug::tell!(d, s, f, i); };
         when(s.described) { to::set-location(s.h, md::address-of(llvm::LLVMInstructionGetDebugLoc(i))); };
         choose {
           must-end?(i) => do { called(s, i); set open = false; };
@@ -494,7 +495,7 @@ fn received!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {
   };
 }
 
-fn body!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {
+fn body!(s: ref[held::State], d: ref[debug::Debug], f: ref[llvm::LLVMOpaqueValue]) -> void {
   bind { var order = list[ref[llvm::LLVMOpaqueBasicBlock]]; } {
     find-blocks!(s, llvm::LLVMGetEntryBasicBlock(f), borrow(order));
     for k in range(0, len(order)) {
@@ -505,7 +506,7 @@ fn body!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {
         set s.block = block-of(s, b);
         to::position(s.h, s.block);
         when(k == 0) { received!(s, f); };
-        fill-block!(s, f, b);
+        fill-block!(s, d, f, b);
       };
     };
     free!(borrow(order));
@@ -583,11 +584,12 @@ fn function!(s: ref[held::State], d: ref[debug::Debug], f: ref[llvm::LLVMOpaqueV
     clear!(borrow(s.words));
     set s.variadic = held::NO-WORD;
     parameters!(s, f);
-    body!(s, f);
+    when(s.variables and s.level >= 2) { debug::reads!(d, f); };
+    body!(s, d, f);
     to::show(s.h);
     bind { own-debug = not(md::none?(d.unit)) and s.level < 2; } {
-      when(own-debug and s.variables) { debug::prepare!(d, s, f, true); };
-      when(len(s.faults) == 0) { finish!(s, f, symbol, personality, text, kept); when(own-debug) { debug::function!(d, llvm::LLVMGetSubprogram(f), symbol, s.variables); }; };
+      when(own-debug and s.variables) { debug::prepare!(d, s, f); };
+      when(len(s.faults) == 0) { finish!(s, f, symbol, personality, text, kept); when(own-debug) { debug::function!(d, f, symbol, s.variables, false); }; };
     };
   };
 }

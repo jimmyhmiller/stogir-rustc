@@ -10,6 +10,7 @@
 
 (defn none [] (-> (ptr llvm/LLVMOpaqueMetadata)) (cast (ptr llvm/LLVMOpaqueMetadata) 0))
 (defn none? :inline (Always) [(n (ptr llvm/LLVMOpaqueMetadata))] (-> bool) (= n (cast (ptr llvm/LLVMOpaqueMetadata) 0)))
+(defn address-of-record :inline (Always) [(r (ptr llvm/LLVMOpaqueDbgRecord))] (-> u64) (primitive/cast u64 r))
 (defn no-record? :inline (Always) [(r (ptr llvm/LLVMOpaqueDbgRecord))] (-> bool) (= r (cast (ptr llvm/LLVMOpaqueDbgRecord) 0)))
 ;;; Nodes by address, which code is marked with.
 (defn address-of :inline (Always) [(n (ptr llvm/LLVMOpaqueMetadata))] (-> u64) (primitive/cast u64 n))

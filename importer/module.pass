@@ -344,8 +344,7 @@ fn describe!(s: ref[held::State], d: ref[debug::Debug]) -> void {
       while(not(llvm::nothing?(f))) {
         unless(true?(llvm::LLVMIsDeclaration(f))) {
           bind { symbol = held::symbols-get(s, llvm::address-of(f)); } { when(to::defined?(s.h, symbol)) {
-            when(s.variables) { debug::prepare!(d, s, f, false); };
-            debug::function!(d, llvm::LLVMGetSubprogram(f), symbol, s.variables);
+            debug::function!(d, f, symbol, s.variables, true);
           }; };
         };
         set f = llvm::LLVMGetNextFunction(f);

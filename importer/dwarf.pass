@@ -393,6 +393,7 @@ const OP-xor = 0x27;
 const OP-lit0 = 0x30;
 const OP-reg0 = 0x50;
 const OP-breg0 = 0x70;
+const OP-regx = 0x90;
 const OP-fbreg = 0x91;
 const OP-piece = 0x93;
 const OP-form-tls-address = 0x9B;

@@ -12,6 +12,7 @@
 (import "native-backend.dump" :as dump)
 (import "native-backend.a64.target" :as isa)
 (import "native-backend.rt.graph" :as graph)
+(import "native-backend.rt.said" :as said)
 (import "rustc.writer" :as writer)
 (import "rustc.unwind" :as unwind)
 (defstruct FunctionInfo [(text i64) (align i64)])
@@ -260,6 +261,29 @@
     (set! (.optimize-debug (a h)) true)))
 (defn set-location [(h u64) (token u64)] (-> void)
   (cir/set-loc! (f h) token))
+;;; What is said of a variable, for a debugger, where the optimizer is to keep it
+;;; true (cir.ops, SAID): `from` is the first of the `bytes` that are so.
+(const SAID-NOWHERE said/NOWHERE)
+(const SAID-VALUE said/VALUE)
+(const SAID-MEMORY said/MEMORY)
+(const SAID-NUMBER said/NUMBER)
+(defn said [(h u64) (how i64) (of u64) (plus i64) (from i64) (bytes i64)] (-> void)
+  (let [number (= how said/NUMBER)]
+    (cir/op0! (f h) op/OP-SAID op/T-VOID (| how (<< bytes 3) (<< (if number from plus) 32))
+              (| (p/cast i64 of) (if number 0 (<< from 32)))))
+  0)
+;;; And where that is then, by eights (backend/locate.pass).
+(const IN-REGISTER 1)
+(const IN-FRAME 2)
+(const KNOWN 3)
+(const FRAME-ADDRESS 4)
+(const AT-REGISTER 5)
+(const AT-FRAME 6)
+(defn located [(h u64) (symbol u32) (count (ptr i64))] (-> (ptr i64))
+  (let [rows (field (elem (mut (.compiled (.module (u h)))) (cast i64 symbol)) said)
+        n (len (p/load rows))]
+    (p/store! count n)
+    (if (= n 0) (p/cast (ptr i64) 0) (elem rows 0))))
 (defn track [(h u64) (value u32)] (-> void)
   (push! (mut (.track (.work (u h)))) value))
 (defn defined? [(h u64) (s u32)] (-> bool) (>= (.sect (asm/sym-at (a h) s)) 0))

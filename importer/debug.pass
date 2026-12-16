@@ -17,21 +17,38 @@ record Place { scope: u32; file: i64; line: i64; column: i64; above: u32; }
 # What is done to a value or an address to find a variable: `operations` from `at`
 # on, for which of the variable's bits, all if `bit` is -1.
 record Finding { at: i64; count: i64; bit: i64; bits: i64; }
-# Where a variable, or a piece of one, is said to be: at the address `word`, or it
-# is `word` itself, or a number.
+# How a variable is found by a value or an address: by its bytes, or by what is
+# `plus` bytes on from it if `memory`. If `direct` those are the variable's, some
+# `bits` of them if `bit` is not -1. If not, `count` operations from `at` on are
+# done to them, and give where the variable is or, if `value`, what it is.
+record Means { direct: bool; memory: bool; plus: i64; at: i64; count: i64; value: bool; bit: i64; bits: i64; }
+# A variable that a record of LLVM's says something of, and by which means if they
+# are not direct. The first record to do so, `by`, stands for all that do.
+record Told {
+  of: u64;               # the function
+  by: u64;
+  node: ref[LLVMOpaqueMetadata];
+  there: u32;            # the place it is of
+  finding: i64;          # or -1 if that is direct
+  means: Means;
+  bytes: i64;            # how many are to be found, if it is not
+  next: i64;             # of the same variable, by other means
+}
+# What is said where nothing is optimized: it holds in all of the function.
 record Saying {
-  variable: i64;
-  is-value: bool;
+  told: i64;
+  means: Means;
   number?: bool;
   number: u64;
   word: u32;             # of CIR, or NO-WORD if it is nowhere
   wide: bool;            # in more than one register
-  plus: i64;
-  finding: i64;
   tracked: i64;          # which of the values followed through the code, or -1
   next: i64;             # another of the same variable
 }
-record Variable { node: ref[LLVMOpaqueMetadata]; block: u64; first: i64; last: i64; }
+record Variable { node: ref[LLVMOpaqueMetadata]; block: u64; said: i64; last-said: i64; first: i64; last: i64; }
+# Where a variable, or some bits of it, is from one place in the code to another:
+# `how`, `where` and `plus` are as backend/locate.pass has them.
+record Spot { from: i64; to: i64; how: i64; where: i64; plus: i64; bit: i64; bits: i64; told: i64; next: i64; }
 # A scope of the function that has code, and where that is.
 record Block { entry: u32; above: i64; first: i64; last: i64; }
 record Span { from: i64; to: i64; next: i64; }
@@ -59,8 +76,12 @@ record Debug {
   operations: list[i64];
   findings: list[Finding];
   # The function's: its variables, what is said of them, its blocks and their code.
+  told: list[Told];      # of every function that was read
   sayings: list[Saying];
   variables: list[Variable];
+  spots: list[Spot];
+  moves-first: list[i64];
+  moves-next: list[i64];
   of-function: list[held::Slot];
   function-gen: u32 = typed[u32](1);
   function-count: i64;
@@ -339,6 +360,7 @@ entry inlined(d: ref[Debug], of: u32, f: ref[LLVMOpaqueMetadata], call: Place) u
 const OF-BLOCK = typed[u64](0);      # what a pair is of, in `here`
 const OF-VARIABLE = typed[u64](0x8000000000000000);
 const OF-VALUE = typed[u64](0x4000000000000000);
+const OF-TOLD = typed[u64](0xC000000000000000);
 fn block-key(scope: u32, above: u32) -> u64 = OF-BLOCK | pair(scope, above);
 fn block-of(d: ref[Debug], scope: u32, above: u32) -> i64 {
   bind { was = here-get(d, block-key(scope, above)); } {
@@ -442,19 +464,131 @@ fn finding(d: ref[Debug], s: ref[held::State], x: ref[LLVMOpaqueMetadata]) -> i6
   };
 }
 
+fn means(d: ref[Debug], how: Finding, is-value: bool) -> Means {
+  bind { end = how.at + how.count; var k = how.at; var plus = 0; var r = make Means {
+    direct = is-value and how.count == 0; memory = false; plus = 0; at = how.at; count = how.count; value = is-value; bit = how.bit; bits = how.bits;
+  }; } {
+    while(k < end and d.operations[k] == dw::OP-plus-uconst) { set plus = plus + d.operations[k + 1]; set k = k + 2; };
+    # An address says where the variable is as it is; a value does if it is gone to.
+    choose {
+      not(is-value) and k == end => do { set r.direct = true; set r.memory = true; set r.plus = plus; };
+      k < end and d.operations[k] == dw::OP-deref => do {
+        set r.direct = is-value and k + 1 == end; set r.memory = true; set r.plus = plus; set r.at = k + 1; set r.count = end - (k + 1);
+      };
+      else => do { };
+    };
+    r;
+  };
+}
+fn variable-bytes(d: ref[Debug], node: ref[LLVMOpaqueMetadata]) -> i64 =
+  let t = operand(d, node, VARIABLE-TYPE) in if(md::none?(t), 0, (as[i64](llvm::LLVMDITypeGetSizeInBits(t)) + 7) / 8);
+fn value-bytes(s: ref[held::State], v: ref[llvm::LLVMOpaqueValue]) -> i64 = held::type-of-number(s, held::llvm-type(s, llvm::LLVMTypeOf(v))).bytes;
+# The bytes that `means` need of value or address `v`.
+fn wanted(d: ref[Debug], s: ref[held::State], v: ref[llvm::LLVMOpaqueValue], node: ref[LLVMOpaqueMetadata], x: Means) -> i64 = choose {
+  x.direct => if(x.bit >= 0, x.bits / 8, variable-bytes(d, node));
+  x.memory => 8;
+  else => value-bytes(s, v);
+};
+
+fn variable-key(d: ref[Debug], node: ref[LLVMOpaqueMetadata], there: u32) -> u64 =
+  pair(scope-number(d, node), if(there == dw::NONE, dw::NONE, d.places[as[i64](there)].above));
+# Who says what record `r` of function `f` does, of the same variable by the same means.
+fn told(d: ref[Debug], s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], r: ref[llvm::LLVMOpaqueDbgRecord], v: ref[llvm::LLVMOpaqueValue], how: i64, x: Means) -> i64 {
+  bind { node = llvm::LLVMDbgVariableRecordGetVariable(r); there = place(d, llvm::LLVMDbgRecordGetDebugLoc(r)); by = if(x.direct, 0 - 1, how); } {
+    bind { key = OF-TOLD | variable-key(d, node, there); } {
+      bind { first = here-get(d, key); } {
+        bind { var k = if(first == dw::NONE, 0 - 1, as[i64](first)); var last = 0 - 1; } {
+          while(k >= 0 and d.told[max(k, 0)].finding != by) { set last = k; set k = d.told[k].next; };
+          when(k < 0) {
+            set k = len(d.told);
+            push!(borrow(d.told), make Told {
+              of = llvm::address-of(f); by = md::address-of-record(r); node = node; there = there; finding = by; means = x;
+              bytes = wanted(d, s, v, node, x); next = 0 - 1;
+            });
+            if(last < 0, here-set!(d, key, as[u32](k)), set element(address(d, told), last).next = k);
+          };
+          k;
+        };
+      };
+    };
+  };
+}
+fn max(a: i64, b: i64) -> i64 = if(a > b, a, b);
+
+# Whether a record finds a variable by a value; or an address; or is none of these.
+const BY-NOTHING = 0;
+const BY-ADDRESS = 1;
+const BY-VALUE = 2;
+fn kind-of-record(d: ref[Debug], s: ref[held::State], r: ref[llvm::LLVMOpaqueDbgRecord]) -> i64 {
+  bind { how = llvm::LLVMDbgRecordGetKind(r); } { choose {
+    how == llvm::LLVMDbgRecordLabel => BY-NOTHING;
+    how == llvm::LLVMDbgRecordDeclare => BY-ADDRESS;
+    how == llvm::LLVMDbgRecordValue => BY-VALUE;
+    else => do { held::fault!(s, "kind of debugging record", llvm::LLVMMetadataAsValue(d.context, llvm::LLVMDbgVariableRecordGetVariable(r))); BY-NOTHING; };
+  }; };
+}
+fn lost?(v: ref[llvm::LLVMOpaqueValue]) -> bool = llvm::nothing?(v) or llvm::LLVMIsUndef(v) != typed[i32](0);
+fn number?(s: ref[held::State], v: ref[llvm::LLVMOpaqueValue]) -> bool =
+  (constant?(v) or llvm::LLVMGetValueKind(v) == llvm::LLVMConstantPointerNullValueKind) and value-bytes(s, v) <= 8;
+fn number(v: ref[llvm::LLVMOpaqueValue]) -> u64 = if(constant?(v), llvm::LLVMConstIntGetZExtValue(v), typed[u64](0));
+# The word a value is, or an address, if it is one.
+fn word-of(s: ref[held::State], v: ref[llvm::LLVMOpaqueValue]) -> u32 {
+  bind { x = held::values-get(s, llvm::address-of(v)); } { if(held::none?(x) or held::words(s, x.type) != 1, held::NO-WORD, held::word(s, x)); };
+}
+
+# ---------------------------------------------------------------- what the optimizer is told
+
+# Before function `f` is read.
+fn reads!(d: ref[Debug], f: ref[llvm::LLVMOpaqueValue]) -> void { forget-function!(d); known-set!(d, llvm::address-of(f), as[u32](len(d.told))); }
+# What is said before instruction `i` of function `f`, for the optimizer to keep
+# true as it changes the code.
+fn tell!(d: ref[Debug], s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], i: ref[llvm::LLVMOpaqueValue]) -> void {
+  bind { var r = llvm::LLVMGetFirstDbgRecord(i); } {
+    while(not(md::no-record?(r))) {
+      bind { kind = kind-of-record(d, s, r); } {
+        unless(kind == BY-NOTHING) {
+          bind { v = llvm::LLVMDbgVariableRecordGetValue(r, typed[u32](0)); how = finding(d, s, llvm::LLVMDbgVariableRecordGetExpression(r)); } {
+            unless(kind == BY-ADDRESS and lost?(v)) { tell-of!(d, s, f, r, v, how, means(d, d.findings[how], kind == BY-VALUE)); };
+          };
+        };
+      };
+      set r = llvm::LLVMGetNextDbgRecord(r);
+    };
+  };
+}
+# What fits where CIR has it: no variable is as large as that.
+const MOST = 0x1FFFFFFF;
+fn tell-of!(d: ref[Debug], s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], r: ref[llvm::LLVMOpaqueDbgRecord], v: ref[llvm::LLVMOpaqueValue], how: i64, x: Means) -> void {
+  bind {
+    k = told(d, s, f, r, v, how, x);
+    from = if(x.direct and x.bit > 0, x.bit / 8, 0);
+    bytes = if(lost?(v), variable-bytes(d, llvm::LLVMDbgVariableRecordGetVariable(r)), wanted(d, s, v, llvm::LLVMDbgVariableRecordGetVariable(r), x));
+    word = if(lost?(v), held::NO-WORD, word-of(s, v));
+  } {
+    known-set!(d, d.told[k].by, as[u32](k));
+    when(bytes > 0 and bytes <= MOST and from <= MOST) {
+      to::set-location(s.h, d.told[k].by);
+      choose {
+        not(lost?(v)) and not(x.memory) and number?(s, v) => to::said(s.h, to::SAID-NUMBER, number(v), 0, from, bytes);
+        word == held::NO-WORD or x.plus > MOST => to::said(s.h, to::SAID-NOWHERE, typed[u64](0), 0, from, bytes);
+        else => to::said(s.h, if(x.memory, to::SAID-MEMORY, to::SAID-VALUE), as[u64](word), x.plus, from, bytes);
+      };
+    };
+  };
+}
+
+# ---------------------------------------------------------------- what is said where nothing is optimized
+
 # What is said where in function `f`, whose body was read: values that variables
-# are found by are followed through the code, if they are `followed`. The optimizer
-# does not follow any yet, so what it compiled has all its variables and their
-# types, each without a place to find it.
-fn prepare!(d: ref[Debug], s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], follow: bool) -> void {
-  here-reset!(d);
-  clear!(borrow(d.sayings)); clear!(borrow(d.variables));
-  set d.tracked = 0;
+# are found by are followed through the code.
+fn prepare!(d: ref[Debug], s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {
+  forget-function!(d);
+  clear!(borrow(d.told));
   bind { var b = llvm::LLVMGetFirstBasicBlock(f); } {
     while(not(llvm::no-block?(b))) {
       bind { var i = llvm::LLVMGetFirstInstruction(b); } {
         while(not(llvm::nothing?(i))) {
-          bind { var r = llvm::LLVMGetFirstDbgRecord(i); } { while(not(md::no-record?(r))) { said!(d, s, r, follow); set r = llvm::LLVMGetNextDbgRecord(r); }; };
+          bind { var r = llvm::LLVMGetFirstDbgRecord(i); } { while(not(md::no-record?(r))) { said!(d, s, f, r); set r = llvm::LLVMGetNextDbgRecord(r); }; };
           set i = llvm::LLVMGetNextInstruction(i);
         };
       };
@@ -462,43 +596,32 @@ fn prepare!(d: ref[Debug], s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], f
     };
   };
 }
-fn said!(d: ref[Debug], s: ref[held::State], r: ref[llvm::LLVMOpaqueDbgRecord], follow: bool) -> void {
-  bind { how = llvm::LLVMDbgRecordGetKind(r); } { choose {
-    how == llvm::LLVMDbgRecordLabel => do { };
-    how == llvm::LLVMDbgRecordDeclare or how == llvm::LLVMDbgRecordValue => bind { v = llvm::LLVMDbgVariableRecordGetValue(r, typed[u32](0)); } {
-      unless(llvm::nothing?(v) or llvm::LLVMIsUndef(v) != typed[i32](0)) { saying!(d, s, r, v, how == llvm::LLVMDbgRecordValue, follow); };
-    };
-    else => held::fault!(s, "kind of debugging record", llvm::LLVMMetadataAsValue(d.context, llvm::LLVMDbgVariableRecordGetVariable(r)));
-  }; };
+fn forget-function!(d: ref[Debug]) -> void {
+  here-reset!(d);
+  clear!(borrow(d.sayings)); clear!(borrow(d.variables)); clear!(borrow(d.spots));
+  set d.tracked = 0;
 }
-fn saying!(d: ref[Debug], s: ref[held::State], r: ref[llvm::LLVMOpaqueDbgRecord], v: ref[llvm::LLVMOpaqueValue], is-value: bool, follow: bool) -> void {
-  bind {
-    number = follow and is-value and (constant?(v) or llvm::LLVMGetValueKind(v) == llvm::LLVMConstantPointerNullValueKind) and not(wide?(s, v));
-    x = if(follow, held::values-get(s, llvm::address-of(v)), held::none());
-    there = place(d, llvm::LLVMDbgRecordGetDebugLoc(r));
-    node = llvm::LLVMDbgVariableRecordGetVariable(r);
-  } {
-    bind { word = if(number or held::none?(x) or held::words(s, x.type) != 1, held::NO-WORD, held::word(s, x)); } {
-      bind { one = make Saying {
-        variable = variable(d, node, there); is-value = is-value; number? = number;
-        number = if(number and constant?(v), llvm::LLVMConstIntGetZExtValue(v), typed[u64](0));
-        word = word; wide = wide?(s, v); plus = 0;
-        finding = finding(d, s, llvm::LLVMDbgVariableRecordGetExpression(r));
-        tracked = if(word == held::NO-WORD or to::on-stack?(s.h, word), 0 - 1, followed(d, s, word)); next = 0 - 1;
-      }; } {
-        # One said again, on another way through the code, is where it was.
-        unless(said?(d, one)) {
-          bind { x = element(address(d, variables), one.variable); } {
-            push!(borrow(d.sayings), one);
-            if(x.last < 0, set x.first = len(d.sayings) - 1, set element(address(d, sayings), x.last).next = len(d.sayings) - 1);
-            set x.last = len(d.sayings) - 1;
+fn said!(d: ref[Debug], s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], r: ref[llvm::LLVMOpaqueDbgRecord]) -> void {
+  bind { kind = kind-of-record(d, s, r); } {
+    unless(kind == BY-NOTHING) {
+      bind { v = llvm::LLVMDbgVariableRecordGetValue(r, typed[u32](0)); } {
+        unless(lost?(v)) {
+          bind { how = finding(d, s, llvm::LLVMDbgVariableRecordGetExpression(r)); } {
+            bind { x = means(d, d.findings[how], kind == BY-VALUE); } {
+              bind { k = told(d, s, f, r, v, how, x); word = word-of(s, v); is-number = kind == BY-VALUE and not(x.memory) and number?(s, v); } {
+                say!(d, variable(d, d.told[k].node, d.told[k].there), make Saying {
+                  told = k; means = x; number? = is-number; number = if(is-number, number(v), typed[u64](0));
+                  word = if(is-number, held::NO-WORD, word); wide = value-bytes(s, v) > 8;
+                  tracked = if(is-number or word == held::NO-WORD or to::on-stack?(s.h, word), 0 - 1, followed(d, s, word)); next = 0 - 1;
+                });
+              };
+            };
           };
         };
       };
     };
   };
 }
-fn wide?(s: ref[held::State], v: ref[llvm::LLVMOpaqueValue]) -> bool = held::type-of-number(s, held::llvm-type(s, llvm::LLVMTypeOf(v))).bytes > 8;
 fn followed(d: ref[Debug], s: ref[held::State], word: u32) -> i64 {
   bind { key = pair(word, dw::NONE) | OF-VALUE; } {
     bind { was = here-get(d, key); } {
@@ -507,60 +630,193 @@ fn followed(d: ref[Debug], s: ref[held::State], word: u32) -> i64 {
   };
 }
 fn variable(d: ref[Debug], node: ref[LLVMOpaqueMetadata], there: u32) -> i64 {
-  bind { above = if(there == dw::NONE, dw::NONE, d.places[as[i64](there)].above); } {
-    bind { key = OF-VARIABLE | pair(scope-number(d, node), above); } {
-      bind { was = here-get(d, key); } {
-        if(was != dw::NONE, as[i64](was), do {
-          push!(borrow(d.variables), make Variable { node = node; block = block-key(scope-number(d, operand(d, node, 0)), above); first = 0 - 1; last = 0 - 1; });
-          here-set!(d, key, as[u32](len(d.variables) - 1));
-          len(d.variables) - 1;
+  bind { above = if(there == dw::NONE, dw::NONE, d.places[as[i64](there)].above); key = OF-VARIABLE | variable-key(d, node, there); } {
+    bind { was = here-get(d, key); } {
+      if(was != dw::NONE, as[i64](was), do {
+        push!(borrow(d.variables), make Variable {
+          node = node; block = block-key(scope-number(d, operand(d, node, 0)), above); said = 0 - 1; last-said = 0 - 1; first = 0 - 1; last = 0 - 1;
         });
-      };
+        here-set!(d, key, as[u32](len(d.variables) - 1));
+        len(d.variables) - 1;
+      });
     };
   };
 }
-fn said?(d: ref[Debug], x: Saying) -> bool {
-  bind { var k = d.variables[x.variable].first; var r = false; } {
+# One said again, on another way through the code, is where it was; and one that is
+# said to be somewhere whole is there, whatever is said after that.
+fn say!(d: ref[Debug], v: i64, x: Saying) -> void {
+  bind { of = element(address(d, variables), v); } {
+    unless(of.said >= 0 and (d.sayings[max(of.said, 0)].means.bit < 0 or said?(d, of.said, x))) {
+      push!(borrow(d.sayings), x);
+      if(of.last-said < 0, set of.said = len(d.sayings) - 1, set element(address(d, sayings), of.last-said).next = len(d.sayings) - 1);
+      set of.last-said = len(d.sayings) - 1;
+    };
+  };
+}
+fn said?(d: ref[Debug], first: i64, x: Saying) -> bool {
+  bind { var k = first; var r = false; } {
     while(k >= 0 and not(r)) {
       bind { y = d.sayings[k]; } {
-        when(y.is-value == x.is-value and y.number? == x.number? and y.number == x.number and y.word == x.word and y.finding == x.finding) { set r = true; };
+        when(y.told == x.told and y.number? == x.number? and y.number == x.number and y.word == x.word and same-means?(y.means, x.means)) { set r = true; };
         set k = y.next;
       };
     };
     r;
   };
 }
+fn same-means?(a: Means, b: Means) -> bool = a.memory == b.memory and a.plus == b.plus and a.bit == b.bit and a.bits == b.bits;
 
 # ---------------------------------------------------------------- where variables are
 
-# How to find what is said of a variable, while the value followed is at `where`:
-# 1 above 56 bits and a register, or from the frame; 0 is nowhere.
-const IN-REGISTER = typed[u64](1);
-const FRAME-REGISTER = 29;
-fn from-frame!(out: ref[dw::Section], at: i64) -> void { dw::byte!(out, dw::OP-fbreg); dw::signed!(out, at); }
-fn added!(out: ref[dw::Section], n: i64) -> void { when(n != 0) { dw::byte!(out, dw::OP-consts); dw::signed!(out, n); dw::byte!(out, dw::OP-plus); }; }
-fn find!(d: ref[Debug], x: Saying, where: u64, out: ref[dw::Section]) -> void {
-  bind { how = d.findings[x.finding]; } {
-    bind { plain = x.is-value and x.plus == 0 and how.count == 0; register = as[i64](where & typed[u64](0xFFFFFFFF)); } { choose {
-      x.number? => do { dw::byte!(out, dw::OP-constu); dw::unsigned!(out, x.number); then!(d, x, how, out); };
-      x.word == held::NO-WORD => do { };
-      x.tracked < 0 => bind { at = to::stack-offset(d.h, x.word); } { when(at != 0) { from-frame!(out, at + x.plus); then!(d, x, how, out); }; };
-      where == typed[u64](0) => do { };
-      (where >> typed[u64](56)) == IN-REGISTER => choose {
-        register >= 32 or x.wide => do { };
-        plain => dw::byte!(out, dw::OP-reg0 + register);
-        else => do { dw::byte!(out, dw::OP-breg0 + register); dw::signed!(out, x.plus); then!(d, x, how, out); };
-      };
-      else => do {
-        from-frame!(out, to::signed-half(where));
-        unless(plain) { dw::byte!(out, dw::OP-deref); added!(out, x.plus); then!(d, x, how, out); };
-      };
-    }; };
+fn spot!(d: ref[Debug], v: i64, x: Spot) -> void {
+  when(x.from < x.to) {
+    bind { of = element(address(d, variables), v); } {
+      push!(borrow(d.spots), x);
+      if(of.last < 0, set of.first = len(d.spots) - 1, set element(address(d, spots), of.last).next = len(d.spots) - 1);
+      set of.last = len(d.spots) - 1;
+    };
   };
 }
-# And what is done with it then.
-fn then!(d: ref[Debug], x: Saying, how: Finding, out: ref[dw::Section]) -> void {
-  bind { var value = x.is-value; var k = how.at; end = how.at + how.count; } {
+
+# Where nothing is optimized an object is in one place, and a value that was
+# followed where the direct compiler says: rows of which, from where in the code,
+# and where. That is 1 above 56 bits and a register, or from the frame; 0 is nowhere.
+record Moves { rows: ref[u64]; count: i64; }
+fn move-of(m: Moves, k: i64) -> i64 = p::cast(i64, read(offset(m.rows, 3 * k)));
+fn move-from(m: Moves, k: i64) -> i64 = p::cast(i64, read(offset(m.rows, 3 * k + 1)));
+fn move-to(m: Moves, k: i64) -> u64 = read(offset(m.rows, 3 * k + 2));
+const IN-A-REGISTER = typed[u64](1);
+fn index-moves!(d: ref[Debug], m: Moves) -> void {
+  clear!(borrow(d.moves-first)); clear!(borrow(d.moves-next));
+  for _k in range(0, d.tracked) { push!(borrow(d.moves-first), 0 - 1); };
+  for _k in range(0, m.count) { push!(borrow(d.moves-next), 0 - 1); };
+  for j in range(0, m.count) {
+    bind { k = m.count - 1 - j; } {
+      put(borrow(d.moves-next), k, d.moves-first[move-of(m, k)]);
+      put(borrow(d.moves-first), move-of(m, k), k);
+    };
+  };
+}
+fn place-sayings!(d: ref[Debug], symbol: u32, size: i64) -> void {
+  bind { var n = 0; } {
+    bind { rows = to::debug-data(d.h, symbol, typed[i32](1), borrow(n)); } {
+      bind { m = make Moves { rows = rows; count = n / 3; }; } {
+        index-moves!(d, m);
+        for v in range(0, len(d.variables)) {
+          bind { var k = d.variables[v].said; } {
+            while(k >= 0) { place-saying!(d, v, d.sayings[k], m, size); set k = d.sayings[k].next; };
+          };
+        };
+      };
+    };
+  };
+}
+fn place-saying!(d: ref[Debug], v: i64, x: Saying, m: Moves, size: i64) -> void { choose {
+  x.number? => from-saying!(d, v, x, 0, size, to::KNOWN, p::cast(i64, x.number), 0);
+  x.word == held::NO-WORD => do { };
+  x.tracked < 0 => bind { at = to::stack-offset(d.h, x.word); } {
+    when(at != 0) { from-saying!(d, v, x, 0, size, if(x.means.memory, to::IN-FRAME, to::FRAME-ADDRESS), at + x.means.plus, 0); };
+  };
+  else => bind { var k = d.moves-first[x.tracked]; } {
+    while(k >= 0) {
+      bind { next = d.moves-next[k]; where = move-to(m, k); memory = x.means.memory; } {
+        bind { to = if(next < 0, size, move-from(m, max(next, 0))); register = (where >> typed[u64](56)) == IN-A-REGISTER; } {
+          choose {
+            where == typed[u64](0) or (register and x.wide) => do { };
+            register => from-saying!(d, v, x, move-from(m, k), to, if(memory, to::AT-REGISTER, to::IN-REGISTER), as[i64](where & typed[u64](0xFFFFFFFF)), x.means.plus);
+            else => from-saying!(d, v, x, move-from(m, k), to, if(memory, to::AT-FRAME, to::IN-FRAME), to::signed-half(where), x.means.plus);
+          };
+        };
+        set k = next;
+      };
+    };
+  };
+}; }
+fn from-saying!(d: ref[Debug], v: i64, x: Saying, from: i64, to: i64, how: i64, where: i64, plus: i64) -> void {
+  spot!(d, v, make Spot { from = from; to = to; how = how; where = where; plus = plus; bit = x.means.bit; bits = x.means.bits; told = x.told; next = 0 - 1; });
+}
+
+# What the optimizer kept of what it was told, of function `f` and of those put in
+# place of calls in it: rows as backend/locate.pass has them. The function's own
+# variables are there wherever they went.
+fn place-located!(d: ref[Debug], f: ref[llvm::LLVMOpaqueValue], symbol: u32, size: i64) -> void {
+  bind { var k = as[i64](known-get(d, llvm::address-of(f))); var n = 0; var pair-count = 0; } {
+    while(k < len(d.told) and d.told[max(min(k, len(d.told) - 1), 0)].of == llvm::address-of(f)) { variable(d, d.told[k].node, d.told[k].there); set k = k + 1; };
+    bind { rows = to::located(d.h, symbol, borrow(n)); pairs = to::inlined-places(d.h, symbol, borrow(pair-count)); } {
+      for j in range(0, n / 8) { place-row!(d, offset(rows, 8 * j), pairs, size); };
+    };
+  };
+}
+fn min(a: i64, b: i64) -> i64 = if(a < b, a, b);
+fn place-row!(d: ref[Debug], row: ref[i64], pairs: ref[u64], size: i64) -> void {
+  bind { mark = p::cast(u64, read(row)); } {
+    bind { pair? = (mark & OF-PAIR) != typed[u64](0); k = as[i64](mark & (OF-PAIR - typed[u64](1))); } {
+      bind { t = as[i64](known-get(d, if(pair?, read(offset(pairs, 2 * k)), mark))); } {
+        bind { x = d.told[t]; from = read(offset(row, 1)); bytes = read(offset(row, 2)); } {
+          bind { there = if(pair?, inlined-at(d, x.there, marked(d, read(offset(pairs, 2 * k + 1)), pairs)), x.there); all = from == 0 and bytes == if(x.means.direct, variable-bytes(d, x.node), x.bytes); } {
+            # Only all of what something is done to is of use.
+            when(all or x.means.direct) {
+              spot!(d, variable(d, x.node, there), make Spot {
+                from = read(offset(row, 3)); to = min(read(offset(row, 4)), size); how = read(offset(row, 5)); where = read(offset(row, 6)); plus = read(offset(row, 7));
+                bit = choose { not(x.means.direct) => x.means.bit; all => 0 - 1; else => 8 * from; };
+                bits = if(x.means.direct, 8 * bytes, x.means.bits); told = t; next = 0 - 1;
+              });
+            };
+          };
+        };
+      };
+    };
+  };
+}
+
+# ---------------------------------------------------------------- as expressions
+
+# AArch64's: the general registers are 0 to 31, and the vectors', which a target
+# numbers from 32 on, are DWARF's from 64 on.
+const FRAME-REGISTER = 29;
+fn register!(out: ref[dw::Section], r: i64) -> void {
+  if(r < 32, dw::byte!(out, dw::OP-reg0 + r), do { dw::byte!(out, dw::OP-regx); dw::unsigned!(out, dw::bits(r + 32)); });
+}
+fn from-register!(out: ref[dw::Section], r: i64, plus: i64) -> void {
+  when(r >= 32) { panic("a variable is found by an address or a number in vector register {}", r); };
+  dw::byte!(out, dw::OP-breg0 + r); dw::signed!(out, plus);
+}
+fn from-frame!(out: ref[dw::Section], at: i64) -> void { dw::byte!(out, dw::OP-fbreg); dw::signed!(out, at); }
+fn added!(out: ref[dw::Section], n: i64) -> void { when(n != 0) { dw::byte!(out, dw::OP-consts); dw::signed!(out, n); dw::byte!(out, dw::OP-plus); }; }
+# Whether there is an expression for it: a vector register has no bytes that one
+# could take out.
+fn findable?(d: ref[Debug], x: Spot) -> bool =
+  let of = d.told[x.told] in not(x.how == to::IN-REGISTER and x.where >= 32 and (x.plus != 0 or not(of.means.direct)));
+fn find!(d: ref[Debug], x: Spot, out: ref[dw::Section]) -> void {
+  bind { t = d.told[x.told]; } {
+    bind { direct = t.means.direct; } {
+      choose {
+        x.how == to::IN-REGISTER and x.plus == 0 and direct => register!(out, x.where);
+        x.how == to::IN-REGISTER => do {
+          from-register!(out, x.where, 0);
+          when(x.plus != 0) { dw::byte!(out, dw::OP-constu); dw::unsigned!(out, dw::bits(8 * x.plus)); dw::byte!(out, dw::OP-shr); };
+          rest!(d, t, true, out);
+        };
+        x.how == to::KNOWN => do { dw::byte!(out, dw::OP-constu); dw::unsigned!(out, dw::bits(x.where)); rest!(d, t, true, out); };
+        x.how == to::FRAME-ADDRESS => do { from-frame!(out, x.where); rest!(d, t, true, out); };
+        x.how == to::IN-FRAME => do { from-frame!(out, x.where + x.plus); rest!(d, t, false, out); };
+        x.how == to::AT-REGISTER => do { from-register!(out, x.where, x.plus); rest!(d, t, false, out); };
+        x.how == to::AT-FRAME => do { from-frame!(out, x.where); dw::byte!(out, dw::OP-deref); added!(out, x.plus); rest!(d, t, false, out); };
+        else => panic("a variable is found in way {}", x.how);
+      };
+    };
+  };
+}
+# A number, or else an address, is there: it is the variable, or the variable is
+# there; or first that is gone to, and something is done with what is found.
+fn rest!(d: ref[Debug], t: Told, number: bool, out: ref[dw::Section]) -> void {
+  if(t.means.direct, when(number) { dw::byte!(out, dw::OP-stack-value); }, do {
+    unless(number) { dw::byte!(out, dw::OP-deref); };
+    then!(d, t.means, out);
+  });
+}
+fn then!(d: ref[Debug], x: Means, out: ref[dw::Section]) -> void {
+  bind { var value = x.value; var k = x.at; end = x.at + x.count; } {
     while(k < end) {
       bind { code = d.operations[k]; } { choose {
         code == dw::OP-stack-value => set value = true;
@@ -575,74 +831,51 @@ fn then!(d: ref[Debug], x: Saying, how: Finding, out: ref[dw::Section]) -> void 
   };
 }
 
-# Where the values followed are: rows of which, from where in the code, and where.
-record Moves { rows: ref[u64]; count: i64; }
-fn move-of(m: Moves, k: i64) -> i64 = p::cast(i64, read(offset(m.rows, 3 * k)));
-fn move-from(m: Moves, k: i64) -> i64 = p::cast(i64, read(offset(m.rows, 3 * k + 1)));
-fn move-to(m: Moves, k: i64) -> u64 = read(offset(m.rows, 3 * k + 2));
-fn where-at(m: Moves, tracked: i64, at: i64) -> u64 {
-  bind { var r = typed[u64](0); } {
-    when(tracked >= 0) { for k in range(0, m.count) { when(move-of(m, k) == tracked and move-from(m, k) <= at) { set r = move-to(m, k); }; }; };
-    r;
-  };
-}
+# ---------------------------------------------------------------- as lists of places
 
-# The pieces of a variable in order, or the first of what it is said to be whole.
-fn pieces!(d: ref[Debug], v: Variable, out: mut[list[i64]]) -> void {
-  bind { var k = v.first; } { while(k >= 0) { push!(borrow(out), k); set k = d.sayings[k].next; }; };
-  when(len(out) > 1 and piece(d, out[0]).bit < 0) { truncate(out, 1); };
-  for i in range(1, len(out)) {
-    bind { x = out[i]; var j = i; } {
-      while(j > 0 and piece(d, out[j - 1]).bit > piece(d, x).bit) { put(borrow(out), j, out[j - 1]); set j = j - 1; };
-      put(borrow(out), j, x);
-    };
-  };
-}
-fn piece(d: ref[Debug], k: i64) -> Finding = d.findings[d.sayings[k].finding];
-# The points in the code where any of them moves, in order, each once.
-fn points!(d: ref[Debug], m: Moves, pieces: mut[list[i64]], size: i64, out: mut[list[i64]]) -> void {
-  push!(borrow(out), 0);
-  for k in range(0, m.count) {
-    when(move-from(m, k) < size and move-from(m, k) > 0 and (any j in range(0, len(pieces)) : d.sayings[pieces[j]].tracked == move-of(m, k))) { insert!(borrow(out), move-from(m, k)); };
-  };
-  push!(borrow(out), size);
-}
+# `x` where it belongs in a list that is in order, unless it is there.
 fn insert!(out: mut[list[i64]], x: i64) -> void {
   bind { var at = len(out); } {
-    while(out[at - 1] > x) { set at = at - 1; };
-    unless(out[at - 1] == x) {
-      push!(borrow(out), x);
-      bind { var k = len(out) - 1; } { while(k > at) { put(borrow(out), k, out[k - 1]); set k = k - 1; }; };
-      put(borrow(out), at, x);
-    };
+    while(at > 0 and out[max(at - 1, 0)] > x) { set at = at - 1; };
+    unless(at > 0 and out[max(at - 1, 0)] == x) { insert-at!(borrow(out), at, x); };
   };
 }
-# All of its pieces at once, those that are nowhere too, if any is anywhere.
-fn whole!(d: ref[Debug], m: Moves, pieces: mut[list[i64]], at: i64, out: ref[dw::Section]) -> bool {
-  bind { var bit = 0; var found = false; } {
+fn insert-at!(out: mut[list[i64]], at: i64, x: i64) -> void {
+  push!(borrow(out), x);
+  bind { var k = len(out) - 1; } { while(k > at) { put(borrow(out), k, out[k - 1]); set k = k - 1; }; };
+  put(borrow(out), at, x);
+}
+# All of the pieces that are somewhere at `at`, in order; or if it is somewhere
+# whole, only that. Those between them are nowhere.
+fn whole!(d: ref[Debug], pieces: mut[list[i64]], at: i64, out: ref[dw::Section]) -> bool {
+  bind { var bit = 0; var found = false; var whole = false; } {
     for k in pieces {
-      bind { how = piece(d, k); before = dw::size(out); } {
-        when(how.bit > bit) { dw::byte!(out, dw::OP-piece); dw::unsigned!(out, dw::bits((how.bit - bit) / 8)); };
-        unless(how.bit >= 0 and how.bit < bit) {
-          bind { from = dw::size(out); } {
-            find!(d, d.sayings[k], where-at(m, d.sayings[k].tracked, at), out);
-            when(dw::size(out) > from) { set found = true; };
-          };
-          when(how.bit >= 0) { dw::byte!(out, dw::OP-piece); dw::unsigned!(out, dw::bits(how.bits / 8)); set bit = how.bit + how.bits; };
+      bind { x = d.spots[k]; } {
+        when(x.from <= at and at < x.to and not(whole) and (x.bit < 0 or x.bit >= bit) and findable?(d, x)) {
+          when(x.bit > bit) { dw::byte!(out, dw::OP-piece); dw::unsigned!(out, dw::bits((x.bit - bit) / 8)); };
+          find!(d, x, out);
+          set found = true;
+          if(x.bit < 0, set whole = true, do { dw::byte!(out, dw::OP-piece); dw::unsigned!(out, dw::bits(x.bits / 8)); set bit = x.bit + x.bits; });
         };
       };
     };
     found;
   };
 }
-fn locate!(d: ref[Debug], e: u32, v: Variable, m: Moves, at: i64, size: i64) -> void {
-  bind { var pieces = list[i64]; var points = list[i64]; var how = dw::section(); out = address(d, locations); start = dw::size(address(d, locations)); } {
-    pieces!(d, v, borrow(pieces));
-    points!(d, m, borrow(pieces), size, borrow(points));
+fn locate!(d: ref[Debug], e: u32, v: Variable, at: i64, size: i64) -> void {
+  bind { var pieces = list[i64]; var points = list[i64]; var how = dw::section(); out = address(d, locations); start = dw::size(address(d, locations)); var k = v.first; } {
+    while(k >= 0) {
+      bind { x = d.spots[k]; var j = len(pieces); } {
+        while(j > 0 and d.spots[pieces[max(j - 1, 0)]].bit > x.bit) { set j = j - 1; };
+        insert-at!(borrow(pieces), j, k);
+        insert!(borrow(points), x.from); insert!(borrow(points), x.to);
+        set k = x.next;
+      };
+    };
     for k in range(0, len(points) - 1) {
       dw::empty!(borrow(how));
-      when(whole!(d, m, borrow(pieces), points[k], borrow(how))) {
-        if(len(points) == 2, dw::expression!(address(d, tree), e, dw::AT-location, borrow(how), dw::NONE), do {
+      when(whole!(d, borrow(pieces), points[k], borrow(how))) {
+        if(len(points) == 2 and points[0] == 0 and points[1] == size, dw::expression!(address(d, tree), e, dw::AT-location, borrow(how), dw::NONE), do {
           when(d.apart and dw::size(out) == start) { dw::count-from!(out, d.first, d.base); };
           dw::put8!(out, at - d.base + points[k]);
           dw::put8!(out, at - d.base + points[k + 1]);
@@ -662,17 +895,13 @@ entry local(d: ref[Debug], of: u32, v: ref[LLVMOpaqueMetadata], argument: bool, 
   artificial = flag() when artificial;
   type = refers(type(d, operand(d, v, VARIABLE-TYPE)));
 }
-fn locals!(d: ref[Debug], symbol: u32, at: i64, size: i64) -> void {
-  bind { var n = 0; } {
-    bind { rows = to::debug-data(d.h, symbol, typed[i32](1), borrow(n)); } {
-      for v in d.variables {
-        bind { b = here-get(d, v.block); } {
-          # A scope without code has nothing to show.
-          unless(b == dw::NONE) {
-            bind { e = local(d, d.blocks[as[i64](b)].entry, v.node, md::has?(v.node, d.fields.argument), md::has?(v.node, d.fields.variable-artificial)); } {
-              locate!(d, e, v, make Moves { rows = rows; count = n / 3; }, at, size);
-            };
-          };
+fn locals!(d: ref[Debug], at: i64, size: i64) -> void {
+  for v in d.variables {
+    bind { b = here-get(d, v.block); } {
+      # A scope without code has nothing to show.
+      unless(b == dw::NONE) {
+        bind { e = local(d, d.blocks[as[i64](b)].entry, v.node, md::has?(v.node, d.fields.argument), md::has?(v.node, d.fields.variable-artificial)); } {
+          locate!(d, e, v, at, size);
         };
       };
     };
@@ -681,14 +910,18 @@ fn locals!(d: ref[Debug], symbol: u32, at: i64, size: i64) -> void {
 
 # ---------------------------------------------------------------- a function
 
-# Of one that was compiled: its entry, lines, blocks and, if asked for, variables.
-fn function!(d: ref[Debug], f: ref[LLVMOpaqueMetadata], symbol: u32, with-locals: bool) -> void {
+# Of one that was compiled: its entry, lines, blocks and, if asked for, variables,
+# which the optimizer kept track of if it was `optimized`.
+fn function!(d: ref[Debug], code: ref[llvm::LLVMOpaqueValue], symbol: u32, with-locals: bool, optimized: bool) -> void {
+  describe!(d, code, llvm::LLVMGetSubprogram(code), symbol, with-locals, optimized);
+}
+fn describe!(d: ref[Debug], code: ref[llvm::LLVMOpaqueValue], f: ref[LLVMOpaqueMetadata], symbol: u32, with-locals: bool, optimized: bool) -> void {
   bind { at = to::symbol-offset(d.h, symbol); size = to::symbol-size(d.h, symbol); } {
     when(d.apart) { push!(borrow(d.code), make Covered { symbol = symbol; at = at; size = size; }); };
     when(d.first == dw::NONE or d.apart) { set d.first = symbol; set d.base = at; };
     set d.end = at + size;
     unless(md::none?(f)) {
-      unless(with-locals) { here-reset!(d); };
+      unless(with-locals and not(optimized)) { forget-function!(d); };
       clear!(borrow(d.blocks)); clear!(borrow(d.spans));
       bind { e = described(d, f, false); } {
         covers!(d, e, symbol, at, at + size);
@@ -700,7 +933,7 @@ fn function!(d: ref[Debug], f: ref[LLVMOpaqueMetadata], symbol: u32, with-locals
         new-block!(d, block-key(scope-number(d, f), dw::NONE), e, 0 - 1);
         lines!(d, f, symbol, at, size);
         place-blocks!(d, symbol);
-        when(with-locals) { locals!(d, symbol, at, size); };
+        when(with-locals) { if(optimized, place-located!(d, code, symbol, size), place-sayings!(d, symbol, size)); locals!(d, at, size); };
       };
     };
   };

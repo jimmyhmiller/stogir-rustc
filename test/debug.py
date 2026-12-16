@@ -81,7 +81,7 @@ def check(folder, level, *how):
         "--",
         binary,
     )
-    # Above O1 it is not said yet where variables are.
+    # What of them is left above O1 is compared below.
     inside = int(level > 1)
     values = [r"input = 29\b", r"x = 11\b", r"y = 31\b", r"total = 42\b"]
     expected = [
@@ -100,3 +100,41 @@ def check(folder, level, *how):
 for opt, *lto in ((0,), (1,), (2,), (3,), (3, "-Clto=fat"), (3, "-Clto=thin")):
     with tempfile.TemporaryDirectory(prefix="rustc-debug-", dir=build) as tmp:
         check(Path(tmp), opt, *lto)
+
+
+def shown(folder, name, *how):
+    """What LLDB shows of each variable of variables.rs, at every line it stops on."""
+    binary, out = folder / name, folder / f"{name}.tsv"
+    program = root / "test/variables.rs"
+    run("rustc", "+nightly-2026-08-20", "-g", "-Csplit-debuginfo=packed", "--edition=2021", *how, program, "-o", binary)
+    env.update(VARIABLES_OF=str(binary), VARIABLES_IN=str(program), VARIABLES_TO=str(out))
+    subprocess.run(
+        ["lldb", "-b", "-o", f"command script import {root / 'test/variables.py'}"],
+        env=env, check=True, capture_output=True, text=True,
+    )
+    (stops, asked, absent, status), *rows = (line.split("\t") for line in out.read_text().splitlines())
+    if status != "0" or int(stops) < 100:
+        raise SystemExit(f"LLDB did not go through {name}: {stops} stops, exit {status}")
+    values = {}
+    for _, line, path, raw, _ in rows:
+        # A part that is nowhere is shown as 0, and all of an enum's variants are shown.
+        if int(raw, 16) and "$variant" not in path and ".ty." not in path:
+            values.setdefault((line, path), set()).add(raw)
+    return values
+
+
+# No variable has a value, optimized, that it never has where nothing is; and about
+# as many have one as when LLVM optimizes.
+with tempfile.TemporaryDirectory(prefix="rustc-variables-", dir=build) as tmp:
+    folder = Path(tmp)
+    del env["SG_LOG"], env["SG_PHASES"]
+    truth = shown(folder, "truth")
+    native = "-Zcodegen-backend=" + str(build / "night/libstogir.dylib")
+    least = sum(map(len, shown(folder, "llvm", "-Copt-level=3").values())) * 9 // 10
+    for how in (["-Copt-level=1"], ["-Copt-level=2"], ["-Copt-level=3"], ["-Copt-level=3", "-Clto=fat"]):
+        found = shown(folder, "native", native, *how)
+        wrong = {k: v - truth[k] for k, v in found.items() if k in truth and v - truth[k]}
+        count = sum(map(len, found.values()))
+        if wrong or count < least:
+            raise SystemExit(f"{how}: {count} values, at least {least} wanted; never so without optimization: {wrong}")
+        print(" ".join(how) + f": {count} values of variables at every line, none wrong")
