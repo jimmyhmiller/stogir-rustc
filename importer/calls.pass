@@ -1,0 +1,166 @@
+# Calls, by the machine's convention for C, which is rustc's own as well.
+#
+# Each word of a value is passed as a value of its own, and an array's together:
+# all of them in registers or none. A half is the low end of a floating register
+# and a quad the whole of one; a vector of up to 64 bits is a double's register.
+
+library
+
+use "native.cir-ops" as cop;
+use "rustc.bridge" as to;
+use "rustc.held" as held;
+use "rustc.llvm" as llvm;
+
+# What a call says to the optimizer besides its landing pad's action
+# (cir/cir.ops): it cannot throw; it throws on from a cleanup.
+const QUIET = 8;
+const RESUMES = 16;
+
+const SIGNED = 0x8000;
+const RECORD-RESULT = 0x100;
+const UNNAMED = 0x200;
+
+# A call being put together: what is passed and how, and what comes back.
+record Call {
+  args: list[u32];
+  flags: list[u32];
+  results: list[u8];
+}
+construct Call as new-call();
+release Call as release!(c);
+
+# How word `k` of a value of type `t` crosses: CIR's type for it.
+fn crosses-as(s: ref[held::State], t: u32, k: i64) -> i64 = let at = scalar-at(s, t, k) in choose {
+  held::kind(s, at) == held::K-REAL and held::width(s, at) == 16 => cop::T-F32;
+  held::kind(s, at) == held::K-BFLOAT => cop::T-F32;
+  held::kind(s, at) == held::K-REAL and held::width(s, at) == 128 => cop::T-V128;
+  short-vector?(s, at) => cop::T-F64;
+  else => held::word-type(s, t, k);
+};
+# The scalar or vector that word `k` of a value is of.
+fn scalar-at(s: ref[held::State], t: u32, k: i64) -> u32 = let x = held::type-of-number(s, t) in choose {
+  x.kind == held::K-ARRAY => scalar-at(s, x.element, k % held::words(s, x.element));
+  x.kind == held::K-RECORD => let f = held::field-with(s, x, k, x.count - 1) in scalar-at(s, f.type, k - f.word);
+  else => t;
+};
+fn short-vector?(s: ref[held::State], t: u32) -> bool = held::packed(s, t) and held::held-bits(s, t) <= 64;
+
+# A word as it crosses, and as it is held.
+fn crossing(s: ref[held::State], at: u32, as-type: i64, w: u32) -> u32 = choose {
+  as-type == cop::T-F32 and held::type-in(s, w) == cop::T-I64 => held::emit(s, cop::OP-BITCAST, cop::T-F32, w, held::NO-WORD, held::NO-WORD, 0, 0);
+  as-type == cop::T-V128 and held::type-in(s, w) == cop::T-I128 =>
+    held::emit(s, cop::OP-VPACK64, cop::T-V128, half-of(s, cop::OP-LO, w), half-of(s, cop::OP-HI, w), held::NO-WORD, 0, 0);
+  as-type == cop::T-F64 and held::type-in(s, w) == cop::T-V128 =>
+    held::emit(s, cop::OP-BITCAST, cop::T-F64, held::emit(s, cop::OP-VLOW64, cop::T-I64, w, held::NO-WORD, held::NO-WORD, 0, 0), held::NO-WORD, held::NO-WORD, 0, 0);
+  else => w;
+};
+fn half-of(s: ref[held::State], code: i64, w: u32) -> u32 =
+  held::emit(s, cop::OP-BITCAST, cop::T-F64, held::emit(s, code, cop::T-I64, w, held::NO-WORD, held::NO-WORD, 0, 0), held::NO-WORD, held::NO-WORD, 0, 0);
+fn crossed(s: ref[held::State], t: u32, k: i64, w: u32) -> u32 = let at = scalar-at(s, t, k), bits = held::width(s, at), is = crosses-as(s, t, k) in choose {
+  # Whoever made an integer of less than a word says nothing of what is above it.
+  held::word-type(s, t, k) == cop::T-I64 and is == cop::T-I64 and (held::kind(s, at) != held::K-INTEGER or bits == 64) => w;
+  held::word-type(s, t, k) == cop::T-I64 and is == cop::T-I64 and bits < 64 =>
+    held::emit(s, cop::OP-ZEXT, cop::T-I64, w, held::NO-WORD, held::NO-WORD, bits, 0);
+  is == cop::T-F32 and held::word-type(s, t, k) == cop::T-I64 =>
+    held::emit(s, cop::OP-ZEXT, cop::T-I64, held::emit(s, cop::OP-BITCAST, cop::T-I64, w, held::NO-WORD, held::NO-WORD, 0, 0), held::NO-WORD, held::NO-WORD, 16, 0);
+  is == cop::T-V128 and held::word-type(s, t, k) == cop::T-I128 =>
+    held::emit(s, cop::OP-PAIR, cop::T-I128, held::emit(s, cop::OP-VLOW64, cop::T-I64, w, held::NO-WORD, held::NO-WORD, 0, 0),
+               held::emit(s, cop::OP-VHIGH64, cop::T-I64, w, held::NO-WORD, held::NO-WORD, 0, 0), held::NO-WORD, 0, 0);
+  is == cop::T-F64 and held::word-type(s, t, k) == cop::T-V128 =>
+    held::emit(s, cop::OP-VPACK64, cop::T-V128, w, held::wide-word(s, cop::T-F64, typed[u64](0), typed[u64](0)), held::NO-WORD, 0, 0);
+  else => w;
+};
+
+# The size a scalar of less than a word is passed with, and the sign if it has
+# one there. Darwin carries a record of 5 to 7 bytes as a whole word.
+fn size-code(w: i64) -> i64 = choose { w > 32 => 0; w > 16 => 3; w > 8 => 2; else => 1; };
+fn flags-of(s: ref[held::State], t: u32, k: i64, signed: bool) -> i64 = let at = scalar-at(s, t, k) in choose {
+  held::kind(s, at) == held::K-INTEGER => (size-code(held::width(s, at)) << 24) | if(signed and held::width(s, at) < 64, SIGNED, 0);
+  held::kind(s, at) == held::K-REAL and held::width(s, at) == 16 => 2 << 24;
+  else => 0;
+};
+# How many more words go with word `k`: those of an array, from its first on.
+fn going-with(s: ref[held::State], t: u32, k: i64) -> i64 = if(held::kind(s, t) == held::K-ARRAY and k == 0, held::words(s, t) - 1, 0);
+fn passable?(s: ref[held::State], t: u32) -> bool =
+  (all k in range(0, held::words(s, t)) : not(held::mask(s, scalar-at(s, t, k)) or held::apart?(s, scalar-at(s, t, k)))) and held::kind(s, t) != held::K-OTHER;
+
+fn pass!(s: ref[held::State], c: mut[Call], x: held::Held, signed: bool, more: i64) -> void {
+  unless(passable?(s, x.type)) { held::fault!(s, "argument of a type no register has", llvm::nothing()); };
+  for k in range(0, held::words(s, x.type)) {
+    bind { w = held::word-at(s, x, k); at = scalar-at(s, x.type, k); } {
+      push!(borrow(c.args), if(signed and held::small(s, at) and held::width(s, at) < 64,
+                               held::emit(s, cop::OP-SEXT, cop::T-I64, w, held::NO-WORD, held::NO-WORD, held::width(s, at), 0),
+                               crossing(s, at, crosses-as(s, x.type, k), w)));
+      push!(borrow(c.flags), as[u32](if(more == UNNAMED, UNNAMED, flags-of(s, x.type, k, signed) | (going-with(s, x.type, k) << 16) | more)));
+    };
+  };
+}
+fn expect!(s: ref[held::State], c: mut[Call], t: u32) -> void {
+  for k in range(0, held::words(s, t)) { push!(borrow(c.results), as[u8](crosses-as(s, t, k))); };
+}
+# A whole word, as it is.
+fn plainly!(c: mut[Call], w: u32) -> void { push!(borrow(c.args), w); push!(borrow(c.flags), typed[u32](0)); }
+fn first-of(x: mut[list[u32]]) -> ref[u32] = if(len(x) == 0, zero[ref[u32]], element(x, 0));
+fn made!(s: ref[held::State], c: mut[Call], symbol: u32, callee: u32, action: i64) -> u32 {
+  to::call(s.h, symbol, callee, action, len(c.results), if(len(c.results) == 0, zero[ref[u8]], element(address(c, results), 0)), len(c.args),
+           first-of(borrow(c.args)), first-of(borrow(c.flags)));
+}
+# The results from `first` on, as a value of type `t`.
+fn taken(s: ref[held::State], t: u32, call: u32, first: i64) -> held::Held {
+  bind { var all = list[u32]; } {
+    for k in range(0, held::words(s, t)) { push!(borrow(all), crossed(s, t, k, to::result(s.h, call, first + k))); };
+    bind { x = if(held::words(s, t) == 0, held::none(), held::gather(s, t, span-of(all))); } { free!(borrow(all)); x; };
+  };
+}
+
+# ---------------------------------------------------------------- the runtime's routines
+
+# The symbol of `name`, a function of the C library or of the compiler's runtime.
+fn routine(s: ref[held::State], name: String) -> u32 {
+  bind { var found = held::NO-WORD; } {
+    for r in s.routines { when(r.name == name) { set found = r.symbol; }; };
+    if(found != held::NO-WORD, found, declare-routine!(s, name));
+  };
+}
+fn declare-routine!(s: ref[held::State], name: String) -> u32 {
+  bind { known = llvm::named(s.module, name); } {
+    bind { symbol = if(llvm::nothing?(known), to::sym(s.h, llvm::kept-name(name), typed[u8](1), typed[u8](0)), held::symbols-get(s, llvm::address-of(known))); } {
+      push!(borrow(s.routines), make held::Routine { name = name; symbol = symbol; });
+      symbol;
+    };
+  };
+}
+
+fn call-to(s: ref[held::State], symbol: u32, callee: u32, t: u32, n: i64, x: held::Held, y: held::Held, z: held::Held) -> held::Held {
+  bind { var c = new-call(); } {
+    when(n > 0) { pass!(s, borrow(c), x, signed-int?(s, x), 0); };
+    when(n > 1) { pass!(s, borrow(c), y, signed-int?(s, y), 0); };
+    when(n > 2) { pass!(s, borrow(c), z, signed-int?(s, z), 0); };
+    expect!(s, borrow(c), t);
+    bind { made = made!(s, borrow(c), symbol, callee, 0); } { release!(borrow(c)); taken(s, t, made, 0); };
+  };
+}
+# The only integers of less than a word the runtime takes are C's int.
+fn signed-int?(s: ref[held::State], x: held::Held) -> bool = held::small(s, x.type) and held::width(s, x.type) < 64;
+fn routine1(s: ref[held::State], name: String, t: u32, x: held::Held) -> held::Held { call-to(s, routine(s, name), held::NO-WORD, t, 1, x, held::none(), held::none()); }
+fn routine2(s: ref[held::State], name: String, t: u32, x: held::Held, y: held::Held) -> held::Held { call-to(s, routine(s, name), held::NO-WORD, t, 2, x, y, held::none()); }
+fn routine3(s: ref[held::State], name: String, t: u32, x: held::Held, y: held::Held, z: held::Held) -> held::Held { call-to(s, routine(s, name), held::NO-WORD, t, 3, x, y, z); }
+fn through1(s: ref[held::State], callee: u32, t: u32, x: held::Held) -> held::Held { call-to(s, held::NO-WORD, callee, t, 1, x, held::none(), held::none()); }
+
+# memcpy, memmove or memset as a call like any other, which may be a branch.
+fn routine-of(s: ref[held::State], n: ref[held::Node], which: i64) -> void {
+  bind { var c = new-call(); symbol = to::memory-routine(s.h, choose { which == 0 => cop::OP-MEMCPYV; which == 1 => cop::OP-MEMMOVEV; else => cop::OP-MEMSETV; }); } {
+    for k in range(0, 3) { plainly!(borrow(c), held::word(s, held::operand(s, n, k))); };
+    made!(s, borrow(c), symbol, held::NO-WORD, 0);
+    release!(borrow(c));
+  };
+}
+fn fill-pattern!(s: ref[held::State], p: u32, pattern: u32, bytes: u32) -> void {
+  bind { var c = new-call(); } {
+    plainly!(borrow(c), p);
+    plainly!(borrow(c), pattern);
+    plainly!(borrow(c), bytes);
+    made!(s, borrow(c), routine(s, "memset_pattern16"), held::NO-WORD, 0);
+    release!(borrow(c));
+  };
+}

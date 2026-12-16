@@ -1,0 +1,619 @@
+# How LLVM's values are held in CIR, and how the rules of the .translate files
+# read and write them.
+#
+# A value is held in words, CIR values: an integer of up to 64 bits in one, with
+# zeros above it; of up to 128 in one of 128 bits; a wider one in as many of 64
+# as it takes, the low first. A half is its 16 bits as an integer, a quad its
+# 128. A vector is held in registers of 128 bits, its lanes in order as in
+# memory, the last register perhaps with nothing above them; but a vector of
+# bits is a mask, its lanes all ones or all zeros in registers of at most 16 of
+# them, and lanes no register has (of 128 bits, or 7) are held apart, each as it
+# would be alone. A record or an array is what holds its fields, in order.
+
+library
+
+use "coil.primitive" as p;
+use "native.cir" as cir;
+use "native.cir-ops" as cop;
+use "rustc.bridge" as to;
+use "rustc.llvm" as llvm;
+use "rustc.object" as object;
+use "rustc.llvm-ops" as ops;
+use "rustc.rules" as rules;
+use "rustc.constants" as constants;
+
+const K-VOID = 0;
+const K-INTEGER = 1;
+const K-REAL = 2;
+const K-POINTER = 3;
+# bfloat: 16 bits, and nothing is done with it but to move it.
+const K-BFLOAT = 4;
+const K-VECTOR = 5;
+const K-RECORD = 6;
+const K-ARRAY = 7;
+# A type nothing here holds.
+const K-OTHER = 8;
+
+# `width` is the bits of a scalar, or of each lane; `lanes` how many lanes, or
+# elements of an array; `element` the type of one. `words` is how many words
+# hold a value. `bytes` is how far apart two in memory are, `stored` how many
+# are written. `first` and `count` are its fields, if it is a record.
+record Type {
+  kind: i64 = kind;
+  width: i64 = width;
+  lanes: i64 = lanes;
+  element: u32 = element;
+  words: i64;
+  bytes: i64;
+  stored: i64;
+  align: i64;
+  first: i64;
+  count: i64;
+}
+construct Type as type-row(kind: i64, width: i64, lanes: i64, element: u32);
+record Field { type: u32; offset: i64; word: i64; }
+
+record Held { type: u32; at: u32; }
+
+# An operation to translate: LLVM's instruction `inst`, whose operands are found
+# as they are read, or one a rule made, of the values it was given.
+record Node {
+  op: i64;
+  type: u32;
+  count: i64;
+  a: Held;
+  b: Held;
+  c: Held;
+  d: Held;
+  imm: i64;
+  imm2: i64;
+  inst: ref[llvm::LLVMOpaqueValue];
+}
+
+# LLVM's numbers for the attributes that are read here.
+record Attributes {
+  signext: u32 = llvm::attribute("signext");
+  sret: u32 = llvm::attribute("sret");
+  noinline: u32 = llvm::attribute("noinline");
+  optnone: u32 = llvm::attribute("optnone");
+  alwaysinline: u32 = llvm::attribute("alwaysinline");
+  nounwind: u32 = llvm::attribute("nounwind");
+  noalias: u32 = llvm::attribute("noalias");
+  readonly: u32 = llvm::attribute("readonly");
+  readnone: u32 = llvm::attribute("readnone");
+  captures: u32 = llvm::attribute("captures");
+  naked: u32 = llvm::attribute("naked");
+}
+construct Attributes as attributes();
+record Section { segment: String; name: String; flags: u32; number: i64; }
+record ThreadVariable { descriptor: u32; storage: u32; }
+# Assembly that was assembled: its text and for what machine, and its code with the
+# words that name a symbol.
+record Assembled { source: String; features: String; bytes: list[u8]; fixes: list[CodeFix]; }
+construct Assembled as assembled(source: String, features: String);
+release Assembled as free-code!(c);
+record CodeFix { at: u32; kind: u32; name: String; }
+record Routine { name: String; symbol: u32; }
+record Slot { key: u64; value: u32; gen: u32; }
+record HeldSlot { key: u64; value: Held; gen: u32; }
+
+record State {
+  h: u64 = h;
+  f: ref[cir::Func] = to::f(h);
+  level: i64 = level;
+  module: ref[llvm::LLVMOpaqueModule] = module;
+  layout: ref[llvm::LLVMOpaqueTargetData] = llvm::LLVMGetModuleDataLayout(module);
+  context: ref[llvm::LLVMOpaqueContext] = llvm::LLVMGetModuleContext(module);
+  faults: list[String];
+  # LLVM's types by address, and those made here by what they are.
+  types: list[Type];
+  fields: list[Field];
+  type-slots: list[Slot];
+  type-gen: u32 = typed[u32](1);
+  type-count: i64;
+  # The function's values: which words, in `words`, hold each.
+  words: list[u32];
+  value-slots: list[HeldSlot];
+  value-gen: u32 = typed[u32](1);
+  value-count: i64;
+  block-slots: list[Slot];
+  block-gen: u32 = typed[u32](1);
+  block-count: i64;
+  symbol-slots: list[Slot];
+  symbol-gen: u32 = typed[u32](1);
+  symbol-count: i64;
+  attributes: Attributes = attributes();
+  # LLVM's numbers for what a function may ask for (llvm::UNDERSTOOD).
+  understood: list[u32];
+  # What is known of the module's functions and variables, by address: which have
+  # to be kept though nothing here refers to them (1), and for the linker too (2);
+  # and of functions and blocks (`FACT-`).
+  fact-slots: list[Slot];
+  fact-gen: u32 = typed[u32](1);
+  fact-count: i64;
+  # Operations by LLVM's number for the intrinsic.
+  intrinsics: list[i64];
+  # The block being filled, and where a function's unnamed arguments are.
+  block: u32;
+  variadic: u32 = NO-WORD;
+  # The machine whose assembly this may hold, and what the module's own was made.
+  cpu: String = "";
+  features: String = "";
+  embedded: object::Object = object::object();
+  # How many names were made here, and how many functions compiled.
+  unnamed: i64;
+  functions: i64;
+  # Sections made here, and each thread's variables: what names one and where its
+  # contents are.
+  sections: list[Section];
+  thread-variables: list[ThreadVariable];
+  # The runtime's routines that were called, by name.
+  routines: list[Routine];
+  codes: list[Assembled];
+}
+const NO-WORD = typed[u32](0xFFFFFFFF);
+construct State as state(h: u64, level: i64, module: ref[llvm::LLVMOpaqueModule]);
+
+const VOID = typed[u32](0);
+
+epoch-map types(s: ref[State]) {
+  entries = s.type-slots; generation = s.type-gen; count = s.type-count; entry-type = Slot;
+  key-type = u64; value-type = u32; absent = NO-WORD;
+  hash = (key * typed[u64](0x9E3779B97F4A7C15)) >> typed[u64](32); initial = 64; load-denominator = 2;
+}
+epoch-map values(s: ref[State]) {
+  entries = s.value-slots; generation = s.value-gen; count = s.value-count; entry-type = HeldSlot;
+  key-type = u64; value-type = Held; absent = none();
+  hash = (key * typed[u64](0x9E3779B97F4A7C15)) >> typed[u64](32); initial = 256; load-denominator = 2;
+}
+epoch-map blocks(s: ref[State]) {
+  entries = s.block-slots; generation = s.block-gen; count = s.block-count; entry-type = Slot;
+  key-type = u64; value-type = u32; absent = NO-WORD;
+  hash = (key * typed[u64](0x9E3779B97F4A7C15)) >> typed[u64](32); initial = 64; load-denominator = 2;
+}
+epoch-map facts-known(s: ref[State]) {
+  entries = s.fact-slots; generation = s.fact-gen; count = s.fact-count; entry-type = Slot;
+  key-type = u64; value-type = u32; absent = NO-WORD;
+  hash = (key * typed[u64](0x9E3779B97F4A7C15)) >> typed[u64](32); initial = 64; load-denominator = 2;
+}
+epoch-map symbols(s: ref[State]) {
+  entries = s.symbol-slots; generation = s.symbol-gen; count = s.symbol-count; entry-type = Slot;
+  key-type = u64; value-type = u32; absent = NO-WORD;
+  hash = (key * typed[u64](0x9E3779B97F4A7C15)) >> typed[u64](32); initial = 256; load-denominator = 2;
+}
+
+fn none() -> Held = make Held { type = VOID; at = NO-WORD; };
+fn none?(x: Held) -> bool = x.at == NO-WORD;
+
+# ---------------------------------------------------------------- types
+
+fn type-of-number(s: ref[State], t: u32) -> ref[Type] = element(address(s, types), as[i64](t));
+
+fn kind(s: ref[State], t: u32) -> i64 = type-of-number(s, t).kind;
+fn width(s: ref[State], t: u32) -> i64 = type-of-number(s, t).width;
+fn lanes(s: ref[State], t: u32) -> i64 = type-of-number(s, t).lanes;
+fn lane-type(s: ref[State], t: u32) -> u32 = type-of-number(s, t).element;
+fn words(s: ref[State], t: u32) -> i64 = type-of-number(s, t).words;
+fn vector(s: ref[State], t: u32) -> bool = kind(s, t) == K-VECTOR;
+fn scalar-kind(s: ref[State], t: u32) -> i64 = if(vector(s, t), kind(s, lane-type(s, t)), kind(s, t));
+fn real(s: ref[State], t: u32) -> bool = scalar-kind(s, t) == K-REAL;
+fn integer(s: ref[State], t: u32) -> bool = let k = scalar-kind(s, t) in k == K-INTEGER or k == K-POINTER;
+# One integer or pointer: of a word at most, of two or of more.
+fn small(s: ref[State], t: u32) -> bool = scalar(s, t) and width(s, t) <= 64;
+fn scalar(s: ref[State], t: u32) -> bool = not(vector(s, t)) and integer(s, t) and width(s, t) <= 128;
+fn wide(s: ref[State], t: u32) -> bool = not(vector(s, t)) and integer(s, t) and width(s, t) > 128;
+fn memory-bytes(s: ref[State], t: u32) -> i64 = type-of-number(s, t).stored;
+fn mask(s: ref[State], t: u32) -> bool = vector(s, t) and width(s, t) == 1;
+# Whether registers hold the lanes of a vector side by side.
+fn packed(s: ref[State], t: u32) -> bool =
+  let w = width(s, t) in vector(s, t) and (w == 8 or w == 16 or w == 32 or w == 64) and scalar-kind(s, t) != K-OTHER;
+fn held-bits(s: ref[State], t: u32) -> i64 = width(s, t) * lanes(s, t);
+
+fn two-to(n: i64) -> i64 = 1 << n;
+fn doubled-from(n: i64, at: i64) -> i64 = if(at >= n, at, doubled-from(n, at * 2));
+# The bits of each lane of a mask, and how many of its lanes a register has.
+fn mask-lane(s: ref[State], t: u32) -> i64 = 128 / max(2, doubled-from(min(lanes(s, t), 16), 1));
+fn lane-bits(s: ref[State], t: u32) -> i64 = if(mask(s, t), mask-lane(s, t), width(s, t));
+fn lanes-in-word(s: ref[State], t: u32) -> i64 = 128 / lane-bits(s, t);
+
+fn words-of(s: ref[State], t: Type) -> i64 = choose {
+  t.kind == K-VOID or t.kind == K-OTHER => 0;
+  t.kind == K-INTEGER => if(t.width <= 128, 1, (t.width + 63) / 64);
+  t.kind == K-VECTOR and t.width == 1 => (t.lanes + 15) / 16;
+  t.kind == K-VECTOR and (t.width == 8 or t.width == 16 or t.width == 32 or t.width == 64) => (t.width * t.lanes + 127) / 128;
+  t.kind == K-VECTOR or t.kind == K-ARRAY => t.lanes * words(s, t.element);
+  else => 1;
+};
+
+# CIR's type for word `k` of a value.
+fn word-type(s: ref[State], t: u32, k: i64) -> i64 = let x = type-of-number(s, t) in choose {
+  x.kind == K-POINTER or x.kind == K-BFLOAT => cop::T-I64;
+  x.kind == K-INTEGER => if(x.width > 64 and x.width <= 128, cop::T-I128, cop::T-I64);
+  x.kind == K-REAL => choose { x.width == 32 => cop::T-F32; x.width == 64 => cop::T-F64; x.width == 128 => cop::T-I128; else => cop::T-I64; };
+  packed(s, t) or mask(s, t) => cop::T-V128;
+  x.kind == K-VECTOR or x.kind == K-ARRAY => word-type(s, x.element, k % words(s, x.element));
+  x.kind == K-RECORD => let at = field-with(s, x, k, x.count - 1) in word-type(s, at.type, k - at.word);
+  else => cop::T-VOID;
+};
+# The last field of a record that starts at or before word `k`.
+fn field-with(s: ref[State], x: ref[Type], k: i64, i: i64) -> Field =
+  let f = s.fields[x.first + i] in if(f.word <= k and words(s, f.type) > 0, f, field-with(s, x, k, i - 1));
+fn part-type(s: ref[State], t: u32) -> i64 = word-type(s, t, 0);
+
+# A scalar's bytes in memory, and a vector's: LLVM packs lanes by their bits.
+fn scalar-bytes(w: i64) -> i64 = (w + 7) / 8;
+fn size-row(t: ref[Type], stored: i64, align: i64) -> void {
+  set t.stored = stored;
+  set t.align = align;
+  set t.bytes = (stored + align - 1) / align * align;
+}
+
+# The type of a scalar or a vector, which any of LLVM's contexts would give the
+# same: found by what it is.
+fn shape-key(kind: i64, w: i64, n: i64, element: u32) -> u64 =
+  typed[u64](1) | (as[u64](kind) << typed[u64](1)) | (as[u64](w) << typed[u64](5)) | (as[u64](n) << typed[u64](21)) | (as[u64](element) << typed[u64](44));
+fn shaped(s: ref[State], kind: i64, w: i64, n: i64, element: u32) -> u32 {
+  let key = shape-key(kind, w, n, element), known = types-get(s, key) in
+    if(known != NO-WORD, known, add-shape!(s, key, kind, w, n, element)); }
+fn add-shape!(s: ref[State], key: u64, kind: i64, w: i64, n: i64, element: u32) -> u32 {
+  bind { id = add-type!(s, type-row(kind, w, n, element)); } {
+    size-row(type-of-number(s, id), if(kind == K-VECTOR, scalar-bytes(w * n), scalar-bytes(w)),
+             max(1, doubled-from(min(16, if(kind == K-VECTOR, scalar-bytes(w * n), scalar-bytes(w))), 1)));
+    types-set!(s, key, id);
+    id;
+  };
+}
+fn add-type!(s: ref[State], t: Type) -> u32 {
+  bind { var row = t; id = as[u32](len(s.types)); } {
+    set row.words = words-of(s, t);
+    push!(borrow(s.types), row);
+    id;
+  };
+}
+
+fn int(s: ref[State], w: i64) -> u32 = shaped(s, K-INTEGER, w, 0, VOID);
+fn float(s: ref[State], w: i64) -> u32 = shaped(s, K-REAL, w, 0, VOID);
+fn vector-of(s: ref[State], lane: u32, n: i64) -> u32 = shaped(s, K-VECTOR, width(s, lane), n, lane);
+# `t` with another kind of scalar in place of its own: of each lane, if it has any.
+fn like(s: ref[State], t: u32, scalar: u32) -> u32 = if(vector(s, t), vector-of(s, scalar, lanes(s, t)), scalar);
+fn ints(s: ref[State], t: u32, w: i64) -> u32 = like(s, t, int(s, w));
+fn reals(s: ref[State], t: u32, w: i64) -> u32 = like(s, t, float(s, w));
+fn truth(s: ref[State], t: u32) -> u32 = ints(s, t, 1);
+# An integer of as many bits, or a vector of them.
+fn bits-of(s: ref[State], t: u32) -> u32 = ints(s, t, width(s, t));
+fn with-lanes(s: ref[State], t: u32, n: i64) -> u32 = vector-of(s, lane-type(s, t), n);
+
+fn llvm-type(s: ref[State], t: ref[llvm::LLVMOpaqueType]) -> u32 {
+  let known = types-get(s, llvm::address-of-type(t)) in if(known != NO-WORD, known, read-type!(s, t)); }
+fn read-type!(s: ref[State], t: ref[llvm::LLVMOpaqueType]) -> u32 {
+  bind { id = choose-type!(s, t, llvm::LLVMGetTypeKind(t)); } { types-set!(s, llvm::address-of-type(t), id); id; };
+}
+fn choose-type!(s: ref[State], t: ref[llvm::LLVMOpaqueType], k: i32) -> u32 { choose {
+  k == llvm::LLVMVoidTypeKind => VOID;
+  k == llvm::LLVMIntegerTypeKind => int(s, as[i64](llvm::LLVMGetIntTypeWidth(t)));
+  k == llvm::LLVMPointerTypeKind =>
+    if(llvm::LLVMGetPointerAddressSpace(t) == typed[u32](0), shaped(s, K-POINTER, 64, 0, VOID), shaped(s, K-OTHER, 64, 0, VOID));
+  k == llvm::LLVMHalfTypeKind => float(s, 16);
+  k == llvm::LLVMBFloatTypeKind => shaped(s, K-BFLOAT, 16, 0, VOID);
+  k == llvm::LLVMFloatTypeKind => float(s, 32);
+  k == llvm::LLVMDoubleTypeKind => float(s, 64);
+  k == llvm::LLVMFP128TypeKind => float(s, 128);
+  k == llvm::LLVMVectorTypeKind => vector-of(s, llvm-type(s, llvm::LLVMGetElementType(t)), as[i64](llvm::LLVMGetVectorSize(t)));
+  k == llvm::LLVMArrayTypeKind => read-array!(s, t);
+  k == llvm::LLVMStructTypeKind => read-record!(s, t);
+  else => shaped(s, K-OTHER, 0, 0, VOID);
+}; }
+fn read-sizes!(s: ref[State], id: u32, t: ref[llvm::LLVMOpaqueType]) -> u32 {
+  bind { row = type-of-number(s, id); sized = llvm::LLVMTypeIsSized(t) != typed[i32](0); } {
+    when(sized) {
+      set row.bytes = as[i64](llvm::LLVMABISizeOfType(s.layout, t));
+      set row.stored = as[i64](llvm::LLVMStoreSizeOfType(s.layout, t));
+      set row.align = as[i64](llvm::LLVMABIAlignmentOfType(s.layout, t));
+    };
+    id;
+  };
+}
+fn read-array!(s: ref[State], t: ref[llvm::LLVMOpaqueType]) -> u32 {
+  bind { e = llvm-type(s, llvm::LLVMGetElementType(t)); } {
+    read-sizes!(s, add-type!(s, type-row(K-ARRAY, width(s, e), as[i64](llvm::LLVMGetArrayLength2(t)), e)), t);
+  };
+}
+fn read-record!(s: ref[State], t: ref[llvm::LLVMOpaqueType]) -> u32 {
+  bind { n = as[i64](llvm::LLVMCountStructElementTypes(t)); var types = list[u32]; var word = 0; } {
+    for i in range(0, n) { push!(borrow(types), llvm-type(s, llvm::LLVMStructGetTypeAtIndex(t, as[u32](i)))); };
+    bind { first = len(s.fields); var row = type-row(K-RECORD, 0, 0, VOID); id = as[u32](len(s.types)); } {
+      for i in range(0, n) {
+        push!(borrow(s.fields), make Field { type = types[i]; word = word;
+                                             offset = as[i64](llvm::LLVMOffsetOfElement(s.layout, t, as[u32](i))); });
+        set word = word + words(s, types[i]);
+      };
+      set row.first = first;
+      set row.count = n;
+      set row.words = word;
+      push!(borrow(s.types), row);
+      free!(borrow(types));
+      read-sizes!(s, id, t);
+    };
+  };
+}
+
+# Field `i` of a record, or element of an array.
+fn field-of(s: ref[State], t: u32, i: i64) -> Field = let x = type-of-number(s, t) in
+  if(x.kind == K-RECORD, s.fields[x.first + i],
+     make Field { type = x.element; offset = i * type-of-number(s, x.element).bytes; word = i * words(s, x.element); });
+fn field-count(s: ref[State], t: u32) -> i64 = let x = type-of-number(s, t) in choose {
+  x.kind == K-RECORD => x.count; x.kind == K-ARRAY => x.lanes; else => 0; };
+
+# An integer of type `t` and whether it is all of what was asked for.
+fn checked(s: ref[State], t: u32) -> u32 {
+  let key = typed[u64](2) | (as[u64](t) << typed[u64](4)), known = types-get(s, key) in if(known != NO-WORD, known, add-checked!(s, key, t)); }
+fn add-checked!(s: ref[State], key: u64, t: u32) -> u32 {
+  bind { bit = int(s, 1); id = as[u32](len(s.types)); var row = type-row(K-RECORD, 0, 0, VOID); } {
+    set row.first = len(s.fields);
+    set row.count = 2;
+    set row.words = words(s, t) + 1;
+    push!(borrow(s.fields), make Field { type = t; offset = 0; word = 0; });
+    push!(borrow(s.fields), make Field { type = bit; offset = type-of-number(s, t).bytes; word = words(s, t); });
+    push!(borrow(s.types), row);
+    types-set!(s, key, id);
+    id;
+  };
+}
+
+# ---------------------------------------------------------------- numbers
+
+fn power(s: ref[State], n: i64) -> bool = n > 0 and (n & (n - 1)) == 0;
+fn ones(s: ref[State], w: i64) -> i64 = if(w >= 64, 0 - 1, (1 << w) - 1);
+fn top-bit(s: ref[State], w: i64) -> i64 = 1 << (w - 1);
+fn sign-extended(s: ref[State], n: i64, w: i64) -> i64 = if(w >= 64, n, let m = n & ((1 << w) - 1) in if((m >> (w - 1)) != 0, m - (1 << w), m));
+
+# ---------------------------------------------------------------- values
+
+fn word-at(s: ref[State], x: Held, k: i64) -> u32 = s.words[as[i64](x.at) + k];
+fn word(s: ref[State], x: Held) -> u32 {
+  when(words(s, x.type) != 1) { panic("a rule takes as one word a value held in {}", words(s, x.type)); };
+  word-at(s, x, 0);
+}
+fn one(s: ref[State], t: u32, w: u32) -> Held {
+  bind { at = as[u32](len(s.words)); } { push!(borrow(s.words), w); make Held { type = t; at = at; }; };
+}
+fn gather(s: ref[State], t: u32, all: span[u32]) -> Held {
+  bind { at = as[u32](len(s.words)); } {
+    when(len(all) != words(s, t)) { panic("a rule gives {} words for a value held in {}", len(all), words(s, t)); };
+    for w in all { push!(borrow(s.words), w); };
+    make Held { type = t; at = at; };
+  };
+}
+# The same words as another type's.
+fn seen-as(s: ref[State], t: u32, x: Held) -> Held = make Held { type = t; at = x.at; };
+# `n` words of `x` from word `first`, as a value of type `t`.
+fn within(s: ref[State], x: Held, t: u32, first: i64) -> Held = make Held { type = t; at = x.at + as[u32](first); };
+# Two values' words one after the other, as one of type `t`.
+fn both(s: ref[State], t: u32, x: Held, y: Held) -> Held {
+  bind { at = as[u32](len(s.words)); } {
+    for k in range(0, words(s, x.type)) { push!(borrow(s.words), word-at(s, x, k)); };
+    for k in range(0, words(s, y.type)) { push!(borrow(s.words), word-at(s, y, k)); };
+    make Held { type = t; at = at; };
+  };
+}
+
+# ---------------------------------------------------------------- CIR
+
+fn emit(s: ref[State], op: i64, t: i64, a: u32, b: u32, c: u32, imm: i64, imm2: i64) -> u32 = to::emit(s.h, op, t, a, b, c, imm, imm2);
+fn type-in(s: ref[State], w: u32) -> i64 = as[i64](cir::val(s.f, w).ty);
+fn number-word(s: ref[State], n: i64) -> u32 { cir::iconst!(s.f, n); }
+fn wide-word(s: ref[State], t: i64, low: u64, high: u64) -> u32 { cir::const!(s.f, t, low, high); }
+
+fn low-bits(x: u64, w: i64) -> u64 = if(w >= 64, x, x & ((typed[u64](1) << as[u64](w)) - typed[u64](1)));
+fn repeated(x: u64, w: i64) -> u64 = if(w >= 64, x, repeated(x | (x << as[u64](w)), w * 2));
+fn sign-fill(n: i64) -> u64 = if(n < 0, typed[u64](0xFFFFFFFFFFFFFFFF), typed[u64](0));
+
+# The constant `n` of type `t`, its sign carried up, or one in every lane of it.
+fn number-value(s: ref[State], t: u32, n: i64) -> Held {
+  bind { w = width(s, t); at = as[u32](len(s.words)); lane = repeated(low-bits(as[u64](if(mask(s, t), 0 - (n & 1), n)), lane-bits(s, t)), lane-bits(s, t)); } {
+    for k in range(0, words(s, t)) {
+      bind { c = word-type(s, t, k); } {
+        push!(borrow(s.words), choose {
+          c == cop::T-V128 => wide-word(s, c, lane, lane);
+          c == cop::T-I128 => wide-word(s, c, as[u64](n), low-bits(sign-fill(n), w - 64));
+          w > 128 => wide-word(s, c, if(k % words(s, if(vector(s, t), lane-type(s, t), t)) == 0, as[u64](n), low-bits(sign-fill(n), min(64, w - 64 * k))), typed[u64](0));
+          else => wide-word(s, c, low-bits(as[u64](n), w), typed[u64](0));
+        });
+      };
+    };
+    make Held { type = t; at = at; };
+  };
+}
+
+# Two to the power `e`, as a real: its exponent is all there is of it.
+fn exponent-bits(w: i64) -> i64 = choose { w == 16 => 5; w == 32 => 8; w == 64 => 11; else => 15; };
+fn two-to-the(s: ref[State], t: u32, e: i64) -> Held {
+  bind { w = width(s, t); bits = exponent-bits(width(s, t)); } {
+    bind { biased = min(e + (1 << (bits - 1)) - 1, (1 << bits) - 1); } {
+      if(w == 128, one(s, t, wide-word(s, cop::T-I128, typed[u64](0), as[u64](biased << (63 - bits)))),
+         number-value(s, t, biased << (w - 1 - bits)));
+    };
+  };
+}
+fn field-word(s: ref[State], x: Held, k: i64) -> u32 = word-at(s, x, k);
+
+fn symbol-word(s: ref[State], symbol: u32, offset: i64) -> u32 { cir::sym!(s.f, symbol, offset); }
+
+# The value LLVM's `v` is: what was made for it, or a constant made now.
+fn value(s: ref[State], v: ref[llvm::LLVMOpaqueValue]) -> Held {
+  let known = values-get(s, llvm::address-of(v)) in if(not(none?(known)), known, absent!(s, v)); }
+fn absent!(s: ref[State], v: ref[llvm::LLVMOpaqueValue]) -> Held { choose {
+  llvm::LLVMIsConstant(v) != typed[i32](0) => keep-constant!(s, v, constants::value(s, v));
+  else => missing!(s, v);
+}; }
+fn keep!(s: ref[State], v: ref[llvm::LLVMOpaqueValue], x: Held) -> Held { unless(none?(x)) { values-set!(s, llvm::address-of(v), x); }; x; }
+# One an instruction makes is made again wherever it is used.
+fn keep-constant!(s: ref[State], v: ref[llvm::LLVMOpaqueValue], x: Held) -> Held {
+  if(all k in range(0, words(s, x.type)) : placeless?(s, word-at(s, x, k)), keep!(s, v, x), x); }
+fn placeless?(s: ref[State], w: u32) -> bool = let op = as[i64](cir::val(s.f, w).op) in op == cop::OP-CONST or op == cop::OP-SYM;
+fn missing!(s: ref[State], v: ref[llvm::LLVMOpaqueValue]) -> Held {
+  fault!(s, "value with no translation", v);
+  keep!(s, v, number-value(s, llvm-type(s, llvm::LLVMTypeOf(v)), 0));
+}
+
+# ---------------------------------------------------------------- nodes
+
+fn node-op(n: ref[Node]) -> i64 = n.op;
+fn result-type(n: ref[Node]) -> u32 = n.type;
+fn node-imm(n: ref[Node]) -> i64 = n.imm;
+fn node-imm2(n: ref[Node]) -> i64 = n.imm2;
+fn made?(n: ref[Node]) -> bool = llvm::nothing?(n.inst);
+fn given-operand(n: ref[Node], k: i64) -> Held = choose { k == 0 => n.a; k == 1 => n.b; k == 2 => n.c; else => n.d; };
+
+fn operand(s: ref[State], n: ref[Node], k: i64) -> Held =
+  if(made?(n), given-operand(n, k), value(s, llvm::LLVMGetOperand(n.inst, as[u32](k))));
+fn operand-type(s: ref[State], n: ref[Node], k: i64) -> u32 =
+  if(made?(n), given-operand(n, k).type, llvm-type(s, llvm::LLVMTypeOf(llvm::LLVMGetOperand(n.inst, as[u32](k)))));
+
+# An operand that is a number known now, or the same one in every lane.
+fn constant?(s: ref[State], n: ref[Node], k: i64) -> bool =
+  (made?(n) or llvm::LLVMIsConstant(llvm::LLVMGetOperand(n.inst, as[u32](k))) != typed[i32](0)) and known?(s, operand(s, n, k));
+fn same?(s: ref[State], n: ref[Node], j: i64, k: i64) -> bool =
+  if(made?(n), given-operand(n, j).at == given-operand(n, k).at, llvm::LLVMGetOperand(n.inst, as[u32](j)) == llvm::LLVMGetOperand(n.inst, as[u32](k)));
+fn constant(s: ref[State], n: ref[Node], k: i64) -> i64 = known(s, operand(s, n, k));
+fn known?(s: ref[State], x: Held) -> bool = let t = x.type in choose {
+  none?(x) => false;
+  width(s, t) > 64 or words(s, t) == 0 or (not(integer(s, t)) and not(real(s, t))) => false;
+  vector(s, t) and not(packed(s, t)) and not(mask(s, t)) => false;
+  else => (all k in range(0, words(s, t)) : same-lanes?(s, t, word-at(s, x, k), word-at(s, x, 0)));
+};
+fn same-lanes?(s: ref[State], t: u32, w: u32, first: u32) -> bool = let x = cir::val(s.f, w), y = cir::val(s.f, first) in
+  as[i64](x.op) == cop::OP-CONST
+    and (not(vector(s, t)) or (x.imm == y.imm and x.imm2 == repeated-in-word(s, t, y) and (lanes(s, t) * lane-bits(s, t) < 128 or x.imm == x.imm2)
+                               and as[i64](repeated(low-bits(as[u64](x.imm), lane-bits(s, t)), lane-bits(s, t))) == x.imm));
+# What the high half of a register is when all its lanes are those of the low.
+fn repeated-in-word(s: ref[State], t: u32, y: ref[cir::Value]) -> i64 = if(lanes(s, t) * lane-bits(s, t) <= 64, y.imm2, y.imm);
+fn known(s: ref[State], x: Held) -> i64 =
+  let t = x.type, n = cir::val(s.f, word-at(s, x, 0)).imm in if(mask(s, t), n & 1, as[i64](low-bits(as[u64](n), width(s, t))));
+
+fn make-node(s: ref[State], op: i64, t: u32, count: i64, a: Held, b: Held, c: Held, d: Held, imm: i64, imm2: i64) -> Node =
+  make Node { op = op; type = t; count = count; a = a; b = b; c = c; d = d; imm = imm; imm2 = imm2; inst = llvm::nothing(); };
+fn node-of(op: i64, t: u32, count: i64, inst: ref[llvm::LLVMOpaqueValue]) -> Node =
+  make Node { op = op; type = t; count = count; a = none(); b = none(); c = none(); d = none(); imm = 0; imm2 = 0; inst = inst; };
+
+fn translated(s: ref[State], n: ref[Node]) -> Held { rules::translate(s, n); }
+fn apply1(s: ref[State], op: i64, t: u32, a: Held, imm: i64) -> Held { bind { var n = make-node(s, op, t, 1, a, none(), none(), none(), imm, 0); } { rules::translate(s, borrow(n)); }; }
+fn apply2(s: ref[State], op: i64, t: u32, a: Held, b: Held, imm: i64) -> Held { bind { var n = make-node(s, op, t, 2, a, b, none(), none(), imm, 0); } { rules::translate(s, borrow(n)); }; }
+
+# ---------------------------------------------------------------- vectors in pieces
+
+# Whether a rule may see the node as it is: an operation on lanes is seen when
+# one register holds each vector, all of its lanes side by side.
+fn whole?(s: ref[State], n: ref[Node]) -> bool =
+  not(ops::LANEWISE[n.op]) or (single?(s, n.type) and (all k in range(0, n.count) : single?(s, operand-type(s, n, k))));
+fn single?(s: ref[State], t: u32) -> bool = not(vector(s, t)) or (words(s, t) == 1 and (packed(s, t) or mask(s, t)));
+fn lanes-seen(s: ref[State], n: ref[Node]) -> i64 = if(vector(s, n.type), lanes(s, n.type), lanes(s, operand-type(s, n, 0)));
+fn apart?(s: ref[State], t: u32) -> bool = vector(s, t) and not(packed(s, t)) and not(mask(s, t));
+# The lanes the first of two halves has: as many whole registers as it can.
+fn first-half(s: ref[State], n: ref[Node], all: i64) -> i64 = doubled-from(all, 1) / 2;
+
+fn in-pieces(s: ref[State], n: ref[Node]) -> Held =
+  if(apart?(s, n.type) or (any k in range(0, n.count) : apart?(s, operand-type(s, n, k))) or lanes-seen(s, n) == 1, lane-by-lane(s, n), by-halves(s, n));
+
+fn by-halves(s: ref[State], n: ref[Node]) -> Held {
+  bind { all = lanes-seen(s, n); half = first-half(s, n, all); low = half-node(s, n, 0, half); high = half-node(s, n, half, all - half); } {
+    if(none?(low), none(), joined(s, n.type, low, high));
+  };
+}
+fn half-node(s: ref[State], n: ref[Node], first: i64, count: i64) -> Held {
+  bind { var m = make-node(s, n.op, with-lanes(s, n.type, count), n.count, half-operand(s, n, 0, first, count), half-operand(s, n, 1, first, count),
+                           half-operand(s, n, 2, first, count), half-operand(s, n, 3, first, count), n.imm, n.imm2); } {
+    rules::translate(s, borrow(m));
+  };
+}
+fn half-operand(s: ref[State], n: ref[Node], k: i64, first: i64, count: i64) -> Held =
+  if(k >= n.count, none(), let x = operand(s, n, k) in if(vector(s, x.type), lanes-from(s, x, first, count), x));
+
+# `count` lanes of `x` from lane `first`.
+fn lanes-from(s: ref[State], x: Held, first: i64, count: i64) -> Held = let t = x.type, to = with-lanes(s, t, count) in choose {
+  first == 0 and count == lanes(s, t) => x;
+  # A mask's lanes are wider the fewer there are.
+  mask(s, t) => mask-from(s, x, first, count);
+  apart?(s, t) => within(s, x, to, first * words(s, lane-type(s, t)));
+  first % lanes-in-word(s, t) == 0 => within(s, x, to, first / lanes-in-word(s, t));
+  # What is left of a register, from lane `first` of it on.
+  else => let per = lanes-in-word(s, t), at = first / per in
+    apply1(s, ops::PART, to, within(s, x, with-lanes(s, t, min(per, lanes(s, t) - at * per)), at), first % per);
+};
+fn mask-from(s: ref[State], x: Held, first: i64, count: i64) -> Held = let t = x.type, to = with-lanes(s, t, count), at = first / 16 in
+  if(lanes(s, t) > 16 and first % 16 == 0 and (count >= 16 or lanes(s, t) - first == count and mask-lane(s, to) == mask-lane(s, t)),
+     within(s, x, to, at),
+     apply1(s, ops::PART, to, if(lanes(s, t) > 16, within(s, x, with-lanes(s, t, min(16, lanes(s, t) - 16 * at)), at), x), first % 16));
+
+# The lanes of `low` and then those of `high`, as one vector of type `t`.
+fn joined(s: ref[State], t: u32, low: Held, high: Held) -> Held =
+  if(apart?(s, t) or (lanes(s, low.type) % 16 == 0 and mask(s, t)) or (packed(s, t) and lanes(s, low.type) % lanes-in-word(s, t) == 0),
+     both(s, t, low, high), apply2(s, ops::JOIN, t, low, high, 0));
+
+# ---- one lane at a time
+
+# Lane `k` of `x`, or `x` itself if it is no vector.
+fn lane-of(s: ref[State], x: Held, k: i64) -> Held = let t = x.type in choose {
+  not(vector(s, t)) => x;
+  apart?(s, t) => within(s, x, lane-type(s, t), k * words(s, lane-type(s, t)));
+  else => let per = if(mask(s, t) and lanes(s, t) > 16, 16, lanes-in-word(s, t)) in
+    apply1(s, ops::LANE, lane-type(s, t), word-of-lanes(s, x, k / per), k % per);
+};
+# The register that has lanes from `at` registers on, as a vector of its own.
+fn word-of-lanes(s: ref[State], x: Held, at: i64) -> Held = let t = x.type in
+  if(words(s, t) == 1, x, let per = if(mask(s, t), 16, lanes-in-word(s, t)) in within(s, x, with-lanes(s, t, min(per, lanes(s, t) - at * per)), at));
+
+fn lane-by-lane(s: ref[State], n: ref[Node]) -> Held {
+  bind { var made = list[Held]; all = lanes-seen(s, n); } {
+    for k in range(0, all) {
+      bind { var m = make-node(s, n.op, lane-type(s, n.type), n.count, lane-operand(s, n, 0, k), lane-operand(s, n, 1, k),
+                               lane-operand(s, n, 2, k), lane-operand(s, n, 3, k), n.imm, n.imm2); } {
+        push!(borrow(made), rules::translate(s, borrow(m)));
+      };
+    };
+    bind { x = if(words(s, n.type) == 0, none(), from-lanes(s, n.type, borrow(made))); } { free!(borrow(made)); x; };
+  };
+}
+fn lane-operand(s: ref[State], n: ref[Node], i: i64, k: i64) -> Held = if(i >= n.count, none(), lane-of(s, operand(s, n, i), k));
+
+# A vector of these lanes.
+fn from-lanes(s: ref[State], t: u32, lanes-given: mut[list[Held]]) -> Held {
+  bind { n = lanes(s, t); at = as[u32](len(s.words)); } {
+    if(apart?(s, t),
+       do { for k in range(0, n) { for j in range(0, words(s, lane-type(s, t))) { push!(borrow(s.words), word-at(s, lanes-given[k], j)); }; };
+            make Held { type = t; at = at; }; },
+       packed-lanes(s, t, borrow(lanes-given)));
+  };
+}
+fn packed-lanes(s: ref[State], t: u32, from: mut[list[Held]]) -> Held {
+  bind { per = if(mask(s, t), min(16, lanes(s, t)), lanes-in-word(s, t)); var all = list[u32]; } {
+    for w in range(0, words(s, t)) {
+      bind { count = min(per, lanes(s, t) - w * per); to = with-lanes(s, t, count); var x = number-value(s, to, 0); } {
+        for k in range(0, count) { set x = apply2(s, ops::SET-LANE, to, x, from[w * per + k], k); };
+        push!(borrow(all), word-at(s, x, 0));
+      };
+    };
+    bind { x = gather(s, t, span-of(all)); } { free!(borrow(all)); x; };
+  };
+}
+
+# ---------------------------------------------------------------- what has no translation
+
+# `v` has none, and `why`. All of a module's are noted, and nothing is compiled.
+fn fault!(s: ref[State], why: String, v: ref[llvm::LLVMOpaqueValue]) -> void { push!(borrow(s.faults), llvm::described(why, v)); }
+fn unhandled(s: ref[State], n: ref[Node]) -> Held {
+  if(ops::LANEWISE[n.op] and (vector(s, n.type) or (n.count > 0 and vector(s, operand-type(s, n, 0)))),
+     lane-by-lane(s, n),
+     do { fault!(s, ops::name(n.op), n.inst); if(words(s, n.type) == 0, none(), number-value(s, n.type, 0)); });
+}
+
+# Give back all that reading a module took; the unit it made is given back by itself.
+fn release!(s: mut[State]) -> void {
+  free!(borrow(s.faults)); free!(borrow(s.types)); free!(borrow(s.fields)); free!(borrow(s.type-slots));
+  free!(borrow(s.words)); free!(borrow(s.value-slots)); free!(borrow(s.block-slots)); free!(borrow(s.symbol-slots));
+  free!(borrow(s.understood)); free!(borrow(s.fact-slots)); free!(borrow(s.intrinsics));
+  free!(borrow(s.sections)); free!(borrow(s.thread-variables)); free!(borrow(s.routines));
+  for k in range(0, len(s.codes)) { free-code!(element(address(s, codes), k)); };
+  free!(borrow(s.codes));
+  object::release!(borrow(s.embedded));
+}

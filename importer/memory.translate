@@ -1,0 +1,92 @@
+# Memory. How an access is done is 0 for one with nothing to it, 1 if it is
+# volatile, and 2 plus 4 times what it lacks of the strongest order if it is
+# atomic (cir/cir.ops), both bits where it is both.
+
+given loaded(t: type, p: word, volatile: number): value in rustc.memory
+given stored(p: word, x: value, volatile: number): nothing in rustc.memory
+given integer(t: type): test
+given memory-bytes(t: type): number
+given indexed(n: node): value in rustc.memory
+given room(n: node): value in rustc.memory
+given variadic-area(): word in rustc.memory
+given next-variadic(list: word, t: type): value in rustc.memory
+given thread-address(n: node): value in rustc.memory
+given pattern-fill(to: word, x: value, n: value): nothing in rustc.memory
+given last(n: node): test in rustc.memory
+given routine-of(n: node, which: number): nothing in rustc.calls
+
+form atomic(how: number): test    => (how & 2) != 0
+form lacking(how: number): number => how >> 2
+# Nothing is asked of the order: a plain access that is done just so.
+form unordered(how: number): test => (how & 2) != 0 and (how >> 2) == 7
+form word-sized(t: type): test    => memory-bytes(t) <= 8 and words(t) == 1
+
+rule load(p) when not atomic(how)                          => loaded(out, p, how)
+rule load(p) when unordered(how) and word-sized            => loaded(out, p, 1)
+rule load(p) when word-sized and integer                   => ATOMIC-LOAD(p, lacking(how), memory-bytes)
+rule load(p) when word-sized                               => bitcast:out(load:bits-of(out)(p, how))
+rule store(x, p) when not atomic(how)                      => stored(p, x, how)
+rule store(x, p) when unordered(how) and word-sized(x)     => stored(p, x, 1)
+rule store(x, p) when word-sized(x) and integer(x)         => ATOMIC-STORE(p, x, lacking(how), memory-bytes(x))
+rule store(x, p) when word-sized(x)                        => store(bitcast:bits-of(x)(x), p, how)
+
+# Sixteen bytes are two words, which some instructions take as one.
+given pair-loaded(p: word, lacks: number): word in rustc.machine
+given pair-stored(p: word, x: word, lacks: number): nothing in rustc.machine
+given pair-exchanged(p: word, was: word, next: word): word in rustc.machine
+form pair-sized(t: type): test => memory-bytes(t) == 16 and words(t) == 1
+rule load(p) when pair-sized and integer                   => pair-loaded(p, lacking(how))
+rule load(p) when pair-sized                               => bitcast:out(load:bits-of(out)(p, how))
+rule store(x, p) when pair-sized(x) and integer(x)         => pair-stored(p, x, lacking(how))
+rule store(x, p) when pair-sized(x)                        => store(bitcast:bits-of(x)(x), p, how)
+rule cmpxchg(p, a, b) when pair-sized(a)                   =>
+  was = pair-exchanged(p, a, b) ; {was, ICMP(OR(XOR(LO(was), LO(a)), XOR(HI(was), HI(a))), 0, 0)}
+
+# Every order but this thread's own is between threads.
+rule fence() when lacks == 16                              => ORDER()
+rule fence() when lacks != 16                              => FENCE(lacks)
+rule cmpxchg(p, a, b) when word-sized(a)                   => was = CMPXCHG(p, a, b, lacks, memory-bytes(a)) ; {was, ICMP(was, a, 0)}
+# LLVM's numbers for these: exchange, add, sub, and, nand, or, xor, max, min, umax, umin.
+form update(how: number): number                           => cases(how, 5, 0, 1, 2, 15, 3, 4, 6, 7, 8, 9)
+rule atomicrmw(p, x) when word-sized and integer and how <= 10 and how != 4 => ATOMIC-RMW(p, x, update(how) + 16 * lacks, memory-bytes)
+
+# What no instruction does is tried until nothing has come between.
+given updated(n: node): value in rustc.memory
+rule atomicrmw(_, x) when word-sized(x) or pair-sized(x)   => updated(node)
+
+rule alloca(_)                                             => room(node)
+rule getelementptr(_)                                      => indexed(node)
+rule ptrmask(p, mask)                                      => AND(p, mask)
+rule stacksave()                                           => STACKSAVE:I64()
+rule stackrestore(p)                                       => STACKRESTORE(p)
+rule threadlocal(_)                                        => thread-address(node)
+
+# Copies and fills of a size known now are done here if it is small (the back end
+# says what that is); the rest is the library's, as the last thing done if it can be.
+rule [o in memcpy, memcpy-inline, memmove, memset, memset-pattern] : o(_, _, const n, _) when n == 0 => nothing
+rule [o O in memcpy MEMCPY, memcpy-inline MEMCPY] : o(to, from, const n, const v) when v == 0 and n > 0 and n <= 0x7FFFFFFF => O(to, from, n)
+rule memset(to, const byte, const n, const v) when v == 0 and byte == 0 and n > 0 and n <= 0x7FFFFFFF => MEMZERO(to, n)
+rule [o W in memcpy 0, memmove 1, memset 2] : o(_, _, _, const v) when v != 0 or last(node) => routine-of(node, W)
+rule [o O in memcpy MEMCPYV, memcpy-inline MEMCPYV, memmove MEMMOVEV, memset MEMSETV] : o(to, x, n, _) => O(to, x, n)
+rule memset-pattern(to, x, n, const v) when v == 0         => pattern-fill(to, x, n)
+rule prefetch(p, const write, const locality, const data) when data == 1 => PREFETCH(p, locality + 4 * write)
+rule prefetch(_, _, _, _)                                  => nothing
+
+# Arm's and Apple's variable arguments: the list is the address of the next.
+rule va-start(list)                                        => STORE(list, variadic-area, 0, 8)
+rule va-copy(to, from)                                     => STORE(to, LOAD:I64(from, 0, 8), 0, 8)
+rule va-arg(list)                                          => next-variadic(list, out)
+
+# What an optimizer would have answered, and did not. Zero bytes, or all there
+# are, is what is said of an object nothing is known of.
+rule is-constant(const _)                                  => 1
+rule is-constant(_)                                        => 0
+rule objectsize(_, const least, _, _)                      => if least == 1 then 0 else -1
+rule frame-address(const level) when level == 0            => FRAMEADDR()
+rule return-address(const level) when level == 0           => LOAD:I64(FRAMEADDR(), 8, 8)
+
+# Parts of records and arrays.
+given field-taken(n: node): value in rustc.memory
+given field-put(n: node): value in rustc.memory
+rule extractvalue(_)                                       => field-taken(node)
+rule insertvalue(_, _)                                     => field-put(node)

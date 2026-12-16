@@ -1,0 +1,149 @@
+# Reals. CIR does arithmetic on those of 32 and 64 bits. One of 16 is done as one
+# of 32, whose result, rounded again, is the right one; those of 128 are done by
+# the compiler's runtime.
+
+# The runtime's routine `n` for what is given, as a C function of those types.
+given routine1(n: name, t: type, x: value): value in rustc.calls
+given routine2(n: name, t: type, x: value, y: value): value in rustc.calls
+given routine3(n: name, t: type, x: value, y: value, z: value): value in rustc.calls
+# Two to the power `e` as a real of type `t`, infinite if it has none so great.
+given two-to-the(t: type, e: number): value
+
+# Of one real; a half may be a vector's, whose lanes are done the same way.
+form single(t: type): test      => width(t) == 32 and not vector(t)
+form double(t: type): test      => width(t) == 64 and not vector(t)
+form quad(t: type): test        => width(t) == 128 and not vector(t)
+form native-real(t: type): test => single(t) or double(t)
+form half(t: type): test        => width(t) == 16
+# A half and the single or double of the same value.
+form up(x: value): value        => fpext:reals(x, 32)(x)
+form down(x: value, t: type): value => fptrunc:t(x)
+form single-bits(x)             => BITCAST:F32(x)
+
+rule [o O in fadd FADD, fsub FSUB, fmul FMUL, fdiv FDIV, minimum FMIN, maximum FMAX] : o(x, y) when native-real(out) => O(x, y)
+rule [o in fadd, fsub, fmul, fdiv, frem, minimum, maximum, minnum, maxnum, minimumnum, maximumnum, pow] : o(x, y) when half(out) => down(o(up(x), up(y)), out)
+rule [o N in fadd "__addtf3", fsub "__subtf3", fmul "__multf3", fdiv "__divtf3", frem "fmodl",
+      minnum "fminl", maxnum "fmaxl", pow "powl"] : o(x, y) when quad(out) => routine2(N, out, x, y)
+rule [o S D in frem "fmodf" "fmod", pow "powf" "pow"] : o(x, y) when single(out) => routine2(S, out, x, y)
+rule [o S D in frem "fmodf" "fmod", pow "powf" "pow"] : o(x, y) when double(out) => routine2(D, out, x, y)
+rule powi(x, n) when half(out)  => down(powi(up(x), n), out)
+rule powi(x, n) when single(out) => routine2("__powisf2", out, x, n)
+rule powi(x, n) when double(out) => routine2("__powidf2", out, x, n)
+rule powi(x, n) when quad(out)  => routine2("__powitf2", out, x, n)
+# No routine of the system's finds the greater of two quads by the newer rules: the
+# two zeros are equal and differ only in their sign, which is kept if both have it.
+rule [o P B in minimum olt or, maximum ogt and] : o(x, y) when quad(out) =>
+  one = select(fcmp(x, y, oeq), B(x as bits-of(x), y as bits-of(x)) as out, select(fcmp(x, y, P), x, y)) ;
+  select(fcmp(x, y, uno), fadd(x, y), one)
+rule [o M in minimumnum minimum, maximumnum maximum] : o(x, y) when quad(out) =>
+  select(fcmp(x, x, uno), y, select(fcmp(y, y, uno), x, M(x, y)))
+
+# The numeric one of two, if only one is. CIR's own gives a signalling NaN back.
+rule [o O in minnum FMINNM, maxnum FMAXNM, minimumnum FMINNM, maximumnum FMAXNM] : o(x, y) when native-real(out) =>
+  xnan = FCMP(x, x, 9) ; ynan = FCMP(y, y, 9) ;
+  SELECT(XOR(xnan, ynan), SELECT(xnan, y, x), O(x, y))
+
+# The sign is a bit, whatever else there is.
+form sign-of(t: type): value    => shl(1 as bits-of(t), width(t) - 1)
+rule fneg(x) when native-real(out) => FNEG(x)
+rule fabs(x) when native-real(out) => FABS(x)
+rule fneg(x) when real          => xor(x as bits-of(x), sign-of(x)) as out
+rule fabs(x) when real          => and(x as bits-of(x), sub(sign-of(x), 1)) as out
+rule copysign(x, y) when native-real(out) =>
+  from = bitcast:bits-of(x)(x) ; to = bitcast:bits-of(x)(y) ;
+  bitcast:out(xor(from, and(xor(from, to), sign-of(x))))
+rule copysign(x, y) when real   => or(and(x as bits-of(x), sub(sign-of(x), 1)), and(y as bits-of(x), sign-of(x))) as out
+
+rule sqrt(x) when native-real(out) => FSQRT(x)
+# To even, up, down, toward zero, away from zero; the mode is never changed, so
+# what asks for the current one has the first.
+rule [o M in roundeven 0, rint 0, nearbyint 0, ceil 1, floor 2, ftrunc 3, round 4] : o(x) when native-real(out) => FRINT(x, M)
+rule [o in sqrt, roundeven, rint, nearbyint, ceil, floor, ftrunc, round, sin, cos, tan, exp, exp2, log, log2, log10] : o(x) when half(out) => down(o(up(x)), out)
+rule [o N in sqrt "sqrtl", roundeven "roundevenl", rint "rintl", nearbyint "nearbyintl", ceil "ceill", floor "floorl", ftrunc "truncl", round "roundl",
+      sin "sinl", cos "cosl", tan "tanl", exp "expl", exp2 "exp2l", log "logl", log2 "log2l", log10 "log10l"] : o(x) when quad(out) => routine1(N, out, x)
+rule [o S D in sin "sinf" "sin", cos "cosf" "cos", tan "tanf" "tan", exp "expf" "exp", exp2 "exp2f" "exp2",
+      log "logf" "log", log2 "log2f" "log2", log10 "log10f" "log10"] : o(x) when single(out) => routine1(S, out, x)
+rule [o S D in sin "sinf" "sin", cos "cosf" "cos", tan "tanf" "tan", exp "expf" "exp", exp2 "exp2f" "exp2",
+      log "logf" "log", log2 "log2f" "log2", log10 "log10f" "log10"] : o(x) when double(out) => routine1(D, out, x)
+rule [o in fma, fmuladd] : o(x, y, z) when native-real(out) => FMA(x, y, z)
+rule [o in fma, fmuladd] : o(x, y, z) when quad(out)        => routine3("fmal", out, x, y, z)
+# A product of halves is exact as a double, and so is its sum with a third but for
+# those far apart, where the rounding is of a double's 53 bits.
+rule fmuladd(x, y, z) when half(out) => fadd(fmul(x, y), z)
+rule fma(x, y, z) when half(out)     => fptrunc:out(fadd(fmul(fpext:reals(x, 64)(x), fpext:reals(x, 64)(y)), fpext:reals(x, 64)(z)))
+
+# CIR's numbers for these are in the order of LLVM's.
+form real-order(p: number): number => cases(p, 0, 0, 4, 5, 2, 3, 1, 8, 9, 7, 12, 13, 10, 11, 6, 0)
+rule fcmp(_, _) when predicate == 0  => 0
+rule fcmp(_, _) when predicate == 15 => 1
+rule fcmp(x, y) when native-real(x)  => FCMP(x, y, real-order(predicate))
+rule fcmp(x, y) when half(x)         => fcmp(up(x), up(y), predicate)
+# A routine's answer is below, at or above zero; NaNs make each say no.
+form asked(n: name, x: value, y: value, p: number): value => icmp(routine2(n, int(32), x, y), 0, p)
+rule fcmp(x, y) when quad(x) and predicate == oeq      => asked("__eqtf2", x, y, eq)
+rule fcmp(x, y) when quad(x) and predicate == une      => asked("__netf2", x, y, ne)
+rule fcmp(x, y) when quad(x) and predicate == ogt      => asked("__gttf2", x, y, sgt)
+rule fcmp(x, y) when quad(x) and predicate == oge      => asked("__getf2", x, y, sge)
+rule fcmp(x, y) when quad(x) and predicate == olt      => asked("__lttf2", x, y, slt)
+rule fcmp(x, y) when quad(x) and predicate == ole      => asked("__letf2", x, y, sle)
+rule fcmp(x, y) when quad(x) and predicate == uno      => asked("__unordtf2", x, y, ne)
+rule fcmp(x, y) when quad(x) and predicate == ord      => asked("__unordtf2", x, y, eq)
+rule fcmp(x, y) when quad(x) and predicate == ueq      => or(fcmp(x, y, uno), fcmp(x, y, oeq))
+rule fcmp(x, y) when quad(x) and predicate == one      => and(fcmp(x, y, ord), fcmp(x, y, une))
+rule fcmp(x, y) when quad(x) and predicate == ugt-real => asked("__letf2", x, y, sgt)
+rule fcmp(x, y) when quad(x) and predicate == uge-real => asked("__lttf2", x, y, sge)
+rule fcmp(x, y) when quad(x) and predicate == ult-real => asked("__getf2", x, y, slt)
+rule fcmp(x, y) when quad(x) and predicate == ule-real => asked("__gttf2", x, y, sle)
+
+# From one size to another. A half goes to a quad through a double, which has it.
+rule fpext(x) when half(x) and native-real(out)     => HFEXT(single-bits(x))
+rule fpext(x) when native-real(x) and native-real(out) => FPEXT(x)
+rule fpext(x) when half(x) and quad(out)            => fpext:out(fpext:reals(x, 64)(x))
+rule fpext(x) when single(x)                   => routine1("__extendsftf2", out, x)
+rule fpext(x) when double(x)                   => routine1("__extenddftf2", out, x)
+rule fptrunc(x) when native-real(x) and half(out)   => ZEXT(BITCAST:I64(HFTRUNC(x)), 16)
+rule fptrunc(x) when native-real(x)                 => FPTRUNC(x)
+rule fptrunc(x) when quad(x) and half(out)          => routine1("__trunctfhf2", out, x)
+rule fptrunc(x) when width == 32                    => routine1("__trunctfsf2", out, x)
+rule fptrunc(x) when width == 64                    => routine1("__trunctfdf2", out, x)
+
+# To integers: what does not fit can be anything, so a narrow one is the low end of
+# a wider one. Past 64 bits the runtime does it, which rounds toward zero.
+rule [o O in fptosi FPTOSI, fptoui FPTOUI] : o(x) when small and native-real(x) => trim(O(x, if width <= 32 then 32 else 64), width)
+rule [o in fptosi, fptoui] : o(x) when half(x)      => o:out(up(x))
+rule [o N in fptosi "__fixsfti", fptoui "__fixunssfti"] : o(x) when single(x) and scalar => truncated(routine1(N, int(128), x), out)
+rule [o N in fptosi "__fixdfti", fptoui "__fixunsdfti"] : o(x) when double(x) and scalar => truncated(routine1(N, int(128), x), out)
+rule [o N in fptosi "__fixtfsi", fptoui "__fixunstfsi"] : o(x) when quad(x) and width <= 32 => truncated(routine1(N, int(32), x), out)
+rule [o N in fptosi "__fixtfdi", fptoui "__fixunstfdi"] : o(x) when quad(x) and width <= 64 => truncated(routine1(N, int(64), x), out)
+rule [o N in fptosi "__fixtfti", fptoui "__fixunstfti"] : o(x) when quad(x) and scalar     => truncated(routine1(N, int(128), x), out)
+
+# The nearest that fits, and zero for what is not a number. CIR's do that in 32 and
+# 64 bits, and what is narrower is brought within its own.
+rule fptosi-sat(x) when small and native-real(x) and (width == 32 or width == 64) => trim(FPTOSI(x, width), width)
+rule fptoui-sat(x) when small and native-real(x) and (width == 32 or width == 64) => FPTOUI(x, width)
+rule fptosi-sat(x) when small and native-real(x) =>
+  n = FPTOSI(x, if width < 32 then 32 else 64) ;
+  low = SELECT(ICMP(n, -top-bit(width), 2), -top-bit(width), n) ;
+  ZEXT(SELECT(ICMP(low, top-bit(width) - 1, 4), top-bit(width) - 1, low), width)
+rule fptoui-sat(x) when small and native-real(x) =>
+  n = FPTOUI(x, if width < 32 then 32 else 64) ; SELECT(ICMP(n, ones(width), 8), ones(width), n)
+rule [o in fptosi-sat, fptoui-sat] : o(x) when half(x) => o:out(up(x))
+# The runtime is asked only about what fits.
+rule fptosi-sat(x) when scalar =>
+  low = fcmp(x, fneg(two-to-the(x, width - 1)), olt) ; high = fcmp(x, two-to-the(x, width - 1), oge) ;
+  fits = select(or(or(low, high), fcmp(x, x, uno)), 0 as x, x) ;
+  SELECT(high, greatest(width), SELECT(low, least(width), fptosi:out(fits)))
+rule fptoui-sat(x) when scalar =>
+  low = fcmp(x, 0 as x, olt) ; high = fcmp(x, two-to-the(x, width), oge) ;
+  fits = select(or(or(low, high), fcmp(x, x, uno)), 0 as x, x) ;
+  select(high, -1 as out, fptoui:out(fits))
+
+# From integers. A half takes nothing from 65520 up, so nothing is rounded twice.
+rule sitofp(x) when small(x) and native-real(out)  => SITOFP(extended(x, width(x)))
+rule uitofp(x) when small(x) and native-real(out)  => UITOFP(x)
+rule [o in sitofp, uitofp] : o(x) when small(x) and half(out) => fptrunc:out(o:float(64)(x))
+rule [o in sitofp, uitofp] : o(x) when half(out)   => fptrunc:out(o:reals(x, 32)(x))
+rule [o S X in sitofp sext "__floatditf", uitofp zext "__floatunditf"] : o(x) when small(x) and quad(out) => routine1(X, out, if width(x) == 64 then x else S:int(64)(x))
+rule [o S X in sitofp sext "__floattisf", uitofp zext "__floatuntisf"] : o(x) when single(out) => routine1(X, out, if width(x) == 128 then x else S:int(128)(x))
+rule [o S X in sitofp sext "__floattidf", uitofp zext "__floatuntidf"] : o(x) when double(out) => routine1(X, out, if width(x) == 128 then x else S:int(128)(x))
+rule [o S X in sitofp sext "__floattitf", uitofp zext "__floatuntitf"] : o(x) when quad(out) => routine1(X, out, if width(x) == 128 then x else S:int(128)(x))

@@ -1,0 +1,261 @@
+# LLVM IR: its instructions, by their numbers in LLVM's C interface, and its
+# intrinsics, by their names without the types they are for. What each is in
+# CIR is said in the .translate files; how values are held, in held.pass.
+# Control, calls and merges are read by walk.pass.
+ops
+
+# Integers, and vectors of them.
+op add 8 (x, y) : x lanewise
+op sub 10 (x, y) : x lanewise
+op mul 12 (x, y) : x lanewise
+op udiv 14 (x, y) : x lanewise
+op sdiv 15 (x, y) : x lanewise
+op urem 17 (x, y) : x lanewise
+op srem 18 (x, y) : x lanewise
+op shl 20 (x, n) : x lanewise
+op lshr 21 (x, n) : x lanewise
+op ashr 22 (x, n) : x lanewise
+op and 23 (x, y) : x lanewise
+op or 24 (x, y) : x lanewise
+op xor 25 (x, y) : x lanewise
+# A comparison gives a bit, or one for each lane: `truth`, of the type compared.
+op icmp 42 (x, y) : truth imm predicate lanewise
+op select 46 (c, x, y) : x lanewise
+
+# Reals.
+op fadd 9 (x, y) : x lanewise
+op fsub 11 (x, y) : x lanewise
+op fmul 13 (x, y) : x lanewise
+op fdiv 16 (x, y) : x lanewise
+op frem 19 (x, y) : x lanewise
+op fneg 66 (x) : x lanewise
+op fcmp 43 (x, y) : truth imm predicate lanewise
+
+# One type from another.
+op trunc 30 (x) lanewise
+op zext 31 (x) lanewise
+op sext 32 (x) lanewise
+op fptoui 33 (x) lanewise
+op fptosi 34 (x) lanewise
+op uitofp 35 (x) lanewise
+op sitofp 36 (x) lanewise
+op fptrunc 37 (x) lanewise
+op fpext 38 (x) lanewise
+op ptrtoint 39 (x) lanewise
+op inttoptr 40 (x) lanewise
+op ptrtoaddr 69 (x) lanewise
+op bitcast 41 (x)
+op freeze 68 (x) : x
+
+# Memory. What is special about an access (volatile, atomic) is `how`.
+op alloca 26 (n)
+op load 27 (p) imm how
+op store 28 (x, p) : nothing imm how
+op getelementptr 29 (p, indices...)
+op fence 55 : nothing imm lacks
+op cmpxchg 56 (p, expected, desired) imm lacks
+op atomicrmw 57 (p, x) : x imm how imm2 lacks
+op va-arg 49 (list)
+
+# Lanes and fields.
+op extractelement 50 (x, k)
+op insertelement 51 (x, y, k) : x
+op shufflevector 52 (x, y)
+op extractvalue 53 (x) imm field
+op insertvalue 54 (x, y) : x imm field
+
+# Not LLVM's: what the rules use among themselves.
+# Lanes from `first` on of one word of a vector; two vectors end to end; one
+# lane, and a vector with one lane changed; a scalar in every lane.
+op part 200 (x) imm first
+op join 201 (x, y)
+op lane 202 (x) imm k
+op set-lane 203 (x, y) : x imm k
+op splat 204 (x)
+# Both halves of a product, as an integer twice as wide.
+op umul-wide 205 (x, y)
+op smul-wide 206 (x, y)
+# The high half of a product.
+op umulh 207 (x, y) : x lanewise
+op smulh 208 (x, y) : x lanewise
+
+# Intrinsics on integers.
+op abs "llvm.abs" (x, poison) : x lanewise
+op smax "llvm.smax" (x, y) : x lanewise
+op smin "llvm.smin" (x, y) : x lanewise
+op umax "llvm.umax" (x, y) : x lanewise
+op umin "llvm.umin" (x, y) : x lanewise
+op scmp "llvm.scmp" (x, y) lanewise
+op ucmp "llvm.ucmp" (x, y) lanewise
+op bitreverse "llvm.bitreverse" (x) : x lanewise
+op bswap "llvm.bswap" (x) : x lanewise
+op ctpop "llvm.ctpop" (x) : x lanewise
+op ctlz "llvm.ctlz" (x, poison) : x lanewise
+op cttz "llvm.cttz" (x, poison) : x lanewise
+op fshl "llvm.fshl" (x, y, n) : x lanewise
+op fshr "llvm.fshr" (x, y, n) : x lanewise
+op sadd-sat "llvm.sadd.sat" (x, y) : x lanewise
+op uadd-sat "llvm.uadd.sat" (x, y) : x lanewise
+op ssub-sat "llvm.ssub.sat" (x, y) : x lanewise
+op usub-sat "llvm.usub.sat" (x, y) : x lanewise
+op sshl-sat "llvm.sshl.sat" (x, y) : x lanewise
+op ushl-sat "llvm.ushl.sat" (x, y) : x lanewise
+op sadd-overflow "llvm.sadd.with.overflow" (x, y)
+op uadd-overflow "llvm.uadd.with.overflow" (x, y)
+op ssub-overflow "llvm.ssub.with.overflow" (x, y)
+op usub-overflow "llvm.usub.with.overflow" (x, y)
+op smul-overflow "llvm.smul.with.overflow" (x, y)
+op umul-overflow "llvm.umul.with.overflow" (x, y)
+
+# On reals.
+op sqrt "llvm.sqrt" (x) : x lanewise
+op fabs "llvm.fabs" (x) : x lanewise
+op copysign "llvm.copysign" (x, y) : x lanewise
+op fma "llvm.fma" (x, y, z) : x lanewise
+op fmuladd "llvm.fmuladd" (x, y, z) : x lanewise
+op minnum "llvm.minnum" (x, y) : x lanewise
+op maxnum "llvm.maxnum" (x, y) : x lanewise
+op minimumnum "llvm.minimumnum" (x, y) : x lanewise
+op maximumnum "llvm.maximumnum" (x, y) : x lanewise
+op minimum "llvm.minimum" (x, y) : x lanewise
+op maximum "llvm.maximum" (x, y) : x lanewise
+op floor "llvm.floor" (x) : x lanewise
+op ceil "llvm.ceil" (x) : x lanewise
+op ftrunc "llvm.trunc" (x) : x lanewise
+op rint "llvm.rint" (x) : x lanewise
+op nearbyint "llvm.nearbyint" (x) : x lanewise
+op round "llvm.round" (x) : x lanewise
+op roundeven "llvm.roundeven" (x) : x lanewise
+op fptosi-sat "llvm.fptosi.sat" (x) lanewise
+op fptoui-sat "llvm.fptoui.sat" (x) lanewise
+op sin "llvm.sin" (x) : x lanewise
+op cos "llvm.cos" (x) : x lanewise
+op tan "llvm.tan" (x) : x lanewise
+op exp "llvm.exp" (x) : x lanewise
+op exp2 "llvm.exp2" (x) : x lanewise
+op log "llvm.log" (x) : x lanewise
+op log2 "llvm.log2" (x) : x lanewise
+op log10 "llvm.log10" (x) : x lanewise
+op pow "llvm.pow" (x, y) : x lanewise
+op powi "llvm.powi" (x, n) : x lanewise
+
+# On memory.
+op memcpy "llvm.memcpy" (dst, src, n, volatile) : nothing
+op memcpy-inline "llvm.memcpy.inline" (dst, src, n, volatile) : nothing
+op memmove "llvm.memmove" (dst, src, n, volatile) : nothing
+op memset "llvm.memset" (dst, byte, n, volatile) : nothing
+op memset-pattern "llvm.experimental.memset.pattern" (dst, x, n, volatile) : nothing
+op prefetch "llvm.prefetch" (p, write, locality, data) : nothing
+op masked-load "llvm.masked.load" (p, mask, otherwise) : otherwise
+op masked-store "llvm.masked.store" (x, p, mask) : nothing
+op masked-gather "llvm.masked.gather" (p, mask, otherwise) : otherwise
+op masked-scatter "llvm.masked.scatter" (x, p, mask) : nothing
+op threadlocal "llvm.threadlocal.address" (p)
+op stacksave "llvm.stacksave" ()
+op stackrestore "llvm.stackrestore" (p) : nothing
+op ptrmask "llvm.ptrmask" (p, mask) : p
+op va-start "llvm.va_start" (list) : nothing
+op va-copy "llvm.va_copy" (to, from) : nothing
+op va-end "llvm.va_end" (list) : nothing
+
+# All the lanes of a vector as one.
+op reduce-add "llvm.vector.reduce.add" (x)
+op reduce-mul "llvm.vector.reduce.mul" (x)
+op reduce-and "llvm.vector.reduce.and" (x)
+op reduce-or "llvm.vector.reduce.or" (x)
+op reduce-xor "llvm.vector.reduce.xor" (x)
+op reduce-smax "llvm.vector.reduce.smax" (x)
+op reduce-smin "llvm.vector.reduce.smin" (x)
+op reduce-umax "llvm.vector.reduce.umax" (x)
+op reduce-umin "llvm.vector.reduce.umin" (x)
+op reduce-fmax "llvm.vector.reduce.fmax" (x)
+op reduce-fmin "llvm.vector.reduce.fmin" (x)
+op reduce-fmaximum "llvm.vector.reduce.fmaximum" (x)
+op reduce-fminimum "llvm.vector.reduce.fminimum" (x)
+op reduce-fadd "llvm.vector.reduce.fadd" (start, x) : start
+op reduce-fmul "llvm.vector.reduce.fmul" (start, x) : start
+op partial-add "llvm.vector.partial.reduce.add" (x, y) : x
+
+# What says something to an optimizer, and what asks one.
+op assume "llvm.assume" (c) : nothing
+op lifetime-start "llvm.lifetime.start" (p) : nothing
+op lifetime-end "llvm.lifetime.end" (p) : nothing
+op noalias-scope "llvm.experimental.noalias.scope.decl" (scope) : nothing
+op expect "llvm.expect" (x, likely) : x
+op expect-probability "llvm.expect.with.probability" (x, likely, p) : x
+op is-constant "llvm.is.constant" (x)
+op objectsize "llvm.objectsize" (p, least, null, dynamic)
+op sideeffect "llvm.sideeffect" () : nothing
+op trap "llvm.trap" () : nothing
+op debugtrap "llvm.debugtrap" () : nothing
+op return-address "llvm.returnaddress" (level)
+op frame-address "llvm.frameaddress" (level)
+op donothing "llvm.donothing" () : nothing
+op arithmetic-fence "llvm.arithmetic.fence" (x) : x
+
+# AArch64's own, apart from its vectors (neon.translate).
+op crc32b "llvm.aarch64.crc32b" (crc, x)
+op crc32h "llvm.aarch64.crc32h" (crc, x)
+op crc32w "llvm.aarch64.crc32w" (crc, x)
+op crc32x "llvm.aarch64.crc32x" (crc, x)
+op crc32cb "llvm.aarch64.crc32cb" (crc, x)
+op crc32ch "llvm.aarch64.crc32ch" (crc, x)
+op crc32cw "llvm.aarch64.crc32cw" (crc, x)
+op crc32cx "llvm.aarch64.crc32cx" (crc, x)
+op isb "llvm.aarch64.isb" (kind) : nothing
+op hint "llvm.aarch64.hint" (kind) : nothing
+op [dmb, dsb] "llvm.aarch64.*" (kind) : nothing
+
+# AArch64's vectors (neon.translate). First those on each lane apart.
+op neon-abs "llvm.aarch64.neon.abs" (x)
+op [shadd, uhadd, srhadd, urhadd, shsub, uhsub, sqadd, uqadd, sqsub, uqsub, sshl, ushl, sqshl, uqshl, srshl, urshl, sqrshl, uqrshl,
+    sabd, uabd, sqdmulh, sqrdmulh, pmul, suqadd, usqadd, sqshlu] "llvm.aarch64.neon.*" (x, y)
+op [cls, sqabs, sqneg, urecpe, ursqrte] "llvm.aarch64.neon.*" (x)
+op [fabd, fmulx, fmax, fmin, fmaxnm, fminnm, frecps, frsqrts, famax, famin, facge, facgt] "llvm.aarch64.neon.*" (x, y)
+op fscale "llvm.aarch64.neon.fp8.fscale" (x, n)
+op [frecpe, frsqrte, frecpx, frint32x, frint32z, frint64x, frint64z] "llvm.aarch64.neon.*" (x)
+op scalar-frint32x "llvm.aarch64.frint32x" (x)
+op scalar-frint32z "llvm.aarch64.frint32z" (x)
+op scalar-frint64x "llvm.aarch64.frint64x" (x)
+op scalar-frint64z "llvm.aarch64.frint64z" (x)
+op [fcvtas, fcvtau, fcvtms, fcvtmu, fcvtns, fcvtnu, fcvtps, fcvtpu, fcvtzs, fcvtzu] "llvm.aarch64.neon.*" (x)
+op [vcvtfxs2fp, vcvtfxu2fp, vcvtfp2fxs, vcvtfp2fxu] "llvm.aarch64.neon.*" (x, n)
+op [vsli, vsri] "llvm.aarch64.neon.*" (x, y, n)
+op [sqrdmlah, sqrdmlsh] "llvm.aarch64.neon.*" (x, y, z)
+# Lanes next to each other, those of other sizes, and all of them.
+op [addp, smaxp, umaxp, sminp, uminp, faddp, fmaxp, fminp, fmaxnmp, fminnmp] "llvm.aarch64.neon.*" (x, y)
+op [saddlp, uaddlp, saddlv, uaddlv, faddv, fmaxv, fminv, fmaxnmv, fminnmv] "llvm.aarch64.neon.*" (x)
+op [sqxtn, uqxtn, sqxtun, scalar-sqxtn, scalar-uqxtn, scalar-sqxtun, fcvtxn] "llvm.aarch64.neon.*" (x)
+op [sqshrn, uqshrn, sqrshrn, uqrshrn, sqshrun, sqrshrun, rshrn] "llvm.aarch64.neon.*" (x, n)
+op [addhn, raddhn, subhn, rsubhn, smull, umull, sqdmull, sqdmulls-scalar, pmull, pmull64] "llvm.aarch64.neon.*" (x, y)
+op [sdot, udot, usdot, smmla, ummla, usmmla, fmlal, fmlal2, fmlsl, fmlsl2,
+    vcmla-rot0, vcmla-rot90, vcmla-rot180, vcmla-rot270] "llvm.aarch64.neon.*" (to, x, y)
+op [vcadd-rot90, vcadd-rot270] "llvm.aarch64.neon.*" (x, y)
+# Bytes found by their places in a table.
+op tbl1 "llvm.aarch64.neon.tbl1" (a, at)
+op tbl2 "llvm.aarch64.neon.tbl2" (a, b, at)
+op tbl3 "llvm.aarch64.neon.tbl3" (a, b, c, at)
+op tbl4 "llvm.aarch64.neon.tbl4" (a, b, c, d, at)
+op tbx1 "llvm.aarch64.neon.tbx1" (to, a, at)
+op tbx2 "llvm.aarch64.neon.tbx2" (to, a, b, at)
+op tbx3 "llvm.aarch64.neon.tbx3" (to, a, b, c, at)
+op tbx4 "llvm.aarch64.neon.tbx4" (to, a, b, c, d, at)
+op [vluti2-lane, vluti2-laneq, vluti4q-lane, vluti4q-laneq] "llvm.aarch64.neon.*" (a, at, n)
+# Several registers in memory: one after another, their lanes by turns, and one lane.
+op [ld1x2, ld1x3, ld1x4, ld2, ld3, ld4, ld2r, ld3r, ld4r] "llvm.aarch64.neon.*" (p)
+op [st1x2, st2] "llvm.aarch64.neon.*" (a, b, p) : nothing
+op [st1x3, st3] "llvm.aarch64.neon.*" (a, b, c, p) : nothing
+op [st1x4, st4] "llvm.aarch64.neon.*" (a, b, c, d, p) : nothing
+op ld2lane "llvm.aarch64.neon.ld2lane" (a, b, k, p)
+op ld3lane "llvm.aarch64.neon.ld3lane" (a, b, c, k, p)
+op ld4lane "llvm.aarch64.neon.ld4lane" (a, b, c, d, k, p)
+op st2lane "llvm.aarch64.neon.st2lane" (a, b, k, p) : nothing
+op st3lane "llvm.aarch64.neon.st3lane" (a, b, c, k, p) : nothing
+op st4lane "llvm.aarch64.neon.st4lane" (a, b, c, d, k, p) : nothing
+# Ciphers and hashes.
+op [aese, aesd, sha1su1, sha256su0, sha512su0, sm4e, sm4ekey, rax1] "llvm.aarch64.crypto.*" (x, y)
+op [aesmc, aesimc, sha1h] "llvm.aarch64.crypto.*" (x)
+op [sha1c, sha1m, sha1p, sha1su0, sha256h, sha256h2, sha256su1, sha512h, sha512h2, sha512su1, sm3partw1, sm3partw2,
+    sm3ss1, eor3s, eor3u, bcaxs, bcaxu] "llvm.aarch64.crypto.*" (x, y, z)
+op xar "llvm.aarch64.crypto.xar" (x, y, n)
+op [sm3tt1a, sm3tt1b, sm3tt2a, sm3tt2b] "llvm.aarch64.crypto.*" (x, y, z, n)

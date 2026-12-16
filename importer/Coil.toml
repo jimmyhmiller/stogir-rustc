@@ -3,3 +3,23 @@ name = "stogir-rustc"
 source-roots = ["."]
 [dependencies]
 native-backend = {path = "../.."}
+[readers]
+".ops" = "lang.readers"
+".pass" = "lang.readers"
+".translate" = "lang.readers"
+[modules]
+"rustc.llvm-ops" = "llvm.ops"
+"rustc.held" = "held.pass"
+"rustc.constants" = "constants.pass"
+"rustc.rules" = "rules.translate"
+"rustc.memory" = "memory.pass"
+"rustc.calls" = "calls.pass"
+"rustc.wide" = "wide.pass"
+"rustc.walk" = "walk.pass"
+"rustc.module" = "module.pass"
+"rustc.vectors" = "vectors.pass"
+"rustc.object" = "object.pass"
+"rustc.assembly" = "assembly.pass"
+"rustc.structures" = "structures.pass"
+"rustc.machine" = "machine.pass"
+"rustc.embedded" = "embedded.pass"

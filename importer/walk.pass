@@ -1,0 +1,556 @@
+# One function: its blocks in an order where each comes after all that lead to it
+# but for loops, and in each the instructions that are not a rule's: merges,
+# calls, landing pads and the block's end. The rest are rules::translate's.
+
+library
+
+use "native.cir-ops" as cop;
+use "rustc.assembly" as assembly;
+use "rustc.bridge" as to;
+use "rustc.calls" as calls;
+use "rustc.held" as held;
+use "rustc.llvm" as llvm;
+use "rustc.llvm-ops" as ops;
+use "rustc.rules" as rules;
+
+fn true?(x: i32) -> bool = x != typed[i32](0);
+fn function?(v: ref[llvm::LLVMOpaqueValue]) -> bool = llvm::LLVMGetValueKind(v) == llvm::LLVMFunctionValueKind;
+
+# ---------------------------------------------------------------- what is known of functions
+
+# Facts kept by address, of things aligned so that the low bits are free.
+const FACT-QUIET = typed[u64](1);      # 1 if a function does not throw, 0 if it may
+const FACT-TRAPS = typed[u64](2);      # a block that ends at a trap within it
+fn fact(v: u64, what: u64) -> u64 = v | what;
+
+fn attribute?(v: ref[llvm::LLVMOpaqueValue], kind: u32, index: i64) -> bool =
+  kind != typed[u32](0) and not(llvm::no-attribute?(llvm::LLVMGetEnumAttributeAtIndex(v, as[u32](index), kind)));
+fn call-attribute?(v: ref[llvm::LLVMOpaqueValue], kind: u32, index: i64) -> bool =
+  kind != typed[u32](0) and not(llvm::no-attribute?(llvm::LLVMGetCallSiteEnumAttribute(v, as[u32](index), kind)));
+const OF-FUNCTION = 0xFFFFFFFF;
+
+# Rust often gives a landing pad to a call that throws nothing. One here is shown
+# not to by what it calls in turn; what is outside, or is being looked at
+# already, may.
+fn quiet-call?(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], depth: i64) -> bool { choose {
+  call-attribute?(i, s.attributes.nounwind, OF-FUNCTION) => true;
+  not(function?(llvm::LLVMGetCalledValue(i))) => false;
+  attribute?(llvm::LLVMGetCalledValue(i), s.attributes.nounwind, OF-FUNCTION) => true;
+  depth >= 64 => false;
+  else => quiet?(s, llvm::LLVMGetCalledValue(i), depth);
+}; }
+fn quiet?(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], depth: i64) -> bool {
+  bind { key = fact(llvm::address-of(f), FACT-QUIET); } { bind { known = held::facts-known-get(s, fact(llvm::address-of(f), FACT-QUIET)); } { choose {
+    known != held::NO-WORD => known == typed[u32](1);
+    not(local?(f)) or true?(llvm::LLVMIsDeclaration(f)) => false;
+    else => do {
+      held::facts-known-set!(s, key, typed[u32](0));
+      bind { r = throws-nothing?(s, f, depth); } { when(r) { held::facts-known-set!(s, key, typed[u32](1)); }; r; };
+    };
+  }; }; };
+}
+fn throws-nothing?(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], depth: i64) -> bool {
+  bind { var r = true; var b = llvm::LLVMGetFirstBasicBlock(f); } {
+    while(r and not(llvm::no-block?(b))) {
+      bind { var i = llvm::LLVMGetFirstInstruction(b); } {
+        while(r and not(llvm::nothing?(i))) {
+          bind { code = llvm::LLVMGetInstructionOpcode(i); } {
+            when(code == llvm::LLVMResume or ((code == llvm::LLVMCall or code == llvm::LLVMInvoke) and not(quiet-call?(s, i, depth + 1)))) { set r = false; };
+          };
+          set i = llvm::LLVMGetNextInstruction(i);
+        };
+      };
+      set b = llvm::LLVMGetNextBasicBlock(b);
+    };
+    r;
+  };
+}
+fn local?(f: ref[llvm::LLVMOpaqueValue]) -> bool = let l = llvm::LLVMGetLinkage(f) in l == llvm::LLVMInternalLinkage or l == llvm::LLVMPrivateLinkage;
+
+# An invoke that does not throw is a call, and its landing pad is not reached by it.
+fn plain-invoke?(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue]) -> bool { s.level >= 2 and quiet-call?(s, i, 0); }
+
+# ---------------------------------------------------------------- the order of blocks
+
+record Step { block: ref[llvm::LLVMOpaqueBasicBlock]; next: i64; }
+
+fn traps?(s: ref[held::State], b: ref[llvm::LLVMOpaqueBasicBlock]) -> bool = held::facts-known-get(s, fact(llvm::address-of-block(b), FACT-TRAPS)) != held::NO-WORD;
+# Block `b`'s `k`-th way on, or none past the last.
+fn way(s: ref[held::State], b: ref[llvm::LLVMOpaqueBasicBlock], k: i64) -> ref[llvm::LLVMOpaqueBasicBlock] {
+  bind { last = llvm::LLVMGetBasicBlockTerminator(b); } { choose {
+    traps?(s, b) or k >= as[i64](llvm::LLVMGetNumSuccessors(last)) => llvm::no-block();
+    k == 1 and llvm::LLVMGetInstructionOpcode(last) == llvm::LLVMInvoke => if(plain-invoke?(s, last), llvm::no-block(), llvm::LLVMGetSuccessor(last, as[u32](k)));
+    else => llvm::LLVMGetSuccessor(last, as[u32](k));
+  }; };
+}
+# The blocks that are reached, each given one of CIR's, the last done first.
+fn find-blocks!(s: ref[held::State], first: ref[llvm::LLVMOpaqueBasicBlock], order: mut[list[ref[llvm::LLVMOpaqueBasicBlock]]]) -> void {
+  bind { var path = list[Step]; } {
+    reach!(s, first, borrow(path));
+    while(len(path) > 0) {
+      bind { top = element(borrow(path), len(path) - 1); } {
+        bind { b = top.block; next = way(s, top.block, top.next); } {
+          set top.next = top.next + 1;
+          choose {
+            llvm::no-block?(next) => do { push!(borrow(order), b); pop!(borrow(path)); };
+            held::blocks-get(s, llvm::address-of-block(next)) == held::NO-WORD => reach!(s, next, borrow(path));
+            else => do { };
+          };
+        };
+      };
+    };
+    free!(borrow(path));
+  };
+}
+fn reach!(s: ref[held::State], b: ref[llvm::LLVMOpaqueBasicBlock], path: mut[list[Step]]) -> void {
+  held::blocks-set!(s, llvm::address-of-block(b), typed[u32](0));
+  push!(borrow(path), make Step { block = b; next = 0; });
+}
+fn block-of(s: ref[held::State], b: ref[llvm::LLVMOpaqueBasicBlock]) -> u32 = held::blocks-get(s, llvm::address-of-block(b));
+fn reached?(s: ref[held::State], b: ref[llvm::LLVMOpaqueBasicBlock]) -> bool = block-of(s, b) != held::NO-WORD;
+
+# ---------------------------------------------------------------- merges
+
+# The variables of a merge, or of a landing pad's exception, are kept as its words
+# would be, under its address and one.
+fn variables-of(v: ref[llvm::LLVMOpaqueValue]) -> u64 = llvm::address-of(v) | typed[u64](1);
+fn merges!(s: ref[held::State], b: ref[llvm::LLVMOpaqueBasicBlock]) -> void {
+  bind { var i = llvm::LLVMGetFirstInstruction(b); } {
+    while(llvm::LLVMGetInstructionOpcode(i) == llvm::LLVMPHI) { variables!(s, i, held::llvm-type(s, llvm::LLVMTypeOf(i))); set i = llvm::LLVMGetNextInstruction(i); };
+    when(llvm::LLVMGetInstructionOpcode(i) == llvm::LLVMLandingPad) { variables!(s, i, held::int(s, 64)); };
+  };
+}
+fn variables!(s: ref[held::State], v: ref[llvm::LLVMOpaqueValue], t: u32) -> void {
+  bind { var all = list[u32]; } {
+    for k in range(0, held::words(s, t)) { push!(borrow(all), to::variable(s.h, held::word-type(s, t, k))); };
+    held::values-set!(s, variables-of(v), held::gather(s, t, span-of(all)));
+    free!(borrow(all));
+  };
+}
+fn merged(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue]) -> held::Held {
+  bind { vars = held::values-get(s, variables-of(i)); var all = list[u32]; } {
+    for k in range(0, held::words(s, vars.type)) { push!(borrow(all), to::varread(s.h, held::word-at(s, vars, k))); };
+    bind { x = held::gather(s, vars.type, span-of(all)); } { free!(borrow(all)); x; };
+  };
+}
+# What block `b` brings to the merges it leads to: before its end, as a constant
+# may take an instruction to make, but for what the end itself gives.
+fn bring!(s: ref[held::State], b: ref[llvm::LLVMOpaqueBasicBlock], last: ref[llvm::LLVMOpaqueValue], from-last: bool, at: u32) -> void {
+  for k in range(0, as[i64](llvm::LLVMGetNumSuccessors(last))) {
+    bind { next = llvm::LLVMGetSuccessor(last, as[u32](k)); } {
+      when(reached?(s, next)) {
+        bind { var i = llvm::LLVMGetFirstInstruction(next); } {
+          while(llvm::LLVMGetInstructionOpcode(i) == llvm::LLVMPHI) {
+            bind { v = brought(i, b); } {
+              when((v == last) == from-last) { assign!(s, held::values-get(s, variables-of(i)), held::value(s, v), at); };
+            };
+            set i = llvm::LLVMGetNextInstruction(i);
+          };
+        };
+      };
+    };
+  };
+}
+fn assign!(s: ref[held::State], vars: held::Held, x: held::Held, at: u32) -> void {
+  for k in range(0, held::words(s, vars.type)) { to::varwrite(s.h, held::word-at(s, vars, k), at, held::word-at(s, x, k)); };
+}
+fn brought(phi: ref[llvm::LLVMOpaqueValue], b: ref[llvm::LLVMOpaqueBasicBlock]) -> ref[llvm::LLVMOpaqueValue] = brought-from(phi, b, 0);
+fn brought-from(phi: ref[llvm::LLVMOpaqueValue], b: ref[llvm::LLVMOpaqueBasicBlock], k: i64) -> ref[llvm::LLVMOpaqueValue] =
+  if(llvm::LLVMGetIncomingBlock(phi, as[u32](k)) == b, llvm::LLVMGetIncomingValue(phi, as[u32](k)), brought-from(phi, b, k + 1));
+
+# ---------------------------------------------------------------- operations
+
+# What an access lacks of the strongest order: that what follows is seen after it,
+# that what precedes is seen before it, that all see it in one order.
+fn lacks(order: i32) -> i64 = choose {
+  order == llvm::LLVMAtomicOrderingSequentiallyConsistent => 0;
+  order == llvm::LLVMAtomicOrderingAcquireRelease => 4;
+  order == llvm::LLVMAtomicOrderingAcquire => 6;
+  order == llvm::LLVMAtomicOrderingRelease => 5;
+  else => 7;
+};
+fn access(i: ref[llvm::LLVMOpaqueValue]) -> i64 = let order = llvm::LLVMGetOrdering(i) in
+  if(true?(llvm::LLVMGetVolatile(i)), 1, 0) | if(order == llvm::LLVMAtomicOrderingNotAtomic, 0, 2 | (lacks(order) << 2));
+
+fn operation(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], code: i32) -> held::Held {
+  bind { var n = held::node-of(as[i64](code), held::llvm-type(s, llvm::LLVMTypeOf(i)), as[i64](llvm::LLVMGetNumOperands(i)), i); } {
+    choose {
+      code == llvm::LLVMICmp => set n.imm = as[i64](llvm::LLVMGetICmpPredicate(i));
+      code == llvm::LLVMFCmp => set n.imm = as[i64](llvm::LLVMGetFCmpPredicate(i));
+      code == llvm::LLVMLoad or code == llvm::LLVMStore => set n.imm = access(i);
+      # Order between a thread and its own signal handlers is the compiler's alone.
+      code == llvm::LLVMFence => set n.imm = if(true?(llvm::LLVMIsAtomicSingleThread(i)), 16, lacks(llvm::LLVMGetOrdering(i)));
+      code == llvm::LLVMAtomicCmpXchg => set n.imm = lacks(llvm::LLVMGetCmpXchgSuccessOrdering(i)) & lacks(llvm::LLVMGetCmpXchgFailureOrdering(i));
+      code == llvm::LLVMAtomicRMW => do { set n.imm = as[i64](llvm::LLVMGetAtomicRMWBinOp(i)); set n.imm2 = lacks(llvm::LLVMGetOrdering(i)); };
+      else => do { };
+    };
+    rules::translate(s, borrow(n));
+  };
+}
+
+# ---------------------------------------------------------------- calls
+
+fn called(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue]) -> held::Held {
+  bind { callee = llvm::LLVMGetCalledValue(i); } {
+    bind { number = if(function?(callee), as[i64](llvm::LLVMGetIntrinsicID(callee)), 0); } { choose {
+      number != 0 => intrinsic(s, i, number);
+      llvm::LLVMGetValueKind(callee) == llvm::LLVMInlineAsmValueKind => bind { var way = held::NO-WORD; } { assembly::inline!(s, i, callee, borrow(way)); };
+      else => function-call(s, i, callee, llvm::no-block());
+    }; };
+  };
+}
+fn assembly?(i: ref[llvm::LLVMOpaqueValue]) -> bool = llvm::LLVMGetValueKind(llvm::LLVMGetCalledValue(i)) == llvm::LLVMInlineAsmValueKind;
+fn stand-in(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue]) -> held::Held {
+  let t = held::llvm-type(s, llvm::LLVMTypeOf(i)) in if(held::words(s, t) == 0, held::none(), held::number-value(s, t, 0)); }
+fn intrinsic(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], number: i64) -> held::Held {
+  bind { op = if(number < len(s.intrinsics), s.intrinsics[number], 0 - 1); } {
+    if(op < 0, do { held::fault!(s, "intrinsic", i); stand-in(s, i); },
+       bind { var n = held::node-of(op, held::llvm-type(s, llvm::LLVMTypeOf(i)), as[i64](llvm::LLVMGetNumArgOperands(i)), i); } { rules::translate(s, borrow(n)); });
+  };
+}
+
+# What LLVM may choose for a function no one outside sees is C's convention here,
+# so a call by it is one only of a function that is here.
+const CONVENTION-C = typed[u32](0);
+const CONVENTION-FAST = typed[u32](8);
+const CONVENTION-COLD = typed[u32](9);
+fn ours?(i: ref[llvm::LLVMOpaqueValue], callee: ref[llvm::LLVMOpaqueValue]) -> bool = let how = llvm::LLVMGetInstructionCallConv(i) in
+  how == CONVENTION-C or ((how == CONVENTION-FAST or how == CONVENTION-COLD) and function?(callee) and llvm::LLVMGetFunctionCallConv(callee) == how
+                          and (local?(callee) or llvm::LLVMGetVisibility(callee) == llvm::LLVMHiddenVisibility));
+
+# What a landing pad does with an exception, as rustc's personality knows it: 1
+# cleans up and goes on, 2 lets none out, 3 catches all.
+fn pad-action(s: ref[held::State], pad: ref[llvm::LLVMOpaqueValue]) -> i64 {
+  bind { n = llvm::LLVMGetNumClauses(pad); } { choose {
+    n == typed[u32](0) and true?(llvm::LLVMIsCleanup(pad)) => 1;
+    n == typed[u32](1) and llvm::LLVMGetTypeKind(llvm::LLVMTypeOf(llvm::LLVMGetClause(pad, typed[u32](0)))) == llvm::LLVMArrayTypeKind => 2;
+    n == typed[u32](1) and true?(llvm::LLVMIsNull(llvm::LLVMGetClause(pad, typed[u32](0)))) => 3;
+    else => do { held::fault!(s, "landing pad", pad); 1; };
+  }; };
+}
+fn landing-pad(b: ref[llvm::LLVMOpaqueBasicBlock]) -> ref[llvm::LLVMOpaqueValue] = first-after-merges(llvm::LLVMGetFirstInstruction(b));
+fn first-after-merges(i: ref[llvm::LLVMOpaqueValue]) -> ref[llvm::LLVMOpaqueValue] =
+  if(llvm::LLVMGetInstructionOpcode(i) == llvm::LLVMPHI, first-after-merges(llvm::LLVMGetNextInstruction(i)), i);
+
+fn function-call(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], callee: ref[llvm::LLVMOpaqueValue], unwind: ref[llvm::LLVMOpaqueBasicBlock]) -> held::Held {
+  bind {
+    t = held::llvm-type(s, llvm::LLVMTypeOf(i));
+    named = as[i64](llvm::LLVMCountParamTypes(llvm::LLVMGetCalledFunctionType(i)));
+    var c = calls::new-call();
+    var action = if(s.level >= 2 and llvm::no-block?(unwind) and quiet-call?(s, i, 0), calls::QUIET, 0);
+  } {
+    unless(ours?(i, callee) and llvm::LLVMGetNumOperandBundles(i) == typed[u32](0) and llvm::LLVMGetTailCallKind(i) != llvm::LLVMTailCallKindMustTail
+           and calls::passable?(s, t)) {
+      held::fault!(s, "call", i);
+    };
+    for k in range(0, as[i64](llvm::LLVMGetNumArgOperands(i))) {
+      calls::pass!(s, borrow(c), held::value(s, llvm::LLVMGetOperand(i, as[u32](k))), call-attribute?(i, s.attributes.signext, k + 1),
+                   choose { k >= named => calls::UNNAMED; call-attribute?(i, s.attributes.sret, k + 1) => calls::RECORD-RESULT; else => 0; });
+    };
+    # An integer comes back where the exception would, so that there is one way
+    # to tell them apart, and the next in the register after.
+    bind { pads = not(llvm::no-block?(unwind)); var at = list[i64]; var integers = 0; } {
+      when(pads) {
+        set action = pad-action(s, landing-pad(unwind));
+        push!(borrow(c.results), as[u8](cop::T-I64));
+        push!(borrow(c.results), as[u8](cop::T-I64));
+      };
+      for k in range(0, held::words(s, t)) {
+        bind { kind = calls::crosses-as(s, t, k); } {
+          choose {
+            pads and kind == cop::T-I64 and integers == 0 => do { push!(borrow(at), 0); set integers = 1; };
+            pads and kind == cop::T-I128 => do { push!(borrow(at), 0); push!(borrow(c.results), as[u8](cop::T-I64)); set action = action | 4; };
+            else => do {
+              when(pads and kind == cop::T-I64) { set action = action | 4; };
+              push!(borrow(at), len(c.results));
+              push!(borrow(c.results), as[u8](kind));
+            };
+          };
+        };
+      };
+      bind { direct = function?(callee); } {
+        bind { made = calls::made!(s, borrow(c), if(direct, held::symbols-get(s, llvm::address-of(callee)), held::NO-WORD),
+                                   if(direct, held::NO-WORD, held::word(s, held::value(s, callee))), action); } {
+          bind { x = results(s, t, made, borrow(at), pads); } {
+            when(pads) {
+              # Above O1 the call may be replaced by what it calls, and the
+              # exception is then not where the result is.
+              assign!(s, held::values-get(s, variables-of(landing-pad(unwind))),
+                      held::one(s, held::int(s, 64), if(s.level >= 2, held::emit(s, cop::OP-CAUGHT, cop::T-I64, made, held::NO-WORD, held::NO-WORD, 0, 0), made)), s.block);
+              to::ifbr(s.h, to::result(s.h, made, 1), block-of(s, llvm::LLVMGetNormalDest(i)), block-of(s, unwind));
+            };
+            free!(borrow(at));
+            calls::release!(borrow(c));
+            x;
+          };
+        };
+      };
+    };
+  };
+}
+fn results(s: ref[held::State], t: u32, made: u32, at: mut[list[i64]], pads: bool) -> held::Held {
+  bind { var all = list[u32]; } {
+    for k in range(0, held::words(s, t)) {
+      push!(borrow(all),
+            if(pads and calls::crosses-as(s, t, k) == cop::T-I128,
+               held::emit(s, cop::OP-PAIR, cop::T-I128, to::result(s.h, made, 0), to::result(s.h, made, 2), held::NO-WORD, 0, 0),
+               calls::crossed(s, t, k, to::result(s.h, made, at[k]))));
+    };
+    bind { x = if(held::words(s, t) == 0, held::none(), held::gather(s, t, span-of(all))); } { free!(borrow(all)); x; };
+  };
+}
+
+# ---------------------------------------------------------------- the end of a block
+
+fn returned!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], i: ref[llvm::LLVMOpaqueValue]) -> void {
+  if(llvm::LLVMGetNumOperands(i) == typed[i32](0), to::ret(s.h, held::NO-WORD),
+     bind { x = held::value(s, llvm::LLVMGetOperand(i, typed[u32](0))); var c = calls::new-call(); } {
+       calls::pass!(s, borrow(c), x, attribute?(f, s.attributes.signext, 0), 0);
+       to::returns(s.h, len(c.args), calls::first-of(borrow(c.args)));
+       calls::release!(borrow(c));
+     });
+}
+
+fn switched!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue]) -> void {
+  bind { x = held::value(s, llvm::LLVMGetOperand(i, typed[u32](0))); n = as[i64](llvm::LLVMGetNumSuccessors(i)); other = block-of(s, llvm::LLVMGetSwitchDefaultDest(i)); } {
+    if(held::small(s, x.type),
+       bind { var keys = list[u64]; var targets = list[u32]; } {
+         for k in range(1, n) {
+           push!(borrow(keys), llvm::LLVMConstIntGetZExtValue(llvm::LLVMGetSwitchCaseValue(i, as[u32](k))));
+           push!(borrow(targets), block-of(s, llvm::LLVMGetSuccessor(i, as[u32](k))));
+         };
+         if(n == 1, to::branch(s.h, other),
+            to::switchbr(s.h, held::word(s, x), other, len(keys), element(borrow(keys), 0), element(borrow(targets), 0)));
+         free!(borrow(keys));
+         free!(borrow(targets));
+       },
+       # Of more than a word, one case after another.
+       do {
+         for k in range(1, n) {
+           bind { next = to::block(s.h); same = held::apply2(s, ops::ICMP, held::int(s, 1), x, held::value(s, llvm::LLVMGetSwitchCaseValue(i, as[u32](k))), 32); } {
+             to::ifbr(s.h, held::word(s, same), block-of(s, llvm::LLVMGetSuccessor(i, as[u32](k))), next);
+             to::position(s.h, next);
+           };
+         };
+         to::branch(s.h, other);
+       });
+  };
+}
+
+# Nothing is left to do here: the exception goes on to whoever called.
+fn resumed!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue]) -> void {
+  bind { x = held::value(s, llvm::LLVMGetOperand(i, typed[u32](0))); var c = calls::new-call(); } {
+    calls::plainly!(borrow(c), held::word-at(s, x, 0));
+    calls::made!(s, borrow(c), calls::routine(s, "_Unwind_Resume"), held::NO-WORD, if(s.level >= 2, calls::RESUMES, 0));
+    calls::release!(borrow(c));
+    to::trap(s.h);
+  };
+}
+fn landed(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue]) -> held::Held {
+  bind { vars = held::values-get(s, variables-of(i)); t = held::llvm-type(s, llvm::LLVMTypeOf(i)); var all = list[u32]; } {
+    push!(borrow(all), to::varread(s.h, held::word-at(s, vars, 0)));
+    # rustc's personality gives every landing pad this number for what was caught.
+    push!(borrow(all), held::number-word(s, 0));
+    bind { x = held::gather(s, t, span-of(all)); } { free!(borrow(all)); x; };
+  };
+}
+
+fn ends?(code: i32) -> bool =
+  code == llvm::LLVMRet or code == llvm::LLVMUncondBr or code == llvm::LLVMCondBr or code == llvm::LLVMSwitch or code == llvm::LLVMInvoke
+    or code == llvm::LLVMUnreachable or code == llvm::LLVMResume or code == llvm::LLVMIndirectBr or code == llvm::LLVMCallBr;
+fn end!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], i: ref[llvm::LLVMOpaqueValue], code: i32) -> void { choose {
+  code == llvm::LLVMRet => returned!(s, f, i);
+  code == llvm::LLVMUncondBr => to::branch(s.h, block-of(s, llvm::LLVMGetSuccessor(i, typed[u32](0))));
+  code == llvm::LLVMCondBr =>
+    to::ifbr(s.h, held::word(s, held::value(s, llvm::LLVMGetCondition(i))), block-of(s, llvm::LLVMGetSuccessor(i, typed[u32](0))), block-of(s, llvm::LLVMGetSuccessor(i, typed[u32](1))));
+  code == llvm::LLVMSwitch => switched!(s, i);
+  code == llvm::LLVMUnreachable => to::trap(s.h);
+  code == llvm::LLVMResume => resumed!(s, i);
+  code == llvm::LLVMInvoke => do {
+    when(assembly?(i)) { held::fault!(s, "assembly that may unwind", i); };
+    bind { plain = plain-invoke?(s, i); } {
+      bind { x = function-call(s, i, llvm::LLVMGetCalledValue(i), if(plain, llvm::no-block(), llvm::LLVMGetUnwindDest(i))); } {
+        held::keep!(s, i, x);
+        when(plain) { to::branch(s.h, block-of(s, llvm::LLVMGetNormalDest(i))); };
+      };
+    };
+  };
+  code == llvm::LLVMCallBr => goes!(s, i);
+  else => do { held::fault!(s, "end of a block", i); to::trap(s.h); };
+}; }
+
+# Assembly that may go on at one of several blocks gives the number of its way.
+fn goes!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue]) -> void {
+  bind { var way = held::NO-WORD; } {
+    held::keep!(s, i, assembly::inline!(s, i, llvm::LLVMGetCalledValue(i), borrow(way)));
+    bind { var keys = list[u64]; var targets = list[u32]; } {
+      for k in range(1, as[i64](llvm::LLVMGetNumSuccessors(i))) { push!(borrow(keys), as[u64](k)); push!(borrow(targets), block-of(s, llvm::LLVMGetSuccessor(i, as[u32](k)))); };
+      if(way == held::NO-WORD, to::trap(s.h),
+         to::switchbr(s.h, way, block-of(s, llvm::LLVMGetSuccessor(i, typed[u32](0))), len(keys), element(borrow(keys), 0), element(borrow(targets), 0)));
+      free!(borrow(keys)); free!(borrow(targets));
+    };
+  };
+}
+
+# ---------------------------------------------------------------- a function
+
+fn instruction!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], code: i32) -> void {
+  held::keep!(s, i, choose {
+    code == llvm::LLVMPHI => merged(s, i);
+    code == llvm::LLVMCall => called(s, i);
+    code == llvm::LLVMLandingPad => landed(s, i);
+    else => operation(s, i, code);
+  });
+}
+fn fill-block!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], b: ref[llvm::LLVMOpaqueBasicBlock]) -> void {
+  bind { stops = traps?(s, b); var i = llvm::LLVMGetFirstInstruction(b); var open = true; } {
+    while(open) {
+      bind { code = llvm::LLVMGetInstructionOpcode(i); } {
+        choose {
+          stops and trap-call?(i) => do { to::trap(s.h); set open = false; };
+          ends?(code) => do {
+            bring!(s, b, i, false, s.block);
+            bind { from = s.block; } { end!(s, f, i, code); bring!(s, b, i, true, from); };
+            set open = false;
+          };
+          else => do { instruction!(s, i, code); set i = llvm::LLVMGetNextInstruction(i); };
+        };
+      };
+    };
+  };
+}
+fn trap-call?(i: ref[llvm::LLVMOpaqueValue]) -> bool =
+  llvm::LLVMGetInstructionOpcode(i) == llvm::LLVMCall and function?(llvm::LLVMGetCalledValue(i)) and llvm::name-text(llvm::LLVMGetCalledValue(i)) == "llvm.trap";
+
+fn parameters!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {
+  for i in range(0, as[i64](llvm::LLVMCountParams(f))) {
+    bind { a = llvm::LLVMGetParam(f, as[u32](i)); var all = list[u32]; } {
+      bind { t = held::llvm-type(s, llvm::LLVMTypeOf(a)); sign = attribute?(f, s.attributes.signext, i + 1); } {
+        unless(calls::passable?(s, t)) { held::fault!(s, "parameter", a); };
+        for k in range(0, held::words(s, t)) {
+          push!(borrow(all), to::arg(s.h, calls::crosses-as(s, t, k),
+                                     as[u32](calls::flags-of(s, t, k, sign) | (calls::going-with(s, t, k) << 16)
+                                             | if(attribute?(f, s.attributes.sret, i + 1), calls::RECORD-RESULT, 0))));
+        };
+        when(len(all) > 0) { held::values-set!(s, llvm::address-of(a), held::gather(s, t, span-of(all))); };
+      };
+      free!(borrow(all));
+    };
+  };
+  when(true?(llvm::LLVMIsFunctionVarArg(llvm::LLVMGlobalGetValueType(f)))) { set s.variadic = to::vaarea(s.h); };
+}
+# Once there is a block for it: what came is made what it is held as.
+fn received!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {
+  for i in range(0, as[i64](llvm::LLVMCountParams(f))) {
+    bind { a = llvm::LLVMGetParam(f, as[u32](i)); var all = list[u32]; } {
+      bind { x = held::values-get(s, llvm::address-of(a)); } {
+        unless(held::none?(x)) {
+          for k in range(0, held::words(s, x.type)) { push!(borrow(all), calls::crossed(s, x.type, k, held::word-at(s, x, k))); };
+          held::values-set!(s, llvm::address-of(a), held::gather(s, x.type, span-of(all)));
+        };
+      };
+      free!(borrow(all));
+    };
+  };
+}
+
+fn body!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {
+  bind { var order = list[ref[llvm::LLVMOpaqueBasicBlock]]; } {
+    find-blocks!(s, llvm::LLVMGetEntryBasicBlock(f), borrow(order));
+    for k in range(0, len(order)) {
+      bind { b = order[len(order) - 1 - k]; } { held::blocks-set!(s, llvm::address-of-block(b), to::block(s.h)); merges!(s, b); };
+    };
+    for k in range(0, len(order)) {
+      bind { b = order[len(order) - 1 - k]; } {
+        set s.block = block-of(s, b);
+        to::position(s.h, s.block);
+        when(k == 0) { received!(s, f); };
+        fill-block!(s, f, b);
+      };
+    };
+    free!(borrow(order));
+  };
+}
+
+# ---------------------------------------------------------------- what a function asks for
+
+fn check-attributes!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {
+  bind { var all = llvm::attributes-of(f); } {
+    for a in all {
+      if(true?(llvm::LLVMIsStringAttribute(a)),
+         unless(llvm::understood?(llvm::text-kind(a), llvm::text-value(a))) { held::fault!(s, llvm::text-kind(a), f); },
+         unless(understood-kind?(s, llvm::LLVMGetEnumAttributeKind(a))) { held::fault!(s, "attribute of a function", f); });
+    };
+    free!(borrow(all));
+  };
+  unless(llvm::LLVMGetFunctionCallConv(f) == CONVENTION-C or llvm::LLVMGetFunctionCallConv(f) == CONVENTION-FAST or llvm::LLVMGetFunctionCallConv(f) == CONVENTION-COLD) {
+    held::fault!(s, "convention of calls", f);
+  };
+  when(true?(llvm::LLVMHasPrefixData(f)) or true?(llvm::LLVMHasPrologueData(f)) or as[i64](llvm::LLVMGetAlignment(f)) > 4) {
+    held::fault!(s, "data before a function, or its alignment", f);
+  };
+}
+fn understood-kind?(s: ref[held::State], kind: u32) -> bool = (any k in range(0, len(s.understood)) : s.understood[k] == kind);
+
+# Whether every use of a function is a call of it as what it is.
+fn only-called?(f: ref[llvm::LLVMOpaqueValue]) -> bool {
+  bind { var u = llvm::LLVMGetFirstUse(f); var r = true; } {
+    while(r and not(llvm::no-use?(u))) {
+      bind { i = llvm::LLVMGetUser(u); } {
+        unless(call-of?(i, f)) { set r = false; };
+      };
+      set u = llvm::LLVMGetNextUse(u);
+    };
+    r;
+  };
+}
+fn call-of?(i: ref[llvm::LLVMOpaqueValue], f: ref[llvm::LLVMOpaqueValue]) -> bool =
+  llvm::LLVMGetValueKind(i) == llvm::LLVMInstructionValueKind
+    and (llvm::LLVMGetInstructionOpcode(i) == llvm::LLVMCall or llvm::LLVMGetInstructionOpcode(i) == llvm::LLVMInvoke)
+    and llvm::LLVMGetCalledValue(i) == f and not(any k in range(0, as[i64](llvm::LLVMGetNumArgOperands(i))) : llvm::LLVMGetOperand(i, as[u32](k)) == f);
+# Whether some call of it is not to be replaced by its body, or is of another type.
+fn kept-apart?(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> bool {
+  bind { var u = llvm::LLVMGetFirstUse(f); var r = false; } {
+    while(not(r) and not(llvm::no-use?(u))) {
+      bind { i = llvm::LLVMGetUser(u); } {
+        when(call-of?(i, f) and (llvm::LLVMGetCalledFunctionType(i) != llvm::LLVMGlobalGetValueType(f) or call-attribute?(i, s.attributes.noinline, OF-FUNCTION))) { set r = true; };
+      };
+      set u = llvm::LLVMGetNextUse(u);
+    };
+    r;
+  };
+}
+
+fn flag(x: bool) -> i32 = if(x, typed[i32](1), typed[i32](0));
+
+# The function `f`, in a section of its own if `text` is not 0; `kept` if the
+# linker or an assembler has uses of it that are not seen here.
+fn function!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], text: i64, kept: bool) -> void {
+  bind { symbol = held::symbols-get(s, llvm::address-of(f)); var personality = held::NO-WORD; } {
+    check-attributes!(s, f);
+    when(true?(llvm::LLVMHasPersonalityFn(f))) {
+      bind { p = llvm::LLVMGetPersonalityFn(f); } {
+        if(function?(p) and llvm::name-text(p) == "rust_eh_personality", set personality = held::symbols-get(s, llvm::address-of(p)),
+           held::fault!(s, "personality", f));
+      };
+    };
+    to::begin(s.h, symbol);
+    when(llvm::has-text?(f, "no-builtins")) { to::no-routines(s.h); };
+    when(llvm::text-of(f, "frame-pointer") == "all") { to::keep-frames(s.h); };
+    held::values-reset!(s);
+    held::blocks-reset!(s);
+    clear!(borrow(s.words));
+    set s.variadic = held::NO-WORD;
+    parameters!(s, f);
+    body!(s, f);
+    to::show(s.h);
+    when(len(s.faults) == 0) {
+      set s.functions = s.functions + 1;
+      to::finish-function(s.h, symbol, personality,
+        flag(true?(llvm::LLVMIsFunctionVarArg(llvm::LLVMGlobalGetValueType(f))) or attribute?(f, s.attributes.noinline, OF-FUNCTION)
+             or attribute?(f, s.attributes.optnone, OF-FUNCTION) or kept-apart?(s, f)),
+        flag(attribute?(f, s.attributes.alwaysinline, OF-FUNCTION)),
+        flag(local?(f) and not(kept) and only-called?(f)), text);
+    };
+  };
+}

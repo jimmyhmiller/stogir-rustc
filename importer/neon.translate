@@ -1,0 +1,158 @@
+# What AArch64's own vector operations are: each is one instruction, named by its
+# code with zeros for its registers, made of the fields its kind has. A kind's form
+# (vectors.translate) has all sixteen bytes worked on; `exactly` only those a vector
+# has, where the lanes of two are put together, and `short` the low eight.
+
+given lane-taken(x: value, k: number): value in rustc.vectors
+
+form exactly(code: number, t: type): number                => if width(t) * lanes(t) == 128 then code else code ^ 0x40000000
+form short(code: number): number                           => code ^ 0x40000000
+# One of reals, where halves are said in another way.
+form any-real3(w: number, u: number, a: number, op: number): number =>
+  if w == 16 then 0x4E400400 | (u << 29) | (a << 23) | ((op & 7) << 11) else real3(w, u, a, op)
+form any-real1(w: number, u: number, a: number, op: number): number =>
+  if w == 16 then 0x4E780800 | (u << 29) | (a << 23) | (op << 12) else real1(w, u, a, op)
+form across(u: number, size: number, op: number): number   => 0x4E300800 | (u << 29) | (size << 22) | (op << 12)
+form extra3(u: number, size: number, op: number): number   => 0x4E000400 | (u << 29) | (size << 22) | (op << 11)
+# Two registers of which one, or the result, has lanes of half the size.
+form long3(u: number, size: number, op: number): number    => 0x0E200000 | (u << 29) | (size << 22) | (op << 12)
+
+# ---- of one value, as a vector that has it in every lane
+form filled(t: type): type                                 => vector-of(t, 128 / width(t))
+form spread(x: value): value                               => splat:filled(x)(x)
+
+rule [o in sqadd, uqadd, sqsub, uqsub, sshl, ushl, sqshl, uqshl, srshl, urshl, sqrshl, uqrshl, sabd, uabd, sqdmulh, sqrdmulh, suqadd, usqadd,
+      fabd, fmulx, fmax, fmin, fmaxnm, fminnm, frecps, frsqrts, famax, famin, fscale] : o(x, y) when not vector =>
+  lane-taken(o:filled(out)(spread(x), spread(y)), 0)
+rule [o in neon-abs, sqabs, sqneg, urecpe, ursqrte, frecpe, frsqrte, frecpx, frint32x, frint32z, frint64x, frint64z] : o(x) when not vector =>
+  lane-taken(o:filled(out)(spread(x)), 0)
+rule [o in sqrdmlah, sqrdmlsh] : o(x, y, z) when not vector => lane-taken(o:filled(out)(spread(x), spread(y), spread(z)), 0)
+rule [o N in scalar-frint32x frint32x, scalar-frint32z frint32z, scalar-frint64x frint64x, scalar-frint64z frint64z] : o(x) => N:out(x)
+
+# ---- each lane apart
+rule [o U O in shadd 0 0x00, uhadd 1 0x00, sqadd 0 0x01, uqadd 1 0x01, srhadd 0 0x02, urhadd 1 0x02, shsub 0 0x04, uhsub 1 0x04,
+      sqsub 0 0x05, uqsub 1 0x05, sshl 0 0x08, ushl 1 0x08, sqshl 0 0x09, uqshl 1 0x09, srshl 0 0x0A, urshl 1 0x0A, sqrshl 0 0x0B, uqrshl 1 0x0B,
+      sabd 0 0x0E, uabd 1 0x0E, pmul 1 0x13, sqdmulh 0 0x16, sqrdmulh 1 0x16] : o(x, y) => SIMD2(x, y, same3(U, lane-size(width), O))
+rule [o U O in cls 0 0x04, sqabs 0 0x07, sqneg 1 0x07, neon-abs 0 0x0B] : o(x) => SIMD1(x, misc(U, lane-size(width), O))
+rule [o U in urecpe 0, ursqrte 1] : o(x)                   => SIMD1(x, misc(U, 2, 0x1C))
+rule [o U in suqadd 0, usqadd 1] : o(x, y)                 => SIMD-ON1(x, y, misc(U, lane-size(width), 0x03))
+rule sqshlu(x, const n)                                    => SIMD1(x, by-number(1, width + n, 0x0C))
+rule vsli(x, y, const n)                                   => SIMD-ON1(x, y, by-number(1, width + n, 0x0A))
+rule vsri(x, y, const n)                                   => SIMD-ON1(x, y, by-number(1, 2 * width - n, 0x08))
+rule [o O in sqrdmlah 0x10, sqrdmlsh 0x11] : o(x, y, z)    => SIMD-ON2(x, y, z, extra3(1, lane-size(width), O))
+
+rule [o U A O in fmaxnm 0 0 0x18, fminnm 0 1 0x18, fabd 1 1 0x1A, fmulx 0 0 0x1B, famax 0 1 0x1B, famin 1 1 0x1B, fmax 0 0 0x1E, fmin 0 1 0x1E,
+      frecps 0 0 0x1F, frsqrts 0 1 0x1F, fscale 1 1 0x1F] : o(x, y) => SIMD2(x, y, any-real3(width, U, A, O))
+rule [o U A O in frecpe 0 1 0x1D, frsqrte 1 1 0x1D] : o(x) => SIMD1(x, any-real1(width, U, A, O))
+rule [o U O in frint32z 0 0x1E, frint32x 1 0x1E, frint64z 0 0x1F, frint64x 1 0x1F] : o(x) => SIMD1(x, real1(width, U, 0, O))
+rule frecpx(x)                                             => SIMD1(x, if width == 16 then 0x5EF9F800 else 0x5EA1F800 | ((width >> 6) << 22))
+# Ones where it is so; from one value to a wider result, only as many as it has bits.
+rule [o in facge, facgt] : o(x, y) when not vector         => zext:out(lane-taken(o:ints(filled(x), width(x))(spread(x), spread(y)), 0))
+rule [o A in facge 0, facgt 1] : o(x, y)                   => SIMD2(x, y, any-real3(width(x), 1, A, 0x1D))
+
+# ---- between reals and integers, rounded to the nearest, down, up or toward zero
+rule [o U A O in fcvtas 0 0 0x1C, fcvtau 1 0 0x1C, fcvtms 0 0 0x1B, fcvtmu 1 0 0x1B, fcvtns 0 0 0x1A, fcvtnu 1 0 0x1A, fcvtps 0 1 0x1A, fcvtpu 1 1 0x1A,
+      fcvtzs 0 1 0x1B, fcvtzu 1 1 0x1B] : o(x) when vector => SIMD1(x, any-real1(width, U, A, O))
+rule [o in fcvtas, fcvtau, fcvtms, fcvtmu, fcvtns, fcvtnu, fcvtps, fcvtpu, fcvtzs, fcvtzu] : o(x) when width == width(x) => lane-taken(o:filled(out)(spread(x)), 0)
+rule [o in fcvtas, fcvtau, fcvtms, fcvtmu, fcvtns, fcvtnu, fcvtps, fcvtpu, fcvtzs, fcvtzu] : o(x) when width > width(x) => o:out(fpext:float(width)(x))
+rule [o N in fcvtas scalar-sqxtn, fcvtau scalar-uqxtn, fcvtms scalar-sqxtn, fcvtmu scalar-uqxtn, fcvtns scalar-sqxtn, fcvtnu scalar-uqxtn,
+      fcvtps scalar-sqxtn, fcvtpu scalar-uqxtn, fcvtzs scalar-sqxtn, fcvtzu scalar-uqxtn] : o(x) => N:out(o:int(64)(x))
+# With `n` bits after the point.
+rule [o U O in vcvtfxs2fp 0 0x1C, vcvtfxu2fp 1 0x1C, vcvtfp2fxs 0 0x1F, vcvtfp2fxu 1 0x1F] : o(x, const n) when vector => SIMD1(x, by-number(U, 2 * width - n, O))
+rule [o in vcvtfxs2fp, vcvtfxu2fp, vcvtfp2fxs, vcvtfp2fxu] : o(x, n) when width == width(x) => lane-taken(o:filled(out)(spread(x), n), 0)
+# A half is made one of 16 bits, whatever it is wanted in.
+rule [o in vcvtfp2fxs, vcvtfp2fxu] : o(x, n) when width(x) == 16    => zext:out(lane-taken(o:ints(filled(x), 16)(spread(x), n), 0))
+rule [o S in vcvtfxs2fp sext, vcvtfxu2fp zext] : o(x, n)            => fptrunc:out(o:float(64)(S:int(64)(x), n))
+rule fcvtxn(x)                                             => SIMD1(x, 0x2E616800)
+
+# ---- lanes of half the size from each, the nearest there is, or the high half
+rule [o U O in sqxtn 0 0x14, uqxtn 1 0x14, sqxtun 1 0x12] : o(x) => SIMD1(x, short(misc(U, lane-size(width), O)))
+rule [o N in scalar-sqxtn sqxtn, scalar-uqxtn uqxtn, scalar-sqxtun sqxtun] : o(x) => lane-taken(N:vector-of(out, 64 / width)(spread(x)), 0)
+rule [o in sqshrn, uqshrn, sqrshrn, uqrshrn, sqshrun, sqrshrun] : o(x, n) when not vector => lane-taken(o:vector-of(out, 64 / width)(spread(x), n), 0)
+rule [o U O in sqshrn 0 0x12, uqshrn 1 0x12, sqrshrn 0 0x13, uqrshrn 1 0x13, sqshrun 1 0x10, sqrshrun 1 0x11, rshrn 0 0x11] : o(x, const n) =>
+  SIMD1(x, short(by-number(U, 2 * width - n, O)))
+rule [o U O in addhn 0 0x4, raddhn 1 0x4, subhn 0 0x6, rsubhn 1 0x6] : o(x, y) => SIMD2(x, y, long3(U, lane-size(width), O))
+# ---- and of twice the size
+rule [o U O in smull 0 0xC, umull 1 0xC, sqdmull 0 0xD, pmull 0 0xE] : o(x, y) => SIMD2(x, y, long3(U, lane-size(width(x)), O))
+rule sqdmulls-scalar(x, y)                                 => lane-taken(sqdmull:vector-of(out, 2)(splat:vector-of(x, 2)(x), splat:vector-of(x, 2)(y)), 0)
+rule pmull64(x, y)                                         => SIMD2(spread(x), spread(y), long3(0, 3, 0xE))
+rule [o U in saddlp 0, uaddlp 1] : o(x)                    => SIMD1(x, misc(U, lane-size(width(x)), 0x02))
+
+# ---- lanes next to each other
+rule [o U O in addp 0 0x17, smaxp 0 0x14, umaxp 1 0x14, sminp 0 0x15, uminp 1 0x15] : o(x, y) => SIMD2(x, y, exactly(same3(U, lane-size(width), O), out))
+rule [o A O in fmaxnmp 0 0x18, fminnmp 1 0x18, faddp 0 0x1A, fmaxp 0 0x1E, fminp 1 0x1E] : o(x, y) => SIMD2(x, y, exactly(any-real3(width, 1, A, O), out))
+rule [o U in saddlv 0, uaddlv 1] : o(x) when lanes(x) == 2 => VLOW64(SIMD1(x, misc(U, 2, 0x02)))
+rule [o U in saddlv 0, uaddlv 1] : o(x)                    => trim(VLOW64(SIMD1(x, exactly(across(U, lane-size(width(x)), 0x03), x))), width)
+rule [o P in faddv faddp, fmaxv fmaxp, fminv fminp, fmaxnmv fmaxnmp, fminnmv fminnmp] : o(x) when lanes(x) == 2 => lane-taken(P:x(x, x), 0)
+rule [o P in faddv faddp, fmaxv fmaxp, fminv fminp, fmaxnmv fmaxnmp, fminnmv fminnmp] : o(x) when lanes(x) == 4 =>
+  a = P:x(x, x) ; lane-taken(P:x(a, a), 0)
+rule [o P in faddv faddp, fmaxv fmaxp, fminv fminp, fmaxnmv fmaxnmp, fminnmv fminnmp] : o(x) =>
+  a = P:x(x, x) ; b = P:x(a, a) ; lane-taken(P:x(b, b), 0)
+
+# ---- onto what is there
+rule [o U O in sdot 0 0x12, udot 1 0x12, usdot 0 0x13, smmla 0 0x14, ummla 1 0x14, usmmla 0 0x15] : o(to, x, y) => SIMD-ON2(to, x, y, extra3(U, 2, O))
+rule [o C in fmlal 0x4E20EC00, fmlal2 0x6E20CC00, fmlsl 0x4EA0EC00, fmlsl2 0x6EA0CC00] : o(to, x, y) => SIMD-ON2(to, x, y, exactly(C, out))
+# Complex numbers, one turned by some quarters.
+rule [o O in vcmla-rot0 0x18, vcmla-rot90 0x19, vcmla-rot180 0x1A, vcmla-rot270 0x1B] : o(to, x, y) => SIMD-ON2(to, x, y, extra3(1, lane-size(width), O))
+rule [o O in vcadd-rot90 0x1C, vcadd-rot270 0x1E] : o(x, y) => SIMD2(x, y, extra3(1, lane-size(width), O))
+
+# ---- tables
+# A place past the table's end gives zero, or leaves what is there, so a table of
+# several registers is each of them in turn, with the places counted from its start.
+form found(a, at: value, k: number): word                  => SIMD2(a, sub(at, k * 16), 0x4E000000)
+form found-on(to, a, at: value, k: number): word           => SIMD-ON2(to, a, sub(at, k * 16), 0x4E001000)
+rule tbl1(a, at)                                           => SIMD2(a, at, 0x4E000000)
+rule tbl2(a, b, at)                                        => VOR(found(a, at, 0), found(b, at, 1))
+rule tbl3(a, b, c, at)                                     => VOR(VOR(found(a, at, 0), found(b, at, 1)), found(c, at, 2))
+rule tbl4(a, b, c, d, at)                                  => VOR(VOR(found(a, at, 0), found(b, at, 1)), VOR(found(c, at, 2), found(d, at, 3)))
+rule tbx1(to, a, at)                                       => SIMD-ON2(to, a, at, 0x4E001000)
+rule tbx2(to, a, b, at)                                    => found-on(found-on(to, a, at, 0), b, at, 1)
+rule tbx3(to, a, b, c, at)                                 => found-on(found-on(found-on(to, a, at, 0), b, at, 1), c, at, 2)
+rule tbx4(to, a, b, c, d, at)                              => found-on(found-on(found-on(found-on(to, a, at, 0), b, at, 1), c, at, 2), d, at, 3)
+rule [o in vluti2-lane, vluti2-laneq] : o(a, at, const n) when width == 8 => SIMD2(a, at, 0x4E801000 | (n << 13))
+rule [o in vluti2-lane, vluti2-laneq] : o(a, at, const n)  => SIMD2(a, at, 0x4EC00000 | (n << 12))
+rule [o in vluti4q-lane, vluti4q-laneq] : o(a, at, const n) when width == 8 => SIMD2(a, at, 0x4E402000 | (n << 14))
+
+# ---- several registers in memory
+given registers-loaded(n: node, count: number): value in rustc.structures
+given registers-stored(n: node, count: number): nothing in rustc.structures
+given turns-loaded(n: node, count: number): value in rustc.structures
+given turns-stored(n: node, count: number): nothing in rustc.structures
+given copies-loaded(n: node, count: number): value in rustc.structures
+given lane-loaded(n: node, count: number): value in rustc.structures
+given lane-stored(n: node, count: number): nothing in rustc.structures
+rule [o N in ld1x2 2, ld1x3 3, ld1x4 4] : o(_)             => registers-loaded(node, N)
+rule [o N in ld2 2, ld3 3, ld4 4] : o(_)                   => turns-loaded(node, N)
+rule [o N in ld2r 2, ld3r 3, ld4r 4] : o(_)                => copies-loaded(node, N)
+rule ld2lane(_, _, _, _)                                   => lane-loaded(node, 2)
+rule ld3lane(_, _, _, _, _)                                => lane-loaded(node, 3)
+rule ld4lane(_, _, _, _, _, _)                             => lane-loaded(node, 4)
+rule st1x2(_, _, _)                                        => registers-stored(node, 2)
+rule st1x3(_, _, _, _)                                     => registers-stored(node, 3)
+rule st1x4(_, _, _, _, _)                                  => registers-stored(node, 4)
+rule st2(_, _, _)                                          => turns-stored(node, 2)
+rule st3(_, _, _, _)                                       => turns-stored(node, 3)
+rule st4(_, _, _, _, _)                                    => turns-stored(node, 4)
+rule st2lane(_, _, _, _)                                   => lane-stored(node, 2)
+rule st3lane(_, _, _, _, _)                                => lane-stored(node, 3)
+rule st4lane(_, _, _, _, _, _)                             => lane-stored(node, 4)
+
+# ---- ciphers and hashes
+rule [o C in aese 0x4E284800, aesd 0x4E285800, sha1su1 0x5E281800, sha256su0 0x5E282800, sha512su0 0xCEC08000, sm4e 0xCEC08400] : o(x, y) => SIMD-ON1(x, y, C)
+rule [o C in aesmc 0x4E286800, aesimc 0x4E287800] : o(x)   => SIMD1(x, C)
+rule sha1h(x)                                              => lane-taken(SIMD1(spread(x), 0x5E280800) as filled(x), 0)
+rule [o C in rax1 0xCE608C00, sm4ekey 0xCE60C800] : o(x, y) => SIMD2(x, y, C)
+rule [o C in sha1c 0x5E000000, sha1p 0x5E001000, sha1m 0x5E002000] : o(x, y, z) => SIMD-ON2(x, spread(y), z, C)
+rule [o C in sha1su0 0x5E003000, sha256h 0x5E004000, sha256h2 0x5E005000, sha256su1 0x5E006000, sha512h 0xCE608000, sha512h2 0xCE608400,
+      sha512su1 0xCE608800, sm3partw1 0xCE60C000, sm3partw2 0xCE60C400] : o(x, y, z) => SIMD-ON2(x, y, z, C)
+rule [o C in eor3s 0xCE000000, eor3u 0xCE000000, bcaxs 0xCE200000, bcaxu 0xCE200000, sm3ss1 0xCE400000] : o(x, y, z) => SIMD3(x, y, z, C)
+rule xar(x, y, const n)                                    => SIMD2(x, y, 0xCE800000 | (n << 10))
+rule [o C in sm3tt1a 0xCE408000, sm3tt1b 0xCE408400, sm3tt2a 0xCE408800, sm3tt2b 0xCE408C00] : o(x, y, z, const n) => SIMD-ON2(x, y, z, C | (n << 12))
+
+# ---- and what is not of vectors
+# How many bytes, and whether by the other polynomial.
+rule [o M in crc32b 0, crc32h 1, crc32w 2, crc32x 3, crc32cb 4, crc32ch 5, crc32cw 6, crc32cx 7] : o(sum, x) => CRC32(sum, x, M)
+given instruction(code: number): nothing in rustc.machine
+rule [o C in isb 0xD50330DF, dmb 0xD50330BF, dsb 0xD503309F] : o(const k) => instruction(C | (k << 8))
+rule hint(const k)                                         => instruction(0xD503201F | (k << 5))
+rule debugtrap()                                           => instruction(0xD43E0000)

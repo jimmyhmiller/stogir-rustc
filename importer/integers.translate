@@ -1,0 +1,192 @@
+# Integers. One narrower than its word has zeros above it there: `trim` puts
+# them back, and `extended` puts copies of the sign there instead.
+
+given power(n: number): test
+given power-above(n: number): number in rustc.vectors
+given sign-extended(n: number, w: number): number
+given top-bit(w: number): number
+given ones(w: number): number
+# Words one at a time, each with no regard for the others.
+given wordwise(op: number, x: value, y: value): value in rustc.wide
+given chosen(c: word, x: value, y: value): value in rustc.wide
+number OP-AND = 13
+number OP-OR = 14
+number OP-XOR = 15
+
+form trim(x, w: number) when w < 64                    => ZEXT(x, w)
+form trim(x, w) when w == 64 or w == 128               => x
+form trim(x, w)                                        => PAIR(LO(x), ZEXT(HI(x), w - 64))
+form extended(x, w: number) when w < 64                => SEXT(x, w)
+form extended(x, w) when w == 64 or w == 128           => x
+form extended(x, w)                                    => PAIR(LO(x), SEXT(HI(x), w - 64))
+# How far to shift a value of `w` bits: a word, whatever the value is.
+form count(n, w: number) when w > 64                   => LO(n)
+form count(n, _w)                                      => n
+# `n` modulo `w`.
+form modulo(n, w: number) when power(w)                => AND(n, w - 1)
+form modulo(n, w)                                      => UREM(n, w)
+# The least and greatest of `w` bits, with and without a sign.
+form negative(x) => ICMP(HI(x), 0, 2)
+form least(w: number) when w > 64                      => PAIR(0, top-bit(w - 64))
+form least(w)                                          => top-bit(w)
+form greatest(w: number) when w > 64                   => PAIR(-1, top-bit(w - 64) - 1)
+form greatest(w)                                       => top-bit(w) - 1
+
+# The low bits of a sum do not depend on the high ones of what is added, so a
+# negative constant is left as it is, which an instruction can hold.
+rule [o O in add ADD, sub SUB] : o(x, const k) when small and width < 64 => trim(O(x, sign-extended(k, width)), width)
+rule [o O in add ADD, sub SUB, mul MUL] : o(x, y) when scalar => trim(O(x, y), width)
+rule [o O in udiv UDIV, urem UREM] : o(x, y) when scalar      => O(x, y)
+rule [o O in sdiv SDIV, srem SREM] : o(x, y) when scalar      => trim(O(extended(x, width), extended(y, width)), width)
+rule [o O in and AND, or OR, xor XOR] : o(x, y) when scalar   => O(x, y)
+rule shl(x, n) when scalar                                    => trim(SHL(x, count(n, width)), width)
+rule lshr(x, n) when scalar                                   => LSHR(x, count(n, width))
+rule ashr(x, n) when scalar                                   => trim(ASHR(extended(x, width), count(n, width)), width)
+rule [o O in and OP-AND, or OP-OR, xor OP-XOR] : o(x, y) when wide => wordwise(O, x, y)
+
+rule icmp(x, y) when scalar(x) and signed-order(predicate) => ICMP(extended(x, width(x)), extended(y, width(x)), order(predicate))
+rule icmp(x, y) when scalar(x)                             => ICMP(x, y, order(predicate))
+rule select(c, x, y) when not vector(c)                    => chosen(c, x, y)
+
+# From one width to another.
+rule trunc(x) when small and width(x) > 64 and scalar(x)   => trim(LO(x), width)
+rule trunc(x) when scalar and scalar(x)                    => trim(x, width)
+rule zext(x) when scalar and width > 64 and width(x) <= 64 => ZEXT:I128(x, 64)
+rule zext(x) when scalar and scalar(x)                     => x
+rule sext(x) when scalar and width > 64 and width(x) <= 64 => trim(SEXT:I128(extended(x, width(x)), 64), width)
+rule sext(x) when scalar and scalar(x)                     => trim(extended(x, width(x)), width)
+rule [o in ptrtoint, ptrtoaddr, inttoptr] : o(x) when scalar and width < width(x) => trunc:out(x)
+rule [o in ptrtoint, ptrtoaddr, inttoptr] : o(x) when scalar                      => zext:out(x)
+# Every value here has bits of its own, and is made once.
+rule freeze(x)                                             => x as out
+
+# Where one word is not enough.
+given truncated(x: value, t: type): value in rustc.wide
+given widened(x: value, t: type, sign: test): value in rustc.wide
+given shifted(x: value, n: value, how: number): value in rustc.wide
+given summed(x: value, y: value, less: number): value in rustc.wide
+given multiplied(x: value, y: value): value in rustc.wide
+given below(x: value, y: value, signed: test): word in rustc.wide
+given differing(x: value, y: value): word in rustc.wide
+rule trunc(x) when wide(x)                                 => truncated(x, out)
+rule zext(x) when wide                                     => widened(x, out, 0 == 1)
+rule sext(x) when wide                                     => widened(x, out, 0 == 0)
+rule shl(x, n) when wide                                   => shifted(x, n, 0)
+rule lshr(x, n) when wide                                  => shifted(x, n, 1)
+rule ashr(x, n) when wide                                  => shifted(x, n, 2)
+rule add(x, y) when wide                                   => summed(x, y, 0)
+rule sub(x, y) when wide                                   => summed(x, y, 1)
+rule mul(x, y) when wide                                   => multiplied(x, y)
+rule icmp(x, y) when wide(x) and predicate == eq           => ICMP(differing(x, y), 0, 0)
+rule icmp(x, y) when wide(x) and predicate == ne           => ICMP(differing(x, y), 0, 1)
+rule icmp(x, y) when wide(x) and (predicate == ult or predicate == slt) => below(x, y, predicate == slt)
+rule icmp(x, y) when wide(x) and (predicate == ugt or predicate == sgt) => below(y, x, predicate == sgt)
+rule icmp(x, y) when wide(x)                               => XOR(below(y, x, signed-order(predicate)), 1)
+
+# Bits counted, turned round and moved past the end, in terms of two halves.
+form low-half(x: value, h: number): value                         => trunc:int(h)(x)
+form high-half(x: value, h: number): value                        => trunc:int(width(x) - h)(lshr(x, h))
+rule ctpop(x) when wide => h = power-above(width) / 2 ; add(zext:out(ctpop(low-half(x, h))), zext:out(ctpop(high-half(x, h))))
+rule ctlz(x, _) when wide => h = power-above(width) / 2 ; top = high-half(x, h) ;
+  select(icmp(top, 0, eq), add(zext:out(ctlz(low-half(x, h), 0)), width - h), zext:out(ctlz(top, 0)))
+rule cttz(x, _) when wide => h = power-above(width) / 2 ; low = low-half(x, h) ;
+  select(icmp(low, 0, eq), add(zext:out(cttz(high-half(x, h), 0)), h), zext:out(cttz(low, 0)))
+rule [o in bswap, bitreverse] : o(x) when wide and power(width) =>
+  h = width / 2 ; or(zext:out(o(high-half(x, h))), shl(zext:out(o(low-half(x, h))), h))
+rule [o in bswap, bitreverse] : o(x) when wide =>
+  all = power-above(width) ; trunc:out(lshr(o(zext:int(all)(x)), all - width))
+rule fshl(x, y, n) when wide and power(width) =>
+  m = and(n, width - 1) ; or(shl(x, m), lshr(lshr(y, 1), sub((width - 1) as out, m)))
+rule fshr(x, y, n) when wide and power(width) =>
+  m = and(n, width - 1) ; or(shl(shl(x, 1), sub((width - 1) as out, m)), lshr(y, m))
+
+# The lesser and greater, and the size without the sign.
+rule abs(x, _) when not real and not vector                => select(icmp(x, 0, slt), sub(0, x), x)
+rule [o P in smax sgt, smin slt, umax ugt, umin ult] : o(x, y) when not vector => select(icmp(x, y, P), x, y)
+rule [o P Q in scmp sgt slt, ucmp ugt ult] : o(x, y) when not vector => sub(zext:out(icmp(x, y, P)), zext:out(icmp(x, y, Q)))
+
+# Bits counted and put in another order. CIR's do it within 8, 16, 32 or 64; what
+# is between has zeros above it, or is moved down from the top.
+form native(w: number): test                               => w == 8 or w == 16 or w == 32 or w == 64
+rule [o O in ctlz CLZ, cttz CTZ] : o(x, _) when small and native(width) => O(x, width)
+rule ctlz(x, _) when small                                 => SUB(CLZ(x, 64), 64 - width)
+rule cttz(x, _) when small                                 => CTZ(OR(x, 1 << width), 64)
+rule ctpop(x) when small                                   => POPCNT(x, 64)
+rule [o O in bswap BSWAP, bitreverse BITREV] : o(x) when small and native(width) => O(x, width)
+rule [o O in bswap BSWAP, bitreverse BITREV] : o(x) when small   => LSHR(O(x, 64), 64 - width)
+rule ctlz(x, _) when scalar => ZEXT:I128(SUB(SELECT(HI(x), CLZ(HI(x), 64), ADD(CLZ(LO(x), 64), 64)), 128 - width), 64)
+rule cttz(x, _) when scalar and width == 128 => ZEXT:I128(SELECT(LO(x), CTZ(LO(x), 64), ADD(CTZ(HI(x), 64), 64)), 64)
+rule cttz(x, _) when scalar => ZEXT:I128(SELECT(LO(x), CTZ(LO(x), 64), ADD(CTZ(OR(HI(x), 1 << (width - 64)), 64), 64)), 64)
+rule ctpop(x) when scalar   => ZEXT:I128(ADD(POPCNT(LO(x), 64), POPCNT(HI(x), 64)), 64)
+rule [o O in bswap BSWAP, bitreverse BITREV] : o(x) when scalar and width == 128 => PAIR(O(HI(x), 64), O(LO(x), 64))
+rule [o O in bswap BSWAP, bitreverse BITREV] : o(x) when scalar => LSHR(PAIR(O(HI(x), 64), O(LO(x), 64)), 128 - width)
+
+# The top or the bottom of two values end to end, shifted: one of them twice is a
+# rotation. The shift the other way is in two steps, as it can be all of a word.
+rule [o O in fshl ROTL, fshr ROTR] : o(x, x, n) when small and native(width) => O(x, modulo(n, width), width)
+rule fshl(x, y, n) when scalar => m = modulo(count(n, width), width) ;
+  trim(OR(SHL(x, m), LSHR(LSHR(y, 1), SUB(width - 1, m))), width)
+rule fshr(x, y, n) when scalar => m = modulo(count(n, width), width) ;
+  trim(OR(SHL(SHL(x, 1), SUB(width - 1, m)), LSHR(y, m)), width)
+
+# A result and whether it fits. 33 to 63 bits multiplied may not fit a word either.
+rule [o O V in uadd-overflow ADD ADDO, usub-overflow SUB SUBO] : o(x, y) when small(x) =>
+  {trim(O(x, y), width(x)), V(x, y, width(x), 0)}
+rule [o O V in sadd-overflow ADD ADDO, ssub-overflow SUB SUBO] : o(x, y) when small(x) =>
+  a = extended(x, width(x)) ; b = extended(y, width(x)) ; {trim(O(a, b), width(x)), V(a, b, width(x), 1)}
+rule umul-overflow(x, y) when small(x) and (width(x) <= 32 or width(x) == 64) => {trim(MUL(x, y), width(x)), MULO(x, y, width(x), 0)}
+rule smul-overflow(x, y) when small(x) and (width(x) <= 32 or width(x) == 64) =>
+  a = extended(x, width(x)) ; b = extended(y, width(x)) ; {trim(MUL(a, b), width(x)), MULO(a, b, width(x), 1)}
+rule umul-overflow(x, y) when small(x) => p = MUL(x, y) ; r = trim(p, width(x)) ; {r, OR(MULO(x, y, 64, 0), ICMP(r, p, 1))}
+rule smul-overflow(x, y) when small(x) =>
+  a = extended(x, width(x)) ; b = extended(y, width(x)) ; p = MUL(a, b) ;
+  {trim(p, width(x)), OR(MULO(a, b, 64, 1), ICMP(extended(p, width(x)), p, 1))}
+
+# Of two words: a carry shows in the sum, and a sign in the two that made it.
+form sum-changed(x, y, r) => AND(XOR(negative(x), negative(r)), XOR(XOR(negative(x), negative(y)), 1))
+form difference-changed(x, y, r) => AND(XOR(negative(x), negative(r)), XOR(negative(x), negative(y)))
+rule uadd-overflow(x, y) when scalar(x) and width(x) == 128 => r = ADD(x, y) ; {r, ICMP(r, x, 6)}
+rule usub-overflow(x, y) when scalar(x)                     => {trim(SUB(x, y), width(x)), ICMP(x, y, 6)}
+rule sadd-overflow(x, y) when scalar(x) and width(x) == 128 => r = ADD(x, y) ; {r, sum-changed(x, y, r)}
+rule ssub-overflow(x, y) when scalar(x) and width(x) == 128 => r = SUB(x, y) ; {r, difference-changed(x, y, r)}
+rule uadd-overflow(x, y) when scalar(x) => r = ADD(x, y) ; t = trim(r, width(x)) ; {t, ICMP(t, r, 1)}
+rule [o O in sadd-overflow ADD, ssub-overflow SUB] : o(x, y) when scalar(x) =>
+  r = O(extended(x, width(x)), extended(y, width(x))) ; {trim(r, width(x)), ICMP(extended(r, width(x)), r, 1)}
+# The whole product does not fit if a term above bit 127 is not zero, or a carry
+# leaves the middle word.
+given checked(t: type): type
+given field-word(x: value, k: number): word
+form cross(x, y): value =>
+  low = MUL(LO(x), LO(y)) ; high = UMULH(LO(x), LO(y)) ;
+  one = ADD(high, MUL(LO(x), HI(y))) ; two = ADD(one, MUL(HI(x), LO(y))) ;
+  far = AND(ICMP(HI(x), 0, 1), ICMP(HI(y), 0, 1)) ;
+  above = ICMP(OR(UMULH(LO(x), HI(y)), UMULH(HI(x), LO(y))), 0, 1) ;
+  carry = OR(ICMP(one, high, 6), ICMP(two, one, 6)) ;
+  {PAIR(low, two), OR(OR(far, above), carry)} as checked(int(128))
+form size(x) => SELECT(negative(x), NEG(x), x)
+rule umul-overflow(x, y) when scalar(x) and width(x) == 128 => cross(x, y) as out
+# As sizes, which are one more for what is below zero.
+rule smul-overflow(x, y) when scalar(x) and width(x) == 128 =>
+  minus = XOR(negative(x), negative(y)) ; p = cross(size(x), size(y)) ; r = field-word(p, 0) ;
+  {SELECT(minus, NEG(r), r), OR(field-word(p, 1), ICMP(r, SELECT(minus, least(128), greatest(128)), 8))}
+
+# The nearest that fits, in place of what does not.
+rule uadd-sat(x, y) when small => SELECT(ADDO(x, y, width, 0), ones(width), trim(ADD(x, y), width))
+rule usub-sat(x, y) when small => SELECT(SUBO(x, y, width, 0), 0, SUB(x, y))
+rule [o O V in sadd-sat ADD ADDO, ssub-sat SUB SUBO] : o(x, y) when small =>
+  a = extended(x, width) ; b = extended(y, width) ;
+  SELECT(V(a, b, width, 1), SELECT(ICMP(a, 0, 2), least(width), greatest(width)), trim(O(a, b), width))
+rule uadd-sat(x, y) when scalar => p = uadd-overflow:checked(out)(x, y) ; select(extractvalue:truth(out)(p, 1), -1, extractvalue:out(p, 0))
+rule usub-sat(x, y) when scalar => select(icmp(x, y, ult), 0, sub(x, y))
+rule [o P in sadd-sat sadd-overflow, ssub-sat ssub-overflow] : o(x, y) when scalar =>
+  p = P:checked(out)(x, y) ;
+  SELECT(extractvalue:truth(out)(p, 1), SELECT(negative(x), least(width), greatest(width)), extractvalue:out(p, 0))
+rule ushl-sat(x, n) when not vector => r = shl(x, n) ; select(icmp(lshr(r, n), x, eq), r, -1)
+rule sshl-sat(x, n) when not vector =>
+  r = shl(x, n) ; select(icmp(ashr(r, n), x, eq), r, xor(ashr(x, width - 1), sub(lshr(-1 as out, 1), 0)))
+
+rule [o in expect] : o(x, _)          => x as out
+rule expect-probability(x, _, _)      => x as out
+rule arithmetic-fence(x)              => x as out
+rule [o in assume, lifetime-start, lifetime-end, noalias-scope, va-end] : o(_) => nothing
+rule [o in sideeffect, donothing] : o() => nothing

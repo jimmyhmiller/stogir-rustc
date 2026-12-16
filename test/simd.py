@@ -140,6 +140,10 @@ def functions(half):
             args = [a.split(":") for a in args.replace("\n", " ").split(",") if a.strip()]
             # (The names std::arch has for a polynomial's bits are its own.)
             types = [re.sub(r"\bp(\d+)\b", r"u\1", t.strip()) for t in [*(t for _, t in args), result or ""]]
+            # LLVM cannot select what these are in LLVM's IR, so stock does not build.
+            if re.match(r"vcvth_n_f16_[su]\d", name):
+                skipped[name] = "a feature LLVM has no instruction for"
+                continue
             if not half and ("f16" in name or any("float16" in t or t == "f16" or t.endswith(" f16") for t in types)):
                 continue
             choices = [[]]

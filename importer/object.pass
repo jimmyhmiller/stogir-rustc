@@ -1,0 +1,127 @@
+# A Mach-O object file, as the assembler makes one: its sections, its symbols, and
+# where its bytes hold what the linker puts there.
+
+library
+
+use "rustc.assembler" as bytes;
+
+record Part {
+  segment: String;
+  name: String;
+  flags: i64;
+  align: i64;     # in bytes
+  address: i64;   # where the file says it is, which symbols' places count from
+  size: i64;
+  at: i64;        # its contents in the file, unless it has none
+}
+record Symbol {
+  name: String;
+  part: i64;      # which section it is in; -1: defined elsewhere; -2: a number, or room the linker finds
+  at: i64;        # from the start of that
+  outside: bool;  # known to other files
+  weak: bool;
+  hidden: bool;
+  kept: bool;     # by the linker, though nothing refers to it
+}
+# How a word holds what it names, by the file format's own numbers.
+const FIX-ADDRESS = 0;
+const FIX-DIFFERENCE = 1;
+const FIX-BRANCH = 2;
+const FIX-PAGE = 3;
+const FIX-OFFSET = 4;
+const FIX-TABLE-PAGE = 5;
+const FIX-TABLE-OFFSET = 6;
+const FIX-TABLE = 7;
+const FIX-THREAD-PAGE = 8;
+const FIX-THREAD-OFFSET = 9;
+const FIX-PLUS = 10;
+record Fix {
+  part: i64;
+  at: i64;
+  kind: i64;
+  symbol: i64;    # or the section, if `of-part`
+  of-part: bool;
+  size: i64;      # in bytes
+  plus: i64;
+}
+record Object {
+  file: list[u8];
+  parts: list[Part];
+  symbols: list[Symbol];
+  fixes: list[Fix];
+}
+construct Object as object();
+release Object as free-lists!(o);
+
+const MAGIC = 0xfeedfacf;
+const COMMAND-PARTS = 0x19;
+const COMMAND-SYMBOLS = 2;
+const OUTSIDE = 1;
+const HIDDEN = 0x10;
+const NOT-DEFINED = 0;
+const TYPE = 0x0E;
+const IN-PART = 0x0E;
+const KEPT = 0x20;
+const WEAK = 0x80;
+const NO-CONTENTS = 1;
+
+fn contents(o: ref[Object], p: ref[Part]) -> ref[u8] = element(address(o, file), p.at);
+fn empty?(p: ref[Part]) -> bool = (p.flags & 255) == NO-CONTENTS;
+
+fn read!(o: ref[Object]) -> void {
+  bind { b = element(address(o, file), 0); var at = 32; } {
+    unless(bytes::at-word(b, 0) == MAGIC) { panic("the assembler made no Mach-O object"); };
+    for _c in range(0, bytes::at-word(b, 16)) {
+      bind { kind = bytes::at-word(b, at); } {
+        when(kind == COMMAND-PARTS) { for k in range(0, bytes::at-word(b, at + 64)) { read-part!(o, b, at + 72 + 80 * k, k); }; };
+        when(kind == COMMAND-SYMBOLS) { read-symbols!(o, b, bytes::at-word(b, at + 8), bytes::at-word(b, at + 12), bytes::at-word(b, at + 16)); };
+      };
+      set at = at + bytes::at-word(b, at + 4);
+    };
+    # A symbol's place is told by address, and the sections may come after.
+    for k in range(0, len(o.symbols)) {
+      bind { y = element(address(o, symbols), k); } { when(y.part >= 0) { set y.at = y.at - element(address(o, parts), y.part).address; }; };
+    };
+  };
+}
+fn read-part!(o: ref[Object], b: ref[u8], at: i64, k: i64) -> void {
+  push!(address(o, parts), make Part {
+    segment = bytes::text-at(b, at + 16, 16); name = bytes::text-at(b, at, 16); flags = bytes::at-word(b, at + 64); align = 1 << bytes::at-word(b, at + 52);
+    address = bytes::at-long(b, at + 32); size = bytes::at-long(b, at + 40); at = bytes::at-word(b, at + 48); });
+  bind { var plus = 0; } {
+    for r in range(0, bytes::at-word(b, at + 60)) {
+      bind { where = bytes::at-word(b, at + 56) + 8 * r; } {
+        bind { word = bytes::at-word(b, where + 4); } {
+          if((word >> 28) == FIX-PLUS, set plus = signed-24(word & 0xFFFFFF), do {
+            push!(address(o, fixes), make Fix {
+              part = k; at = bytes::at-word(b, where); kind = word >> 28; symbol = if(((word >> 27) & 1) == 1, word & 0xFFFFFF, (word & 0xFFFFFF) - 1);
+              of-part = ((word >> 27) & 1) == 0; size = 1 << ((word >> 25) & 3); plus = plus; });
+            set plus = 0;
+          });
+        };
+      };
+    };
+  };
+}
+fn signed-24(x: i64) -> i64 = if(x >= 0x800000, x - 0x1000000, x);
+fn read-symbols!(o: ref[Object], b: ref[u8], at: i64, count: i64, names: i64) -> void {
+  for k in range(0, count) {
+    bind { where = at + 16 * k; } {
+      bind { kind = bytes::at-byte(b, where + 4); more = bytes::at-byte(b, where + 6); } {
+        push!(address(o, symbols), make Symbol {
+          name = bytes::text-at(b, names + bytes::at-word(b, where), 1 << 30);
+          part = choose {
+            (kind & TYPE) == IN-PART => bytes::at-byte(b, where + 5) - 1;
+            (kind & TYPE) == NOT-DEFINED and bytes::at-long(b, where + 8) == 0 => 0 - 1;
+            else => 0 - 2;
+          }; at = bytes::at-long(b, where + 8);
+          outside = (kind & OUTSIDE) != 0; weak = (more & WEAK) != 0; hidden = (kind & HIDDEN) != 0; kept = (more & KEPT) != 0; });
+      };
+    };
+  };
+}
+fn release!(o: mut[Object]) -> void {
+  for p in o.parts { bytes::forget(p.segment); bytes::forget(p.name); };
+  for y in o.symbols { bytes::forget(y.name); };
+  free-lists!(borrow(o));
+}

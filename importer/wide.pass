@@ -1,0 +1,191 @@
+# Integers that take several words of 64 bits, the low first, and what it takes
+# more than one word to say of a value.
+
+library
+
+use "native.cir-ops" as cop;
+use "rustc.held" as held;
+
+fn op(s: ref[held::State], code: i64, a: u32, b: u32) -> u32 = held::emit(s, code, cop::T-I64, a, b, held::NO-WORD, 0, 0);
+fn icmp(s: ref[held::State], p: i64, a: u32, b: u32) -> u32 = held::emit(s, cop::OP-ICMP, cop::T-I64, a, b, held::NO-WORD, p, 0);
+fn select(s: ref[held::State], c: u32, a: u32, b: u32) -> u32 = held::emit(s, cop::OP-SELECT, cop::T-I64, c, a, b, 0, 0);
+fn extended(s: ref[held::State], a: u32, w: i64) -> u32 = if(w >= 64, a, held::emit(s, cop::OP-SEXT, cop::T-I64, a, held::NO-WORD, held::NO-WORD, w, 0));
+fn trimmed(s: ref[held::State], a: u32, w: i64) -> u32 = if(w >= 64, a, held::emit(s, cop::OP-ZEXT, cop::T-I64, a, held::NO-WORD, held::NO-WORD, w, 0));
+fn number(s: ref[held::State], n: i64) -> u32 = held::number-word(s, n);
+
+fn limbs(s: ref[held::State], t: u32) -> i64 = (held::width(s, t) + 63) / 64;
+# The bits of the last word of 64 that the type has.
+fn top(s: ref[held::State], t: u32) -> i64 = held::width(s, t) - 64 * (limbs(s, t) - 1);
+
+# The words of 64 bits of an integer of any width, and the integer of them.
+fn apart!(s: ref[held::State], x: held::Held, out: mut[list[u32]]) -> void {
+  bind { w = held::width(s, x.type); } {
+    choose {
+      w > 64 and w <= 128 => do {
+        push!(borrow(out), held::emit(s, cop::OP-LO, cop::T-I64, held::word(s, x), held::NO-WORD, held::NO-WORD, 0, 0));
+        push!(borrow(out), held::emit(s, cop::OP-HI, cop::T-I64, held::word(s, x), held::NO-WORD, held::NO-WORD, 0, 0));
+      };
+      else => for k in range(0, held::words(s, x.type)) { push!(borrow(out), held::word-at(s, x, k)); };
+    };
+  };
+}
+fn together(s: ref[held::State], t: u32, from: mut[list[u32]]) -> held::Held {
+  bind { w = held::width(s, t); n = limbs(s, t); } {
+    put(borrow(from), n - 1, trimmed(s, from[n - 1], top(s, t)));
+    if(w > 64 and w <= 128,
+       held::one(s, t, held::emit(s, cop::OP-PAIR, cop::T-I128, from[0], from[1], held::NO-WORD, 0, 0)),
+       held::gather(s, t, span-of(from)));
+  };
+}
+
+# The low bits of `x`, as a narrower type.
+fn truncated(s: ref[held::State], x: held::Held, t: u32) -> held::Held {
+  bind { var a = list[u32]; n = limbs(s, t); } {
+    apart!(s, x, borrow(a));
+    for k in range(n, limbs(s, x.type)) { pop!(borrow(a)); };
+    bind { y = together(s, t, borrow(a)); } { free!(borrow(a)); y; };
+  };
+}
+# `x` as a wider type, with copies of its sign above it or zeros.
+fn widened(s: ref[held::State], x: held::Held, t: u32, signed: bool) -> held::Held {
+  bind { var a = list[u32]; n = limbs(s, x.type); } {
+    apart!(s, x, borrow(a));
+    when(signed) { put(borrow(a), n - 1, extended(s, a[n - 1], top(s, x.type))); };
+    bind { fill = if(signed, op(s, cop::OP-ASHR, a[n - 1], number(s, 63)), number(s, 0)); } {
+      for k in range(n, limbs(s, t)) { push!(borrow(a), fill); };
+    };
+    bind { y = together(s, t, borrow(a)); } { free!(borrow(a)); y; };
+  };
+}
+
+# `x` moved by `n` bits: 0 up, 1 down with zeros coming in, 2 with the sign. Each
+# step moves by a power of two words or not, as a bit of `n` says, and the last by
+# what is left within a word.
+fn shifted(s: ref[held::State], x: held::Held, by: held::Held, how: i64) -> held::Held {
+  bind { var a = list[u32]; var c = list[u32]; n = limbs(s, x.type); } {
+    apart!(s, x, borrow(a));
+    apart!(s, by, borrow(c));
+    bind { count = c[0]; } {
+      when(how == 2) { put(borrow(a), n - 1, extended(s, a[n - 1], top(s, x.type))); };
+      bind { fill = if(how == 2, op(s, cop::OP-ASHR, a[n - 1], number(s, 63)), number(s, 0)); var step = 1; } {
+        while(step < n) {
+          bind { moves = op(s, cop::OP-AND, count, number(s, step * 64)); } {
+            for i in range(0, n) {
+              bind { k = if(how == 0, n - 1 - i, i); from = if(how == 0, k - step, k + step); } {
+                put(borrow(a), k, select(s, moves, if(from >= 0 and from < n, a[from], fill), a[k]));
+              };
+            };
+          };
+          set step = step * 2;
+        };
+        bind { rest = op(s, cop::OP-AND, count, number(s, 63)); back = op(s, cop::OP-SUB, number(s, 63), op(s, cop::OP-AND, count, number(s, 63))); } {
+          for i in range(0, n) {
+            bind { k = if(how == 0, n - 1 - i, i); } {
+              bind { next = if(how == 0, if(k > 0, a[k - 1], fill), if(k + 1 < n, a[k + 1], fill)); } {
+                put(borrow(a), k, if(how == 0,
+                  op(s, cop::OP-OR, op(s, cop::OP-SHL, a[k], rest), op(s, cop::OP-LSHR, op(s, cop::OP-LSHR, next, number(s, 1)), back)),
+                  op(s, cop::OP-OR, op(s, cop::OP-LSHR, a[k], rest), op(s, cop::OP-SHL, op(s, cop::OP-SHL, next, number(s, 1)), back))));
+              };
+            };
+          };
+        };
+      };
+    };
+    bind { y = together(s, x.type, borrow(a)); } { free!(borrow(a)); free!(borrow(c)); y; };
+  };
+}
+
+# The sum of two, or with `less` what the second leaves of the first.
+fn summed(s: ref[held::State], x: held::Held, y: held::Held, less: i64) -> held::Held {
+  bind { var a = list[u32]; var b = list[u32]; var carry = number(s, 0); } {
+    apart!(s, x, borrow(a));
+    apart!(s, y, borrow(b));
+    for k in range(0, limbs(s, x.type)) {
+      bind { code = if(less != 0, cop::OP-SUB, cop::OP-ADD); first = op(s, if(less != 0, cop::OP-SUB, cop::OP-ADD), a[k], b[k]); } {
+        bind { second = op(s, code, first, carry); } {
+          set carry = op(s, cop::OP-OR, if(less != 0, icmp(s, 6, a[k], b[k]), icmp(s, 6, first, a[k])),
+                         if(less != 0, icmp(s, 6, first, carry), icmp(s, 6, second, first)));
+          put(borrow(a), k, second);
+        };
+      };
+    };
+    bind { r = together(s, x.type, borrow(a)); } { free!(borrow(a)); free!(borrow(b)); r; };
+  };
+}
+
+# The product of two, a row for each word of the first: each product of two words is
+# two words long, and what it and the carry before it add to a word may carry twice.
+fn multiplied(s: ref[held::State], x: held::Held, y: held::Held) -> held::Held {
+  bind { var a = list[u32]; var b = list[u32]; var r = list[u32]; n = limbs(s, x.type); } {
+    apart!(s, x, borrow(a));
+    apart!(s, y, borrow(b));
+    for k in range(0, n) { push!(borrow(r), number(s, 0)); };
+    for i in range(0, n) {
+      bind { var carry = number(s, 0); } {
+        for j in range(0, n - i) {
+          bind { p = op(s, cop::OP-MUL, a[i], b[j]); old = r[i + j]; } {
+            bind { one = op(s, cop::OP-ADD, p, old); } {
+              bind { two = op(s, cop::OP-ADD, one, carry); } {
+                when(i + j + 1 < n) {
+                  set carry = op(s, cop::OP-ADD, op(s, cop::OP-UMULH, a[i], b[j]),
+                                 op(s, cop::OP-ADD, icmp(s, 6, one, p), icmp(s, 6, two, one)));
+                };
+                put(borrow(r), i + j, two);
+              };
+            };
+          };
+        };
+      };
+    };
+    bind { z = together(s, x.type, borrow(r)); } { free!(borrow(a)); free!(borrow(b)); free!(borrow(r)); z; };
+  };
+}
+
+# Zero if two are the same.
+fn differing(s: ref[held::State], x: held::Held, y: held::Held) -> u32 {
+  bind { var a = list[u32]; var b = list[u32]; } {
+    apart!(s, x, borrow(a));
+    apart!(s, y, borrow(b));
+    bind { var r = op(s, cop::OP-XOR, a[0], b[0]); } {
+      for k in range(1, len(a)) { set r = op(s, cop::OP-OR, r, op(s, cop::OP-XOR, a[k], b[k])); };
+      free!(borrow(a)); free!(borrow(b));
+      r;
+    };
+  };
+}
+# Whether `x` is below `y`: what the highest words that differ say.
+fn below(s: ref[held::State], x: held::Held, y: held::Held, signed: bool) -> u32 {
+  bind { var a = list[u32]; var b = list[u32]; n = limbs(s, x.type); } {
+    apart!(s, x, borrow(a));
+    apart!(s, y, borrow(b));
+    bind { var r = number(s, 0); } {
+      for k in range(0, n) {
+        bind { last = k == n - 1 and signed; } {
+          bind { u = if(last, extended(s, a[k], top(s, x.type)), a[k]); v = if(last, extended(s, b[k], top(s, x.type)), b[k]); } {
+            set r = select(s, icmp(s, 0, u, v), r, icmp(s, if(last, 2, 6), u, v));
+          };
+        };
+      };
+      free!(borrow(a)); free!(borrow(b));
+      r;
+    };
+  };
+}
+
+# `code` done to each word alone, and the choice of each word by `c`.
+fn wordwise(s: ref[held::State], code: i64, x: held::Held, y: held::Held) -> held::Held {
+  bind { var all = list[u32]; } {
+    for k in range(0, held::words(s, x.type)) { push!(borrow(all), op(s, code, held::word-at(s, x, k), held::word-at(s, y, k))); };
+    bind { r = held::gather(s, x.type, span-of(all)); } { free!(borrow(all)); r; };
+  };
+}
+fn chosen(s: ref[held::State], c: u32, x: held::Held, y: held::Held) -> held::Held {
+  bind { var all = list[u32]; } {
+    for k in range(0, held::words(s, x.type)) {
+      bind { a = held::word-at(s, x, k); b = held::word-at(s, y, k); } {
+        push!(borrow(all), if(a == b, a, held::emit(s, cop::OP-SELECT, held::word-type(s, x.type, k), c, a, b, 0, 0)));
+      };
+    };
+    bind { r = held::gather(s, x.type, span-of(all)); } { free!(borrow(all)); r; };
+  };
+}

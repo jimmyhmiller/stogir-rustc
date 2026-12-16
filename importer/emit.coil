@@ -1,0 +1,134 @@
+;;; What rustc calls: one of its modules as an object file, or word that it is
+;;; left to LLVM. Everything here is files, the environment and a log; what a
+;;; module is in CIR is said in the .translate and .pass files.
+(module rustc.emit)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.fs" :as fs)
+(import "coil.libc" :as libc)
+(import "coil.os" :as os)
+(import "coil.primitive" :as primitive)
+(import "coil.string" :as str)
+(import "coil.time" :use [Instant Duration])
+(import "rustc.bridge" :as to)
+(import "rustc.held" :as held)
+(import "rustc.llvm" :as llvm)
+(import "rustc.module" :as module)
+(cimport "llvm-c/TargetMachine.h" :use [LLVMOpaqueTargetMachine LLVMGetTargetMachineCPU LLVMGetTargetMachineFeatureString])
+(cimport "llvm-c/Analysis.h" :use [LLVMVerifyModule LLVMReturnStatusAction])
+
+(const EMITTED (: 1 i32))
+(const DECLINED (: 0 i32))
+(const FAILED (: -1 i32))
+
+(defn set? [(name (ptr i8))] (-> bool) (!= (libc/getenv name) (cast (ptr i8) 0)))
+(defn setting [(name (ptr i8))] (-> String)
+  (let [p (libc/getenv name)] (if (= p (cast (ptr i8) 0)) "" (str/from-cstr p))))
+
+;;; Append `text` to the file `path` by one write, as several workers do.
+(defn append! [(path String) (text String)] (-> bool)
+  (let [name (llvm/kept-name path)
+        fd (libc/open name (cast i32 (| fs/O_WRONLY fs/O_APPEND fs/O_CREAT)) (: 0o644 u16))]
+    (defer (llvm/forget name))
+    (if (< fd 0)
+        (do (complain path) false)
+        (let [bytes (cast (slice u8) text)
+              wrote (libc/write fd (cast (ptr i8) (data bytes)) (len text))]
+          (libc/close fd)
+          (if (= wrote (len text)) true (do (complain path) false))))))
+(defn complain [(path String)] (-> void)
+  (eprintln "{}: {}" path (os/errno-message (os/errno))))
+(defn one-line [(text String)] (-> String)
+  (let [(mut out) (str/StringBuilder::new (malloc-allocator))]
+    (for i (range 0 (len text))
+      (let [c (byte-at text i)]
+        (push! (mut out) (if (or (= c #\newline) (= c #\return) (= c #\tab)) #\space c))))
+    (finish! (mut out))))
+
+;;; Put the object beside its place and then there, so that nobody sees half.
+(defn publish! [(path String) (bytes (ptr u8)) (n i64)] (-> bool)
+  (let [beside (str/format (malloc-allocator) "{}.stogir.{}" path (cast i64 (primitive/cast u64 bytes)))]
+    (defer (String::free! (malloc-allocator) beside))
+    (match (fs/write-file-bytes (malloc-allocator) beside (slice::new bytes n))
+      (Ok [_] (match (fs/rename (malloc-allocator) beside path)
+                (Ok [_] true)
+                (Err [_] (do (complain path) false))))
+      (Err [_] (do (complain beside) false)))))
+
+(defn instructions [(m (ptr llvm/LLVMOpaqueModule))] (-> i64)
+  (let [(mut n) 0 (mut f) (llvm/LLVMGetFirstFunction m)]
+    (while (not (llvm/nothing? f))
+      (let [(mut b) (llvm/LLVMGetFirstBasicBlock f)]
+        (while (not (llvm/no-block? b))
+          (let [(mut i) (llvm/LLVMGetFirstInstruction b)]
+            (while (not (llvm/nothing? i)) (set! n (+ n 1)) (set! i (llvm/LLVMGetNextInstruction i))))
+          (set! b (llvm/LLVMGetNextBasicBlock b))))
+      (set! f (llvm/LLVMGetNextFunction f)))
+    n))
+;;; A line of SG_LOG: what was done with a module, how long it took, and why.
+(defn record! [(what String) (path String) (ms f64) (bytes i64) (m (ptr llvm/LLVMOpaqueModule)) (level String) (why String)] (-> bool)
+  (let [log (setting c"SG_LOG")]
+    (or (= (len log) 0)
+        (let [reason (one-line why)
+              line (str/format (malloc-allocator) "{}\t{}\t{:.3}\t{}\t{}\t{}\t{}\n" what path ms bytes (instructions m) level reason)
+              ok (append! log line)]
+          (String::free! (malloc-allocator) reason)
+          (String::free! (malloc-allocator) line)
+          ok))))
+;;; All that a declined module has no translation for, where SG_SURVEY says.
+(defn survey! [(path String) (s (ptr held/State))] (-> bool)
+  (let [log (setting c"SG_SURVEY")]
+    (or (= (len log) 0)
+        (let [(mut text) (str/StringBuilder::new (malloc-allocator))]
+          (for fault (.faults s) (str/format! (mut text) "{}\t{}\n" path (one-line fault)))
+          (let [ok (append! log (as-str text))] (free! (mut text)) ok)))))
+
+(defn declined! [(path String) (m (ptr llvm/LLVMOpaqueModule)) (level String) (ms f64) (why String)] (-> i32)
+  (let [strict (set? c"SG_ONLY")]
+    (when (or strict (set? c"SG_REPORT")) (eprintln "Stogir declined {}: {}" path why))
+    (let [logged (record! (if strict "rejected" "llvm") path ms 0 m level why)]
+      (if (or strict (not logged)) FAILED DECLINED))))
+
+(defn millis [(from Instant)] (-> f64) (* 1000.0 (Duration::as-secs-f64 (Instant::elapsed from))))
+
+;;; The module as an object file at `path`: 1 if it is there, 0 if LLVM is to
+;;; make it, for `unsupported` or what has no translation, and -1 if neither may.
+(defn emit [(m (ptr llvm/LLVMOpaqueModule)) (machine (ptr LLVMOpaqueTargetMachine)) (c-path (ptr i8)) (verify bool) (c-level (ptr i8)) (unsupported (ptr i8))] (-> i32)
+  (let [path (str/from-cstr c-path)
+        level (str/from-cstr c-level)
+        size (cond (= level "s") 1 (= level "z") 2 :else 0)
+        number (if (> size 0) 2 (- (cast i64 (byte-at level 0)) 48))]
+    (cond
+      (or (!= (len level) 1) (< number 0) (> number 3))
+        (do (eprintln "Unknown rustc optimization level {}" level) FAILED)
+      (and verify (not (valid? m path))) FAILED
+      (set? c"SG_FORCE_LLVM") (declined! path m level 0.0 "forced LLVM")
+      (!= unsupported (cast (ptr i8) 0)) (declined! path m level 0.0 (str/from-cstr unsupported))
+      (described? m) (declined! path m level 0.0 "debug information")
+      :else
+        (let [start (Instant::now)
+              unit (to/create (cast i32 number) (cast i32 size))
+              (mut s) (held/state unit number m)]
+          (defer (to/release unit))
+          (defer (held/release! (mut s)))
+          ; What assembly may use: what the compiler was told of the machine.
+          (set! (.cpu s) (llvm/taken (LLVMGetTargetMachineCPU machine)))
+          (set! (.features s) (llvm/taken (LLVMGetTargetMachineFeatureString machine)))
+          (module/import! (mut s))
+          (if (> (len (.faults s)) 0)
+              (if (survey! path (mut s)) (declined! path m level (millis start) (get (.faults s) 0)) FAILED)
+              (let [read (millis start)
+                    n (module/compile! (mut s))
+                    ms (millis start)]
+                (when (set? c"SG_REPORT")
+                  (eprintln "Stogir functions={} instructions={} import={:.3} gen={:.3} total={:.3}"
+                            (.functions s) (instructions m) read (- ms read) ms))
+                (if (and (publish! path (to/bytes unit) n) (record! "stogir" path ms n m level "")) EMITTED FAILED)))))))
+(defn described? [(m (ptr llvm/LLVMOpaqueModule))] (-> bool)
+  (!= (llvm/LLVMGetNamedMetadata m c"llvm.dbg.cu" (: 11 u64)) (cast (ptr llvm/LLVMOpaqueNamedMDNode) 0)))
+(defn valid? [(m (ptr llvm/LLVMOpaqueModule)) (path String)] (-> bool)
+  (let [(mut message) (cast (ptr i8) 0)
+        wrong (!= (LLVMVerifyModule m LLVMReturnStatusAction (mut message)) 0)]
+    (when wrong (eprintln "Invalid LLVM IR for {}: {}" path (str/from-cstr message)))
+    (llvm/LLVMDisposeMessage message)
+    (not wrong)))
+(export-c [emit :as "sg_rust_emit"])

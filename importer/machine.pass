@@ -1,0 +1,56 @@
+# Instructions that stand where the program has them, with their operands in the
+# registers they ask for.
+
+library
+
+use "native.cir-ops" as cop;
+use "rustc.bridge" as to;
+use "rustc.calls" as calls;
+use "rustc.held" as held;
+
+# One that has no operands, and may do anything to memory.
+fn instruction(s: ref[held::State], code: i64) -> void { bind { var none = list[u32]; made = placed(s, borrow(none), 0, code, 0 - 1, 0 - 1); } { free!(borrow(none)); }; }
+
+# Up to three instructions, -1 for none, with `given` in x0 and on, and `results`
+# words from there.
+fn placed(s: ref[held::State], given: mut[list[u32]], results: i64, a: i64, b: i64, c: i64) -> u32 {
+  bind { var at = list[u32]; var types = list[u8]; var from = list[u32]; var code = list[u8]; } {
+    for k in range(0, len(given)) { push!(borrow(at), as[u32](k)); };
+    for k in range(0, results) { push!(borrow(types), as[u8](cop::T-I64)); push!(borrow(from), as[u32](k)); };
+    code!(a, borrow(code)); code!(b, borrow(code)); code!(c, borrow(code));
+    bind { made = to::assembly(s.h, len(given), calls::first-of(borrow(given)), calls::first-of(borrow(at)), results,
+                               if(results == 0, zero[ref[u8]], element(borrow(types), 0)), calls::first-of(borrow(from)), typed[u64](0),
+                               element(borrow(code), 0), len(code)); } {
+      free!(borrow(at)); free!(borrow(types)); free!(borrow(from)); free!(borrow(code));
+      made;
+    };
+  };
+}
+fn code!(x: i64, out: mut[list[u8]]) -> void { when(x >= 0) { for k in range(0, 4) { push!(borrow(out), as[u8]((x >> (8 * k)) & 255)); }; }; }
+
+# Sixteen bytes at once: read by a load of two words, which is one read where its
+# address is a multiple of sixteen; written the same way; and exchanged if they are
+# what they were. A barrier before or after keeps the order that is asked.
+const DMB-ISH = 0xD5033BBF;
+fn pair-loaded(s: ref[held::State], p: u32, lacks: i64) -> u32 {
+  bind { var given = list[u32]; } {
+    push!(borrow(given), p);
+    bind { made = placed(s, borrow(given), 2, if((lacks & 4) == 0, DMB-ISH, 0 - 1), 0xA9400400, if((lacks & 1) == 0, DMB-ISH, 0 - 1)); } { free!(borrow(given)); paired(s, made); };
+  };
+}
+fn pair-stored(s: ref[held::State], p: u32, x: u32, lacks: i64) -> void {
+  bind { var given = list[u32]; } {
+    push!(borrow(given), p); push!(borrow(given), half(s, x, cop::OP-LO)); push!(borrow(given), half(s, x, cop::OP-HI));
+    bind { made = placed(s, borrow(given), 0, if((lacks & 2) == 0, DMB-ISH, 0 - 1), 0xA9000801, if((lacks & 4) == 0, DMB-ISH, 0 - 1)); } { free!(borrow(given)); };
+  };
+}
+fn pair-exchanged(s: ref[held::State], p: u32, was: u32, next: u32) -> u32 {
+  bind { var given = list[u32]; } {
+    push!(borrow(given), half(s, was, cop::OP-LO)); push!(borrow(given), half(s, was, cop::OP-HI));
+    push!(borrow(given), half(s, next, cop::OP-LO)); push!(borrow(given), half(s, next, cop::OP-HI)); push!(borrow(given), p);
+    bind { made = placed(s, borrow(given), 2, 0x4860FC82, 0 - 1, 0 - 1); } { free!(borrow(given)); paired(s, made); };
+  };
+}
+fn half(s: ref[held::State], x: u32, code: i64) -> u32 = held::emit(s, code, cop::T-I64, x, held::NO-WORD, held::NO-WORD, 0, 0);
+fn paired(s: ref[held::State], made: u32) -> u32 =
+  held::emit(s, cop::OP-PAIR, cop::T-I128, to::result(s.h, made, 0), to::result(s.h, made, 1), held::NO-WORD, 0, 0);

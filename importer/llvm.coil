@@ -1,0 +1,191 @@
+;;; LLVM's C interface, as far as the importer calls it: rustc's own LLVM
+;;; exports it. Names here are short for a value, a type and a block.
+(module rustc.llvm)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.primitive" :as primitive)
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.string" :as str)
+(cimport "llvm-c/Core.h" :use [
+  LLVMContextCreate LLVMCreateMemoryBufferWithContentsOfFile LLVMDisposeModule LLVMDisposeMessage
+  LLVMGetModuleContext LLVMGetTarget LLVMGetModuleInlineAsm
+  LLVMGetFirstFunction LLVMGetNextFunction LLVMGetFirstGlobal LLVMGetNextGlobal
+  LLVMGetFirstGlobalAlias LLVMGetNextGlobalAlias LLVMGetFirstGlobalIFunc LLVMAliasGetAliasee
+  LLVMGetNamedGlobal LLVMGetNamedFunction
+  LLVMIsDeclaration LLVMGetLinkage LLVMGetVisibility LLVMGetSection LLVMGetAlignment LLVMGetUnnamedAddress
+  LLVMGlobalGetValueType LLVMIsThreadLocal LLVMIsExternallyInitialized LLVMIsGlobalConstant LLVMGetInitializer
+  LLVMGetValueName2 LLVMGetValueKind LLVMTypeOf LLVMPrintValueToString LLVMPrintTypeToString
+  LLVMCountParams LLVMGetParam LLVMIsFunctionVarArg LLVMGetIntrinsicID
+  LLVMGetFirstBasicBlock LLVMGetNextBasicBlock LLVMGetBasicBlockTerminator
+  LLVMGetFirstInstruction LLVMGetNextInstruction LLVMGetInstructionOpcode
+  LLVMGetNumOperands LLVMGetOperand LLVMGetNumSuccessors LLVMGetSuccessor
+  LLVMGetICmpPredicate LLVMGetFCmpPredicate LLVMCountIncoming LLVMGetIncomingValue LLVMGetIncomingBlock
+  LLVMIsConditional LLVMGetCondition LLVMGetVolatile LLVMGetOrdering LLVMGetAllocatedType LLVMGetGEPSourceElementType
+  LLVMGetTypeKind LLVMGetIntTypeWidth LLVMCountStructElementTypes LLVMStructGetTypeAtIndex
+  LLVMGetArrayLength2 LLVMGetElementType LLVMGetVectorSize LLVMGetPointerAddressSpace
+  LLVMIsConstant LLVMIsNull LLVMIsUndef LLVMIsPoison LLVMConstIntGetZExtValue LLVMConstIntGetSExtValue
+  LLVMGetConstOpcode LLVMGetAggregateElement LLVMConstBitCast LLVMIntTypeInContext LLVMVectorType
+  LLVMVoidTypeKind LLVMHalfTypeKind LLVMFloatTypeKind LLVMDoubleTypeKind LLVMFP128TypeKind LLVMIntegerTypeKind
+  LLVMStructTypeKind LLVMArrayTypeKind LLVMPointerTypeKind LLVMVectorTypeKind
+  LLVMFunctionValueKind LLVMGlobalAliasValueKind LLVMGlobalVariableValueKind LLVMConstantExprValueKind
+  LLVMConstantIntValueKind LLVMConstantFPValueKind LLVMConstantPointerNullValueKind
+  LLVMExternalLinkage LLVMInternalLinkage LLVMPrivateLinkage LLVMWeakAnyLinkage LLVMWeakODRLinkage
+  LLVMLinkOnceAnyLinkage LLVMLinkOnceODRLinkage LLVMExternalWeakLinkage LLVMHiddenVisibility LLVMProtectedVisibility
+  LLVMRet LLVMUncondBr LLVMCondBr LLVMSwitch LLVMUnreachable LLVMAdd LLVMSub LLVMMul LLVMUDiv LLVMSDiv LLVMURem LLVMSRem
+  LLVMShl LLVMLShr LLVMAShr LLVMAnd LLVMOr LLVMXor LLVMFAdd LLVMFSub LLVMFMul LLVMFDiv LLVMFNeg
+  LLVMAlloca LLVMLoad LLVMStore LLVMGetElementPtr LLVMTrunc LLVMZExt LLVMSExt LLVMPtrToInt LLVMPtrToAddr LLVMIntToPtr LLVMBitCast
+  LLVMFPToUI LLVMFPToSI LLVMUIToFP LLVMSIToFP LLVMFPTrunc LLVMFPExt
+  LLVMICmp LLVMFCmp LLVMPHI LLVMCall LLVMSelect LLVMFreeze LLVMExtractValue LLVMInsertValue
+  LLVMTypeIsSized LLVMBFloatTypeKind
+  LLVMInvoke LLVMResume LLVMLandingPad LLVMIndirectBr LLVMCallBr LLVMAtomicRMW LLVMAtomicCmpXchg LLVMFence LLVMShuffleVector
+  LLVMGetNormalDest LLVMGetUnwindDest LLVMIsCleanup LLVMGetNumClauses LLVMGetClause LLVMGetPersonalityFn
+  LLVMGetAtomicRMWBinOp LLVMGetCmpXchgSuccessOrdering LLVMGetCmpXchgFailureOrdering LLVMIsAtomicSingleThread
+  LLVMAtomicOrderingNotAtomic LLVMAtomicOrderingUnordered LLVMAtomicOrderingMonotonic LLVMAtomicOrderingAcquire LLVMAtomicOrderingRelease
+  LLVMAtomicOrderingAcquireRelease LLVMAtomicOrderingSequentiallyConsistent
+  LLVMGetAttributeCountAtIndex LLVMGetAttributesAtIndex LLVMIsStringAttribute LLVMGetEnumAttributeKind LLVMGetEnumAttributeValue
+  LLVMGetStringAttributeKind LLVMGetStringAttributeValue LLVMTailCallKindMustTail LLVMHasPrefixData LLVMHasPrologueData LLVMGetGC
+  LLVMAppendingLinkage LLVMCommonLinkage LLVMAvailableExternallyLinkage LLVMGetNamedMetadata LLVMInlineAsmValueKind LLVMInstructionValueKind LLVMNoUnnamedAddr
+  LLVMGetMaskValue LLVMGetNumMaskElements
+  LLVMGetInstructionParent LLVMGetEntryBasicBlock LLVMGetBasicBlockParent
+  LLVMGetNumIndices LLVMGetIndices LLVMGetSwitchCaseValue LLVMGetSwitchDefaultDest
+  LLVMGetCalledValue LLVMGetNumArgOperands LLVMGetCalledFunctionType LLVMCountParamTypes LLVMGetInstructionCallConv
+  LLVMGetEnumAttributeKindForName LLVMGetEnumAttributeAtIndex LLVMGetCallSiteEnumAttribute LLVMGetStringAttributeAtIndex
+  LLVMGetFirstUse LLVMGetNextUse LLVMGetUser LLVMIsAInlineAsm LLVMHasPersonalityFn LLVMGetNumOperandBundles LLVMGetTailCallKind
+  LLVMLookupIntrinsicID LLVMGetRawDataValues LLVMConstantDataArrayValueKind LLVMConstantDataVectorValueKind
+  LLVMGetFunctionCallConv LLVMConstantAggregateZeroValueKind])
+(cimport "llvm-c/Target.h" :use [LLVMGetModuleDataLayout LLVMABISizeOfType LLVMStoreSizeOfType LLVMOffsetOfElement LLVMABIAlignmentOfType])
+(cimport "llvm-c/BitReader.h" :use [LLVMParseBitcodeInContext2])
+
+;;; The interface's own names for what it cannot hold, and values by address.
+(defn nothing [] (-> (ptr LLVMOpaqueValue)) (cast (ptr LLVMOpaqueValue) 0))
+(defn nothing? :inline (Always) [(v (ptr LLVMOpaqueValue))] (-> bool) (= v (cast (ptr LLVMOpaqueValue) 0)))
+(defn no-block? :inline (Always) [(b (ptr LLVMOpaqueBasicBlock))] (-> bool) (= b (cast (ptr LLVMOpaqueBasicBlock) 0)))
+(defn address-of :inline (Always) [(v (ptr LLVMOpaqueValue))] (-> u64) (primitive/cast u64 v))
+(defn address-of-type :inline (Always) [(t (ptr LLVMOpaqueType))] (-> u64) (primitive/cast u64 t))
+(defn address-of-block :inline (Always) [(b (ptr LLVMOpaqueBasicBlock))] (-> u64) (primitive/cast u64 b))
+
+;;; Text of LLVM's that C ends with a zero, owned here, and the original let go.
+(defn taken [(text (ptr i8))] (-> String)
+  (let [copy (String::copy (malloc-allocator) (cast (slice u8) (str/from-cstr text)))]
+    (LLVMDisposeMessage text)
+    copy))
+;;; `why`, and the value `v` it is about, if there is one.
+(defn described [(why String) (v (ptr LLVMOpaqueValue))] (-> String)
+  (if (nothing? v) (String::copy (malloc-allocator) (cast (slice u8) why))
+      (let [text (taken (LLVMPrintValueToString v)) all (str/format (malloc-allocator) "{}: {}" why text)]
+        (String::free! (malloc-allocator) text)
+        all)))
+
+;;; Word `k`, of 64 bits, of an integer constant of any width, as two's
+;;; complement. The interface gives out no more than 64 bits, but prints any:
+;;; its type, then the decimal.
+(defn integer-word [(c (ptr LLVMOpaqueValue)) (k i64)] (-> u64)
+  (let [text (taken (LLVMPrintValueToString c))
+        start (+ (match (find text " ") (Some [at] at) (None [] (panic "not an integer constant: {}" text))) 1)
+        truth (= (byte-at text start) #\t)
+        minus (= (byte-at text start) #\-)
+        count (* 2 (+ k 1))
+        (mut limbs) (ArrayList::new [u64] (malloc-allocator))
+        (mut word) (: 0 u64)]
+    (for _ (range 0 count) (push! (mut limbs) (: 0 u64)))
+    (if truth (set! (mut limbs) 0 (: 1 u64))
+      (for i (range (if minus (+ start 1) start) (len text))
+        (let [digit (byte-at text i)
+              (mut carry) (cast u64 (- digit #\0))]
+          (unless (and (>= digit #\0) (<= digit #\9)) (panic "not an integer constant: {}" text))
+          (for j (range 0 count)
+            (let [x (+ (* (get limbs j) (: 10 u64)) carry)]
+              (set! (mut limbs) j (& x (: 0xFFFFFFFF u64)))
+              (set! carry (>> x (: 32 u64))))))))
+    ; The negative is the complement and one more, which carries past zeros.
+    (when minus
+      (let [(mut carry) (: 1 u64)]
+        (for j (range 0 count)
+          (let [x (+ (^ (get limbs j) (: 0xFFFFFFFF u64)) carry)]
+            (set! (mut limbs) j (& x (: 0xFFFFFFFF u64)))
+            (set! carry (>> x (: 32 u64)))))))
+    (set! word (| (get limbs (* 2 k)) (<< (get limbs (+ (* 2 k) 1)) (: 32 u64))))
+    (free! (mut limbs))
+    (String::free! (malloc-allocator) text)
+    word))
+
+;;; The bytes of an array or vector of numbers, and how many.
+(defn raw-data [(c (ptr LLVMOpaqueValue)) (n (ptr u64))] (-> (ptr u8)) (primitive/cast (ptr u8) (LLVMGetRawDataValues c n)))
+
+;;; Index `k` of an instruction that has them in itself.
+(defn index-at [(all (ptr u32)) (k i64)] (-> u32) (primitive/load (primitive/index all k)))
+;;; `name` as C has it, for as long as the process runs.
+(defn kept-name [(name String)] (-> (ptr i8)) (str/to-cstr (malloc-allocator) name))
+;;; C's copy of text, which nothing reads any more.
+(defn forget [(text (ptr i8))] (-> void)
+  (String::free! (malloc-allocator) (str/from-cstr text)))
+;;; The function or variable of this name, or nothing.
+(defn named [(m (ptr LLVMOpaqueModule)) (name String)] (-> (ptr LLVMOpaqueValue))
+  (let [text (kept-name name)
+        f (LLVMGetNamedFunction m text)
+        found (if (nothing? f) (LLVMGetNamedGlobal m text) f)]
+    (forget text)
+    found))
+
+;;; LLVM's number for the intrinsic `name`, without the types it is for.
+(defn intrinsic-number [(name String)] (-> u32)
+  (let [text (str/to-cstr (malloc-allocator) name)
+        number (LLVMLookupIntrinsicID text (cast u64 (len name)))]
+    (forget text)
+    number))
+
+(defn no-attribute? :inline (Always) [(a (ptr LLVMOpaqueAttributeRef))] (-> bool) (= a (cast (ptr LLVMOpaqueAttributeRef) 0)))
+(defn no-use? :inline (Always) [(u (ptr LLVMOpaqueUse))] (-> bool) (= u (cast (ptr LLVMOpaqueUse) 0)))
+(defn no-block [] (-> (ptr LLVMOpaqueBasicBlock)) (cast (ptr LLVMOpaqueBasicBlock) 0))
+;;; LLVM's number for an attribute, 0 if it has none of that name.
+(defn attribute [(name String)] (-> u32)
+  (let [text (kept-name name) kind (LLVMGetEnumAttributeKindForName text (cast u64 (len name)))]
+    (forget text)
+    kind))
+;;; What of a function's says only what may be relied on, or is done here. Any
+;;; other is a promise to its author that would be broken without a word.
+(const UNDERSTOOD ["allockind" "allocsize" "alwaysinline" "cold" "convergent" "hot" "inlinehint" "memory" "minsize" "mustprogress" "nocallback"
+                   "nocreateundeforpoison" "nofree" "noinline" "norecurse" "noredzone" "noreturn" "nosync" "nounwind" "nonlazybind" "optsize"
+                   "optnone" "speculatable" "uwtable" "willreturn" "nomerge" "nofpclass" "nodivergencesource"])
+;;; And of those that are text, which are read by their names.
+(defn understood? [(name String) (value String)] (-> bool)
+  (cond (= name "probe-stack") (= value "inline-asm")
+        (= name "frame-pointer") (or (= value "none") (= value "non-leaf") (= value "all"))
+        :else (or (= name "target-cpu") (= name "tune-cpu") (= name "target-features") (= name "no-builtins") (= name "alloc-family")
+                  (= name "alloc-variant-zeroed") (= name "no-trapping-math"))))
+;;; Attribute `k` of the function `f` itself.
+(defn attribute-count [(f (ptr LLVMOpaqueValue))] (-> i64) (cast i64 (LLVMGetAttributeCountAtIndex f (: 0xFFFFFFFF u32))))
+(defn attributes-of [(f (ptr LLVMOpaqueValue))] (-> (ArrayList (ptr LLVMOpaqueAttributeRef)))
+  (let [n (attribute-count f)
+        (mut all) (ArrayList::new [(ptr LLVMOpaqueAttributeRef)] (malloc-allocator))]
+    (for _ (range 0 n) (push! (mut all) (cast (ptr LLVMOpaqueAttributeRef) 0)))
+    (when (> n 0) (LLVMGetAttributesAtIndex f (: 0xFFFFFFFF u32) (elem (mut all) 0)))
+    all))
+(defn text-kind [(a (ptr LLVMOpaqueAttributeRef))] (-> String) (let [(mut n) (: 0 u32)] (str/from-cstr (LLVMGetStringAttributeKind a (mut n)))))
+(defn text-value [(a (ptr LLVMOpaqueAttributeRef))] (-> String) (let [(mut n) (: 0 u32)] (str/from-cstr (LLVMGetStringAttributeValue a (mut n)))))
+;;; The text of the attribute `name` of function `f`, or none.
+(defn text-of [(f (ptr LLVMOpaqueValue)) (name String)] (-> String)
+  (let [text (kept-name name)
+        a (LLVMGetStringAttributeAtIndex f (: 0xFFFFFFFF u32) text (cast u32 (len name)))]
+    (forget text)
+    (if (= a (cast (ptr LLVMOpaqueAttributeRef) 0)) "" (text-value a))))
+(defn has-text? [(f (ptr LLVMOpaqueValue)) (name String)] (-> bool)
+  (let [text (kept-name name)
+        a (LLVMGetStringAttributeAtIndex f (: 0xFFFFFFFF u32) text (cast u32 (len name)))]
+    (forget text)
+    (!= a (cast (ptr LLVMOpaqueAttributeRef) 0))))
+(defn value-name [(v (ptr LLVMOpaqueValue))] (-> (ptr i8)) (let [(mut n) (: 0 u64)] (LLVMGetValueName2 v (mut n))))
+(defn name-text [(v (ptr LLVMOpaqueValue))] (-> String) (str/from-cstr (value-name v)))
+(defn section-text [(v (ptr LLVMOpaqueValue))] (-> String)
+  (let [p (LLVMGetSection v)] (if (= p (cast (ptr i8) 0)) "" (str/from-cstr p))))
+(defn module-assembly? [(m (ptr LLVMOpaqueModule))] (-> bool) (let [(mut n) (: 0 u64)] (LLVMGetModuleInlineAsm m (mut n)) (> n (: 0 u64))))
+;;; Part `k` of text with commas between its parts, or none.
+(defn part-of [(text String) (k i64)] (-> String)
+  (let [(mut at) 0 (mut i) 0 (mut out) ""]
+    (for part (split text ",") (do (when (= i k) (set! out part)) (set! i (+ i 1))))
+    out))
+
+(defn starts? [(text String) (with String)] (-> bool) (starts-with? text with))
+;;; C's text from its `n`-th byte on.
+(defn after [(text (ptr i8)) (n i64)] (-> (ptr i8)) (primitive/index text n))
+;;; A name that is the importer's own, for what the module gives none.
+(defn numbered [(n i64)] (-> (ptr i8)) (let [name (str/format (malloc-allocator) ".sg.local.{}" n)] (kept-name name)))

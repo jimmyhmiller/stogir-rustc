@@ -80,7 +80,7 @@ impl Route {
 
 fn emit(
     dcx: DiagCtxtHandle<'_>,
-    module: &llvm::Module,
+    module: &ModuleLlvm,
     config: &ModuleConfig,
     output: &Path,
     reason: Option<&CStr>,
@@ -88,6 +88,7 @@ fn emit(
     unsafe extern "C" {
         fn sg_rust_emit(
             module: *const llvm::Module,
+            machine: *const llvm::TargetMachine,
             output: *const c_char,
             verify: bool,
             level: *const c_char,
@@ -106,7 +107,8 @@ fn emit(
     };
     let result = unsafe {
         sg_rust_emit(
-            module,
+            module.llmod(),
+            module.tm.raw(),
             path_to_c_string(output).as_ptr(),
             config.verify_llvm_ir && reason.is_none(),
             level.as_ptr(),
@@ -157,7 +159,7 @@ pub(crate) fn try_native(
         .temp_path_for_cgu(OutputType::Object, &module.name);
     let mut phase = phases::start("stogir");
     let mut timer = timing::Emission::start(&path);
-    if emit(dcx, ll.llmod(), config, &path, None) {
+    if emit(dcx, ll, config, &path, None) {
         ll.route = Route::Emitted;
         true
     } else {
@@ -182,7 +184,7 @@ pub(crate) fn record_llvm(
     match ll.route {
         Route::Llvm(reason) => {
             require_llvm(dcx, reason);
-            assert!(!emit(dcx, ll.llmod(), config, path, Some(reason)));
+            assert!(!emit(dcx, ll, config, path, Some(reason)));
         }
         Route::Declined => {}
         _ => dcx.fatal("unaccounted LLVM object emission"),

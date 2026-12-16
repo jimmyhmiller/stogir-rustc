@@ -1,0 +1,76 @@
+# Several vector registers read or written at once: one after another, as they are
+# in memory, or with their lanes by turns: the first of each, the second of each.
+
+library
+
+use "native.cir-ops" as cop;
+use "rustc.held" as held;
+use "rustc.llvm-ops" as ops;
+use "rustc.memory" as memory;
+use "rustc.vectors" as vectors;
+
+fn one-of(s: ref[held::State], t: u32) -> u32 = let f = held::field-of(s, t, 0) in f.type;
+fn place(s: ref[held::State], n: ref[held::Node], k: i64) -> u32 = held::word(s, held::operand(s, n, k));
+
+fn registers-loaded(s: ref[held::State], n: ref[held::Node], count: i64) -> held::Held { memory::loaded(s, n.type, place(s, n, 0), 0); }
+fn registers-stored(s: ref[held::State], n: ref[held::Node], count: i64) -> void {
+  for k in range(0, count) { bind { x = held::operand(s, n, k); } { memory::write!(s, place(s, n, count), k * held::memory-bytes(s, x.type), x, 0); }; };
+}
+
+# The registers of `bytes` of memory, and each of `count` values of type `t` made of
+# every lane `count` after the last.
+fn turns-loaded(s: ref[held::State], n: ref[held::Node], count: i64) -> held::Held {
+  bind { t = one-of(s, n.type); p = place(s, n, 0); var from = list[u32]; var order = list[i64]; var all = list[u32]; } {
+    bind { bytes = count * held::memory-bytes(s, t); wide = held::width(s, t) / 8; } {
+      for r in range(0, (bytes + 15) / 16) { push!(borrow(from), memory::register-loaded(s, p, r * 16, min(16, bytes - r * 16), 0)); };
+      for j in range(0, count) {
+        clear!(borrow(order));
+        for k in range(0, 16) { push!(borrow(order), if(k < held::memory-bytes(s, t), (k / wide * count + j) * wide + k % wide, 0 - 1)); };
+        push!(borrow(all), vectors::arranged(s, borrow(from), borrow(order)));
+      };
+    };
+    bind { x = held::gather(s, n.type, span-of(all)); } { free!(borrow(from)); free!(borrow(order)); free!(borrow(all)); x; };
+  };
+}
+fn turns-stored(s: ref[held::State], n: ref[held::Node], count: i64) -> void {
+  bind { first = held::operand(s, n, 0); p = place(s, n, count); var from = list[u32]; var order = list[i64]; } {
+    bind { t = first.type; } { bind { bytes = count * held::memory-bytes(s, t); wide = held::width(s, t) / 8; } {
+      for j in range(0, count) { push!(borrow(from), held::word(s, held::operand(s, n, j))); };
+      for r in range(0, (bytes + 15) / 16) {
+        clear!(borrow(order));
+        for k in range(r * 16, r * 16 + 16) {
+          push!(borrow(order), bind { lane = k / wide; } { if(k < bytes, 16 * (lane % count) + lane / count * wide + k % wide, 0 - 1); });
+        };
+        memory::register-stored!(s, p, r * 16, vectors::arranged(s, borrow(from), borrow(order)), min(16, bytes - r * 16), 0);
+      };
+    }; };
+    free!(borrow(from)); free!(borrow(order));
+  };
+}
+
+# One lane of each, next to each other in memory: in every lane, or in one.
+fn lane-of-each(s: ref[held::State], n: ref[held::Node], p: u32, j: i64) -> held::Held {
+  bind { e = held::lane-type(s, one-of(s, n.type)); var all = list[u32]; } {
+    memory::read!(s, e, p, j * held::memory-bytes(s, e), 0, borrow(all));
+    bind { x = held::gather(s, e, span-of(all)); } { free!(borrow(all)); x; };
+  };
+}
+fn copies-loaded(s: ref[held::State], n: ref[held::Node], count: i64) -> held::Held {
+  bind { t = one-of(s, n.type); p = place(s, n, 0); var all = list[u32]; } {
+    for j in range(0, count) { push!(borrow(all), held::word(s, held::apply1(s, ops::SPLAT, t, lane-of-each(s, n, p, j), 0))); };
+    bind { x = held::gather(s, n.type, span-of(all)); } { free!(borrow(all)); x; };
+  };
+}
+fn lane-loaded(s: ref[held::State], n: ref[held::Node], count: i64) -> held::Held {
+  bind { lane = held::constant(s, n, count); p = place(s, n, count + 1); var all = list[u32]; } {
+    for j in range(0, count) { push!(borrow(all), held::word(s, vectors::lane-put(s, held::operand(s, n, j), lane-of-each(s, n, p, j), lane))); };
+    bind { x = held::gather(s, n.type, span-of(all)); } { free!(borrow(all)); x; };
+  };
+}
+fn lane-stored(s: ref[held::State], n: ref[held::Node], count: i64) -> void {
+  bind { lane = held::constant(s, n, count); p = place(s, n, count + 1); } {
+    for j in range(0, count) {
+      bind { x = held::lane-of(s, held::operand(s, n, j), lane); } { memory::write!(s, p, j * held::memory-bytes(s, x.type), x, 0); };
+    };
+  };
+}

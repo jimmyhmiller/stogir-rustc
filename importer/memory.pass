@@ -1,0 +1,332 @@
+# Memory: loads and stores of any type, the addresses of its parts, and room on
+# the stack.
+
+library
+
+use "native.cir-ops" as cop;
+use "rustc.bridge" as to;
+use "rustc.calls" as calls;
+use "rustc.held" as held;
+use "rustc.llvm" as llvm;
+use "rustc.llvm-ops" as ops;
+
+fn word1(s: ref[held::State], code: i64, t: i64, a: u32, imm: i64) -> u32 = held::emit(s, code, t, a, held::NO-WORD, held::NO-WORD, imm, 0);
+fn word2(s: ref[held::State], code: i64, t: i64, a: u32, b: u32) -> u32 = held::emit(s, code, t, a, b, held::NO-WORD, 0, 0);
+
+# ---------------------------------------------------------------- loads
+
+fn loaded(s: ref[held::State], t: u32, p: u32, volatile: i64) -> held::Held {
+  bind { var all = list[u32]; } {
+    read!(s, t, p, 0, volatile, borrow(all));
+    bind { x = held::gather(s, t, span-of(all)); } { free!(borrow(all)); x; };
+  };
+}
+# The words of what is at `p` plus `at`, onto `out`.
+fn read!(s: ref[held::State], t: u32, p: u32, at: i64, volatile: i64, out: mut[list[u32]]) -> void {
+  bind { k = held::kind(s, t); w = held::width(s, t); n = held::memory-bytes(s, t); } {
+    choose {
+      k == held::K-RECORD or k == held::K-ARRAY =>
+        for i in range(0, held::field-count(s, t)) {
+          bind { f = held::field-of(s, t, i); } { read!(s, f.type, p, at + f.offset, volatile, borrow(out)); };
+        };
+      held::mask(s, t) => bits-loaded!(s, t, p, at, volatile, borrow(out));
+      held::packed(s, t) =>
+        for i in range(0, held::words(s, t)) { push!(borrow(out), register-loaded(s, p, at + i * 16, min(16, n - i * 16), volatile)); };
+      k == held::K-VECTOR and w % 8 == 0 =>
+        for i in range(0, held::lanes(s, t)) { read!(s, held::lane-type(s, t), p, at + i * w / 8, volatile, borrow(out)); };
+      k == held::K-VECTOR => bits-loaded!(s, t, p, at, volatile, borrow(out));
+      w > 128 => for i in range(0, held::words(s, t)) {
+        push!(borrow(out), trimmed(s, bytes-loaded(s, p, at + i * 8, min(8, n - i * 8), volatile), min(64, w - i * 64)));
+      };
+      w == 128 and volatile == 0 => push!(borrow(out), held::emit(s, cop::OP-LOAD, cop::T-I128, p, held::NO-WORD, held::NO-WORD, at, 16));
+      # One access, which a pair of words would not be.
+      w == 128 => push!(borrow(out), pair-of(s, register-loaded(s, p, at, 16, volatile)));
+      w > 64 => push!(borrow(out), word2(s, cop::OP-PAIR, cop::T-I128, bytes-loaded(s, p, at, 8, volatile),
+                                 trimmed(s, bytes-loaded(s, p, at + 8, n - 8, volatile), w - 64)));
+      held::word-type(s, t, 0) != cop::T-I64 => push!(borrow(out), to::loadmem(s.h, held::word-type(s, t, 0), p, at, n, as[i32](volatile)));
+      else => push!(borrow(out), trimmed(s, bytes-loaded(s, p, at, n, volatile), w));
+    };
+  };
+}
+fn trimmed(s: ref[held::State], x: u32, w: i64) -> u32 = if(w % 8 == 0, x, word1(s, cop::OP-ZEXT, cop::T-I64, x, w));
+fn pair-of(s: ref[held::State], x: u32) -> u32 =
+  word2(s, cop::OP-PAIR, cop::T-I128, word1(s, cop::OP-VLOW64, cop::T-I64, x, 0), word1(s, cop::OP-VHIGH64, cop::T-I64, x, 0));
+# `n` bytes, up to 8, as a word: of 3, 5, 6 or 7, no byte past them is read.
+fn bytes-loaded(s: ref[held::State], p: u32, at: i64, n: i64, volatile: i64) -> u32 {
+  bind { size = largest-power(n); } {
+    bind { first = to::loadmem(s.h, cop::T-I64, p, at, size, as[i32](volatile)); } {
+      if(size == n, first,
+         word2(s, cop::OP-OR, cop::T-I64, first,
+               word2(s, cop::OP-SHL, cop::T-I64, bytes-loaded(s, p, at + size, n - size, volatile), held::number-word(s, size * 8))));
+    };
+  };
+}
+fn largest-power(n: i64) -> i64 = choose { n >= 8 => 8; n >= 4 => 4; n >= 2 => 2; else => 1; };
+# `n` bytes, up to 16, as the low ones of a register.
+fn register-loaded(s: ref[held::State], p: u32, at: i64, n: i64, volatile: i64) -> u32 {
+  if(n == 16, to::loadmem(s.h, cop::T-V128, p, at, 16, as[i32](volatile)),
+     register-of(s, bytes-loaded(s, p, at, min(8, n), volatile), if(n > 8, bytes-loaded(s, p, at + 8, n - 8, volatile), held::NO-WORD)));
+}
+fn real-of(s: ref[held::State], x: u32) -> u32 = word1(s, cop::OP-BITCAST, cop::T-F64, x, 0);
+fn register-of(s: ref[held::State], low: u32, high: u32) -> u32 =
+  word2(s, cop::OP-VPACK64, cop::T-V128, real-of(s, low), if(high == held::NO-WORD, held::wide-word(s, cop::T-F64, typed[u64](0), typed[u64](0)), real-of(s, high)));
+# Lanes that no byte is of are next to each other in memory as bits.
+fn bits-loaded!(s: ref[held::State], t: u32, p: u32, at: i64, volatile: i64, out: mut[list[u32]]) -> void {
+  bind { whole = held::int(s, held::held-bits(s, t)); var all = list[u32]; } {
+    read!(s, whole, p, at, volatile, borrow(all));
+    bind { x = held::apply1(s, ops::BITCAST, t, held::gather(s, whole, span-of(all)), 0); } {
+      for k in range(0, held::words(s, t)) { push!(borrow(out), held::word-at(s, x, k)); };
+    };
+    free!(borrow(all));
+  };
+}
+
+# ---------------------------------------------------------------- stores
+
+fn stored(s: ref[held::State], p: u32, x: held::Held, volatile: i64) -> void { write!(s, p, 0, x, volatile); }
+fn write!(s: ref[held::State], p: u32, at: i64, x: held::Held, volatile: i64) -> void {
+  bind { t = x.type; k = held::kind(s, t); w = held::width(s, t); n = held::memory-bytes(s, t); } {
+    choose {
+      k == held::K-RECORD or k == held::K-ARRAY =>
+        for i in range(0, held::field-count(s, t)) {
+          bind { f = held::field-of(s, t, i); } { write!(s, p, at + f.offset, held::within(s, x, f.type, f.word), volatile); };
+        };
+      held::mask(s, t) => bits-stored!(s, p, at, x, volatile);
+      held::packed(s, t) => for i in range(0, held::words(s, t)) { register-stored!(s, p, at + i * 16, held::word-at(s, x, i), min(16, n - i * 16), volatile); };
+      k == held::K-VECTOR and w % 8 == 0 => for i in range(0, held::lanes(s, t)) { write!(s, p, at + i * w / 8, held::lane-of(s, x, i), volatile); };
+      k == held::K-VECTOR => bits-stored!(s, p, at, x, volatile);
+      w > 128 => for i in range(0, held::words(s, t)) { bytes-stored!(s, p, at + i * 8, held::word-at(s, x, i), min(8, n - i * 8), volatile); };
+      w == 128 and volatile == 0 => to::storemem(s.h, p, held::word(s, x), at, 16, typed[i32](0));
+      w == 128 => register-stored!(s, p, at, register-of(s, word1(s, cop::OP-LO, cop::T-I64, held::word(s, x), 0), word1(s, cop::OP-HI, cop::T-I64, held::word(s, x), 0)), 16, volatile);
+      w > 64 => do {
+        bytes-stored!(s, p, at, word1(s, cop::OP-LO, cop::T-I64, held::word(s, x), 0), 8, volatile);
+        bytes-stored!(s, p, at + 8, word1(s, cop::OP-HI, cop::T-I64, held::word(s, x), 0), n - 8, volatile);
+      };
+      held::word-type(s, t, 0) != cop::T-I64 => to::storemem(s.h, p, held::word(s, x), at, n, as[i32](volatile));
+      else => bytes-stored!(s, p, at, held::word(s, x), n, volatile);
+    };
+  };
+}
+fn bytes-stored!(s: ref[held::State], p: u32, at: i64, x: u32, n: i64, volatile: i64) -> void {
+  bind { size = largest-power(n); } {
+    to::storemem(s.h, p, x, at, size, as[i32](volatile));
+    when(size < n) { bytes-stored!(s, p, at + size, word2(s, cop::OP-LSHR, cop::T-I64, x, held::number-word(s, size * 8)), n - size, volatile); };
+  };
+}
+fn register-stored!(s: ref[held::State], p: u32, at: i64, x: u32, n: i64, volatile: i64) -> void {
+  choose {
+    n == 16 => to::storemem(s.h, p, x, at, 16, as[i32](volatile));
+    else => do {
+      bytes-stored!(s, p, at, word1(s, cop::OP-VLOW64, cop::T-I64, x, 0), min(8, n), volatile);
+      when(n > 8) { bytes-stored!(s, p, at + 8, word1(s, cop::OP-VHIGH64, cop::T-I64, x, 0), n - 8, volatile); };
+    };
+  };
+}
+fn bits-stored!(s: ref[held::State], p: u32, at: i64, x: held::Held, volatile: i64) -> void {
+  write!(s, p, at, held::apply1(s, ops::BITCAST, held::int(s, held::held-bits(s, x.type)), x, 0), volatile);
+}
+
+# ---------------------------------------------------------------- addresses
+
+# What a getelementptr gives: of vectors, an address for each lane.
+fn indexed(s: ref[held::State], n: ref[held::Node]) -> held::Held {
+  if(held::vector(s, n.type), addresses(s, n), held::one(s, n.type, address-in(s, n, 0)));
+}
+fn addresses(s: ref[held::State], n: ref[held::Node]) -> held::Held {
+  bind { var all = list[held::Held]; } {
+    for k in range(0, held::lanes(s, n.type)) { push!(borrow(all), held::one(s, held::lane-type(s, n.type), address-in(s, n, k))); };
+    bind { x = held::from-lanes(s, n.type, borrow(all)); } { free!(borrow(all)); x; };
+  };
+}
+fn index-word(s: ref[held::State], x: held::Held) -> u32 = let w = held::width(s, x.type) in choose {
+  w == 64 => held::word(s, x);
+  w < 64 => word1(s, cop::OP-SEXT, cop::T-I64, held::word(s, x), w);
+  w <= 128 => word1(s, cop::OP-LO, cop::T-I64, held::word(s, x), 0);
+  else => held::word-at(s, x, 0);
+};
+fn address-in(s: ref[held::State], n: ref[held::Node], lane: i64) -> u32 {
+  bind {
+    var at = held::word(s, held::lane-of(s, held::operand(s, n, 0), lane));
+    var t = held::llvm-type(s, llvm::LLVMGetGEPSourceElementType(n.inst));
+    var offset = 0;
+  } {
+    for k in range(1, n.count) {
+      when(k > 1) { when(held::kind(s, t) != held::K-RECORD) { set t = held::lane-type(s, t); }; };
+      bind { index = llvm::LLVMGetOperand(n.inst, as[u32](k)); } {
+        choose {
+          k > 1 and held::kind(s, t) == held::K-RECORD and held::constant?(s, n, k) =>
+            bind { f = held::field-of(s, t, held::constant(s, n, k)); } { set offset = offset + f.offset; set t = f.type; };
+          llvm::LLVMGetValueKind(index) == llvm::LLVMConstantIntValueKind =>
+            set offset = offset + llvm::LLVMConstIntGetSExtValue(index) * held::type-of-number(s, t).bytes;
+          else => set at = held::emit(s, cop::OP-PTRADD, cop::T-I64, at, index-word(s, held::lane-of(s, held::operand(s, n, k), lane)), held::NO-WORD,
+                                      held::type-of-number(s, t).bytes, 0);
+        };
+      };
+    };
+    to::offset(s.h, at, offset);
+  };
+}
+
+# Room on the stack: the function's if its size is known, and a local's if not.
+fn room(s: ref[held::State], n: ref[held::Node]) -> held::Held {
+  bind {
+    t = held::llvm-type(s, llvm::LLVMGetAllocatedType(n.inst));
+    align = as[i64](llvm::LLVMGetAlignment(n.inst));
+    count = llvm::LLVMGetOperand(n.inst, typed[u32](0));
+  } {
+    bind { each = held::type-of-number(s, t).bytes; } {
+      held::one(s, n.type,
+        if(llvm::LLVMGetValueKind(count) == llvm::LLVMConstantIntValueKind and first-block?(n.inst),
+           slot(s, max(1, each * as[i64](llvm::LLVMConstIntGetZExtValue(count))), align),
+           held::emit(s, cop::OP-DYNALLOCA, cop::T-I64,
+                      held::emit(s, cop::OP-MUL, cop::T-I64, index-word(s, held::operand(s, n, 0)), held::number-word(s, each), held::NO-WORD, 0, 0),
+                      held::NO-WORD, held::NO-WORD, max(16, align), 0)));
+    };
+  };
+}
+fn first-block?(i: ref[llvm::LLVMOpaqueValue]) -> bool =
+  let b = llvm::LLVMGetInstructionParent(i) in llvm::LLVMGetEntryBasicBlock(llvm::LLVMGetBasicBlockParent(b)) == b;
+# The frame is aligned to 16: for more, as much more room as the address may move.
+fn slot(s: ref[held::State], bytes: i64, align: i64) -> u32 =
+  if(align <= 16, to::slot(s.h, bytes, align),
+     word2(s, cop::OP-AND, cop::T-I64, to::offset(s.h, to::slot(s.h, bytes + align - 1, 16), align - 1), held::number-word(s, 0 - align)));
+
+# ---------------------------------------------------------------- fields
+
+# The word the field at the end of an instruction's indices starts at, and its type.
+fn field-at(s: ref[held::State], n: ref[held::Node], t: u32) -> held::Field {
+  if(held::made?(n), held::field-of(s, t, n.imm), do {
+    bind { var at = make held::Field { type = t; offset = 0; word = 0; }; indices = llvm::LLVMGetIndices(n.inst); } {
+      for k in range(0, as[i64](llvm::LLVMGetNumIndices(n.inst))) {
+        bind { f = held::field-of(s, at.type, as[i64](llvm::index-at(indices, k))); } {
+          set at = make held::Field { type = f.type; offset = 0; word = at.word + f.word; };
+        };
+      };
+      at;
+    };
+  });
+}
+fn field-taken(s: ref[held::State], n: ref[held::Node]) -> held::Held {
+  bind { x = held::operand(s, n, 0); } { bind { f = field-at(s, n, x.type); } { held::within(s, x, f.type, f.word); }; };
+}
+fn field-put(s: ref[held::State], n: ref[held::Node]) -> held::Held {
+  bind { x = held::operand(s, n, 0); y = held::operand(s, n, 1); var all = list[u32]; } {
+    bind { f = field-at(s, n, x.type); } {
+      for k in range(0, held::words(s, x.type)) {
+        push!(borrow(all), if(k >= f.word and k < f.word + held::words(s, y.type), held::word-at(s, y, k - f.word), held::word-at(s, x, k)));
+      };
+    };
+    bind { r = held::gather(s, x.type, span-of(all)); } { free!(borrow(all)); r; };
+  };
+}
+
+# ---------------------------------------------------------------- the rest
+
+fn variadic-area(s: ref[held::State]) -> u32 {
+  if(s.variadic != held::NO-WORD, s.variadic, do { held::fault!(s, "variable arguments in a function without any", llvm::nothing()); held::number-word(s, 0); });
+}
+# The argument a list is at, and the list moved past it: slots of 8 bytes.
+fn next-variadic(s: ref[held::State], list-at: u32, t: u32) -> held::Held {
+  bind { at = to::loadmem(s.h, cop::T-I64, list-at, 0, 8, typed[i32](0)); } {
+    bind { here = if(held::type-of-number(s, t).align <= 8, at, word2(s, cop::OP-AND, cop::T-I64, to::offset(s.h, at, 15), held::number-word(s, 0 - 16))); } {
+      bind { x = loaded(s, t, here, 0); } {
+        to::storemem(s.h, list-at, to::offset(s.h, here, (held::memory-bytes(s, t) + 7) / 8 * 8), 0, 8, typed[i32](0));
+        x;
+      };
+    };
+  };
+}
+
+# Where this thread's own variable is: what the function its descriptor starts
+# with gives for the descriptor.
+fn thread-address(s: ref[held::State], n: ref[held::Node]) -> held::Held {
+  bind { descriptor = held::operand(s, n, 0); } {
+    bind { thunk = to::loadmem(s.h, cop::T-I64, held::word(s, descriptor), 0, 8, typed[i32](0)); } {
+      calls::through1(s, thunk, n.type, descriptor);
+    };
+  };
+}
+
+# `n` of `x` one after the other. The library's routine repeats 16 bytes.
+fn pattern-fill(s: ref[held::State], p: u32, x: held::Held, n: held::Held) -> void {
+  bind { each = held::memory-bytes(s, x.type); } {
+    if(each <= 16 and 16 % each == 0,
+       bind { pattern = to::slot(s.h, 16, 16); } {
+         for k in range(0, 16 / each) { write!(s, pattern, k * each, x, 0); };
+         calls::fill-pattern!(s, p, pattern, word2(s, cop::OP-MUL, cop::T-I64, index-word(s, n), held::number-word(s, each)));
+       },
+       held::fault!(s, "fill with a pattern of this size", llvm::nothing()));
+  };
+}
+
+# Whether a copy of unknown length is the last thing its function does, which a
+# branch to the library can be.
+fn last(s: ref[held::State], n: ref[held::Node]) -> bool =
+  not(held::made?(n)) and llvm::LLVMGetValueKind(llvm::LLVMGetOperand(n.inst, typed[u32](2))) != llvm::LLVMConstantIntValueKind
+    and held::width(s, held::operand-type(s, n, 2)) == 64 and returns-next?(llvm::LLVMGetNextInstruction(n.inst));
+fn returns-next?(i: ref[llvm::LLVMOpaqueValue]) -> bool = not(llvm::nothing?(i)) and llvm::LLVMGetInstructionOpcode(i) == llvm::LLVMRet;
+
+# ---------------------------------------------------------------- updates with no instruction
+
+# LLVM's number for an update, done as an operation on what was there.
+fn updated-by(s: ref[held::State], how: i64, was: held::Held, x: held::Held) -> held::Held { bind { t = x.type; least = held::number-value(s, x.type, 0); } { choose {
+  how == 0 => x;
+  how == 1 => held::apply2(s, ops::ADD, t, was, x, 0);
+  how == 2 => held::apply2(s, ops::SUB, t, was, x, 0);
+  how == 3 => held::apply2(s, ops::AND, t, was, x, 0);
+  how == 4 => held::apply2(s, ops::XOR, t, held::apply2(s, ops::AND, t, was, x, 0), held::number-value(s, t, 0 - 1), 0);
+  how == 5 => held::apply2(s, ops::OR, t, was, x, 0);
+  how == 6 => held::apply2(s, ops::XOR, t, was, x, 0);
+  how == 7 => held::apply2(s, ops::SMAX, t, was, x, 0);
+  how == 8 => held::apply2(s, ops::SMIN, t, was, x, 0);
+  how == 9 => held::apply2(s, ops::UMAX, t, was, x, 0);
+  how == 10 => held::apply2(s, ops::UMIN, t, was, x, 0);
+  how == 11 => held::apply2(s, ops::FADD, t, was, x, 0);
+  how == 12 => held::apply2(s, ops::FSUB, t, was, x, 0);
+  how == 13 => held::apply2(s, ops::MAXNUM, t, was, x, 0);
+  how == 14 => held::apply2(s, ops::MINNUM, t, was, x, 0);
+  # One more, or zero from `x` up; one less, or `x` from zero or above it.
+  how == 15 => chosen(s, compared(s, 35, was, x), least, held::apply2(s, ops::ADD, t, was, held::number-value(s, t, 1), 0));
+  how == 16 => chosen(s, held::apply2(s, ops::OR, held::int(s, 1), compared(s, 32, was, least), compared(s, 34, was, x), 0), x,
+                      held::apply2(s, ops::SUB, t, was, held::number-value(s, t, 1), 0));
+  how == 17 => chosen(s, compared(s, 35, was, x), held::apply2(s, ops::SUB, t, was, x, 0), was);
+  how == 18 => held::apply2(s, ops::USUB-SAT, t, was, x, 0);
+  how == 19 => held::apply2(s, ops::MAXIMUM, t, was, x, 0);
+  how == 20 => held::apply2(s, ops::MINIMUM, t, was, x, 0);
+  how == 21 => held::apply2(s, ops::MAXIMUMNUM, t, was, x, 0);
+  how == 22 => held::apply2(s, ops::MINIMUMNUM, t, was, x, 0);
+  else => panic("LLVM has an atomic update {} this does not know", how);
+}; }; }
+fn compared(s: ref[held::State], p: i64, x: held::Held, y: held::Held) -> held::Held { held::apply2(s, ops::ICMP, held::int(s, 1), x, y, p); }
+fn chosen(s: ref[held::State], c: held::Held, x: held::Held, y: held::Held) -> held::Held {
+  bind { var n = held::make-node(s, ops::SELECT, x.type, 3, c, x, y, held::none(), 0, 0); } { held::translated(s, borrow(n)); };
+}
+# Read, worked out, and written if it is still as it was read, until it is.
+fn updated(s: ref[held::State], n: ref[held::Node]) -> held::Held {
+  bind {
+    p = held::operand(s, n, 0);
+    x = held::operand(s, n, 1);
+    bits = held::bits-of(s, held::operand-type(s, n, 1));
+    again = to::block(s.h);
+    done = to::block(s.h);
+    var old = to::variable(s.h, held::part-type(s, held::bits-of(s, held::operand-type(s, n, 1))));
+  } {
+    to::varwrite(s.h, old, s.block, held::word(s, loaded(s, bits, held::word(s, p), 1)));
+    to::branch(s.h, again);
+    to::position(s.h, again);
+    set s.block = again;
+    bind { was = held::one(s, bits, to::varread(s.h, old)); } {
+      bind { next = held::apply1(s, ops::BITCAST, bits, updated-by(s, n.imm, held::apply1(s, ops::BITCAST, x.type, was, 0), x), 0); } {
+        bind { var m = held::make-node(s, ops::CMPXCHG, held::checked(s, bits), 3, p, was, next, held::none(), n.imm2, 0); } {
+          bind { r = held::translated(s, borrow(m)); } {
+            to::varwrite(s.h, old, s.block, held::word-at(s, r, 0));
+            to::ifbr(s.h, held::word-at(s, r, 1), done, again);
+            to::position(s.h, done);
+            set s.block = done;
+            held::seen-as(s, n.type, held::apply1(s, ops::BITCAST, n.type, was, 0));
+          };
+        };
+      };
+    };
+  };
+}

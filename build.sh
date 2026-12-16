@@ -18,16 +18,12 @@ build="$PWD"
 read -ra cxxflags <<< "$(llvm-config --cxxflags)"
 cxxflags+=(-std=c++20 -O3 -fexceptions -Wall -fPIC -fvisibility-inlines-hidden)
 case "${1:-all}" in
-    all|backend|import|rustc|link) ;;
-    *) echo "usage: $0 [all|backend|import|rustc|link]" >&2; exit 2;;
+    all|backend|rustc|link) ;;
+    *) echo "usage: $0 [all|backend|rustc|link]" >&2; exit 2;;
 esac
 if [[ ${1:-all} == all || ${1:-all} == backend ]]; then
-    (cd "$root/../adapter/rustc"; "${COIL:-coil}" build bridge.coil --lib --release --emit-header "$build/bridge.h" -o "$build/libbridge.a")
-fi
-if [[ ${1:-all} != link && ${1:-all} != rustc ]]; then
-    python3 "$root/tools/opnames.py"
-    clang++ "${cxxflags[@]}" -I. -c "$root/import.cpp" -o import.o
-    clang++ "${cxxflags[@]}" -I. -c "$root/dwarf.cpp" -o dwarf.o
+    include="$(llvm-config --includedir)"
+    (cd "$root/../adapter/rustc"; CPATH="$include" C_INCLUDE_PATH="$include" "${COIL:-coil}" build emit.coil --lib --release -o "$build/libstogir_backend.a")
 fi
 if [[ ${1:-all} == all || ${1:-all} == rustc ]]; then
     python3 "$root/night/prepare.py"
@@ -39,10 +35,8 @@ if [[ ${1:-all} == all || ${1:-all} == rustc ]]; then
             -c "$COMPILER/rustc_llvm/llvm-wrapper/$w.cpp" -o "night/$w.o"
     done
 fi
-# Both components bind to the compiler's LLVM. Resolve the C++ exception
-# boundary inside the importer before returning to Rust.
-clang++ "${cxxflags[@]}" -c "$root/night/emit.cpp" -o night/emit.o
-clang++ -dynamiclib -o night/libstogir_import.dylib night/emit.o import.o dwarf.o libbridge.a \
+# Both components bind to the compiler's LLVM.
+clang -dynamiclib -o night/libstogir_import.dylib -Wl,-force_load,libstogir_backend.a \
   -L"$sys/lib" -lLLVM -Wl,-rpath,"$sys/lib" -Wl,-install_name,@loader_path/libstogir_import.dylib
 clang++ -dynamiclib -o night/libstogir.dylib night/stogir_backend.o night/*Wrapper.o \
   night/Linker.o -Lnight -lstogir_import -L"$sys/lib" -lLLVM "$sys"/lib/librustc_driver*.dylib \

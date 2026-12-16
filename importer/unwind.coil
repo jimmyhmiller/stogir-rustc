@@ -18,6 +18,7 @@
 (const R-SUB64 128)
 (const R-TEXT64 129)
 (const R-GOT-PC32 130)
+(const R-SUB32 131)
 
 (defn init! [(a (ptr asm/Asm))] (-> void)
   (set! (.unwind-tables a) true)

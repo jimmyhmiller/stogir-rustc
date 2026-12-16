@@ -2,12 +2,14 @@
 (import "coil.alloc" :as alloc :use [malloc-allocator box!])
 (import "coil.arraylist" :use [ArrayList])
 (import "coil.primitive" :as p)
+(import "coil.libc" :as libc)
 (import "coil.string" :as str)
 (import "native.buf" :as buf)
 (import "native.cir" :as cir)
 (import "native.cir-ops" :as op)
 (import "native.asm" :as asm)
 (import "native-backend.machine-a64" :as a64)
+(import "native-backend.dump" :as dump)
 (import "native-backend.a64.target" :as isa)
 (import "rustc.writer" :as writer)
 (import "rustc.unwind" :as unwind)
@@ -69,6 +71,36 @@
     (push! (mut (.sects (a h)))
       (asm/mk-section (str/from-cstr segment) (str/from-cstr name) 0 flags))
     id))
+;;; The section of that name, which is made if there is none.
+(defn section-for [(h u64) (segment (ptr i8)) (name (ptr i8)) (flags u32)] (-> i64)
+  (let [(mut found) -1]
+    (for k (range 0 (len (.sects (a h))))
+      (let [s (asm/sect-at (a h) k)]
+        (when (and (= (.segname s) (str/from-cstr segment)) (= (.sectname s) (str/from-cstr name))) (set! found k))))
+    (if (>= found 0) found (section h segment name flags))))
+;;; Bytes with no symbol of their own yet: where in the section they are.
+(defn append [(h u64) (sect i64) (b (ptr u8)) (n i64) (align i64)] (-> i64)
+  (if (= sect asm/SEC-BSS) (asm/bss-reserve! (a h) n align) (asm/sect-append! (a h) sect b n align)))
+;;; A symbol for a place, without a name.
+(defn mark [(h u64) (sect i64) (at i64)] (-> u32)
+  (let [s (sym h c"" (: 0 u8) (: 3 u8))] (asm/sym-def! (a h) s sect at 0) s))
+;;; `s`, declared before, is there after all: with what its definition says of it.
+(defn define [(h u64) (s u32) (sect i64) (at i64) (binding u8) (vis u8)] (-> void)
+  (asm/sym-def! (a h) s sect at 0)
+  (set! (.binding (asm/sym-at (a h) s)) binding)
+  (while (<= (len (.vis (u h))) (cast i64 s)) (push! (mut (field (u h) vis)) (: 0 u8)))
+  (set! (mut (field (u h) vis)) (cast i64 s) (| (get (.vis (u h)) (cast i64 s)) vis)))
+;;; How a place holds an address, where the assembler's kinds do not say: from the
+;;; start of a section, less another, or as far as its entry in the table.
+(const IN-SECTION unwind/R-TEXT64)
+(const LESS-64 unwind/R-SUB64)
+(const LESS-32 unwind/R-SUB32)
+(const TABLE-32 unwind/R-GOT-PC32)
+;;; The linker puts `target` at `at` so; what is there already becomes `more` more.
+(defn fix [(h u64) (sect i64) (at i64) (target u32) (kind i64) (plus i64) (more i64)] (-> void)
+  (when (!= more 0)
+    (let [b (asm/sect-buf (a h) sect)] (buf/patch64! b at (+ (buf/read64 b at) (p/cast u64 more)))))
+  (asm/reloc! (a h) sect at target kind plus))
 (defn memory-routine [(h u64) (code i64)] (-> u32)
   (asm/runtime-sym! (a h)
     (cond (= code op/OP-MEMCPYV) "memcpy"
@@ -220,49 +252,34 @@
 (export-c [switchbr :as "sg_switchbr"])
 (export-c [call :as "sg_call"])
 
-;;; Inline instruction sequences with fixed registers. The allocator
-;;; places the inputs in x0..xN and takes the result from x0. A non-returning
-;;; transfer has no live outputs or continuation in this frame.
-(defn pinned [(h u64) (args (mut (ArrayList u32))) (code (slice u8)) (writes u64) (returns bool)] (-> u32)
-  (let [(mut regs) (ArrayList::new [u32] (malloc-allocator))]
-    (for i (range 0 (len args)) (push! (mut regs) (cast u32 i)))
-    (let [result (cir/shimcall! (f h) (cir/none) (p/cast (ptr (ArrayList u32)) args)
-                                (p/cast (ptr (ArrayList u32)) (mut regs))
-                                (if returns (: 0 u32) (: 255 u32)) writes code
-                                (if returns op/T-I64 op/T-VOID))]
-      (free! (mut regs))
-      result)))
-(defn stack-pointer [(h u64)] (-> u32)
-  (let [(mut args) (ArrayList::new [u32] (malloc-allocator))
-        (mut code) (ArrayList::new [u8] (malloc-allocator))]
-    (isa/encode! (mut code) isa/ADD-IMM 1 0 31 0 0)
-    (let [v (pinned h (mut args) (slice code) (: 1 u64) true)]
-      (free! (mut args)) (free! (mut code)) v)))
-(defn strip-return-address [(h u64) (pc u32)] (-> u32)
-  (let [(mut args) (ArrayList::new [u32] (malloc-allocator))
-        (mut code) (ArrayList::new [u8] (malloc-allocator))]
-    (push! (mut args) pc)
-    ;; XPACLRI only operates on LR. Keep the function return address in
-    ;; x16 for the duration of the sequence, including in leaf functions.
-    (isa/encode! (mut code) isa/ORR 1 16 31 30 0)
-    (isa/encode! (mut code) isa/ORR 1 30 31 0 0)
-    (isa/encode! (mut code) isa/XPACLRI 0 0 0 0 0)
-    (isa/encode! (mut code) isa/ORR 1 0 31 30 0)
-    (isa/encode! (mut code) isa/ORR 1 30 31 16 0)
-    (let [v (pinned h (mut args) (slice code) (: 0x10001 u64) true)]
-      (free! (mut args)) (free! (mut code)) v)))
-(defn resume-frame [(h u64) (values (ptr u32))] (-> void)
-  (let [(mut args) (ArrayList::new [u32] (malloc-allocator))
-        (mut code) (ArrayList::new [u8] (malloc-allocator))]
-    (for i (range 0 5) (push! (mut args) (p/load (p/index values i))))
-    (isa/encode! (mut code) isa/ADD-IMM 1 31 2 0 0)
-    (isa/encode! (mut code) isa/ORR 1 29 31 3 0)
-    (isa/encode! (mut code) isa/BR 4 0 0 0 0)
-    (pinned h (mut args) (slice code) (: 0 u64) false)
-    (free! (mut args)) (free! (mut code)) (do)))
-(export-c [stack-pointer :as "sg_stack_pointer"])
-(export-c [strip-return-address :as "sg_strip_return_address"])
-(export-c [resume-frame :as "sg_resume_frame"])
+;;; Machine code where it stands, with each argument in the register `at` names
+;;; and each result, of CIR type `types`, in the register `from` names. It may
+;;; also write the registers of `clobbers`. Returns the first result; the others
+;;; are numbered after it. Values on the frame may be reached through registers
+;;; only the emitter uses, so an argument in one of those comes after all that
+;;; are not, and a result in one before.
+(defn assembly [(h u64) (n i64) (args (ptr u32)) (at (ptr u32)) (results i64) (types (ptr u8)) (from (ptr u32))
+                (clobbers u64) (code (ptr u8)) (bytes i64)] (-> u32)
+  (let [(mut vs) (ArrayList::new [u32] (malloc-allocator))
+        (mut regs) (ArrayList::new [u32] (malloc-allocator))
+        (mut text) (ArrayList::new [u8] (malloc-allocator))]
+    (for i (range 0 bytes) (push! (mut text) (p/load (p/index code i))))
+    (for i (range 0 n)
+      (push! (mut vs) (p/load (p/index args i)))
+      (push! (mut regs) (p/load (p/index at i))))
+    (let [call (cir/shimcall! (f h) (cir/none) (p/cast (ptr (ArrayList u32)) (mut vs))
+                              (p/cast (ptr (ArrayList u32)) (mut regs))
+                              (if (> results 0) (p/load from) (: 255 u32)) clobbers (slice text)
+                              (if (> results 0) (cast i64 (p/load types)) op/T-VOID))]
+      (for i (range 1 results)
+        (cir/shim-result! (f h) call (cast i64 (p/load (p/index types i))) (p/load (p/index from i))))
+      (free! (mut vs)) (free! (mut regs)) (free! (mut text))
+      call)))
+;;; The word `at` bytes into that code names `symbol`, by the assembler's `kind`.
+(defn assembly-fix [(h u64) (call u32) (at u32) (kind u32) (symbol u32)] (-> void)
+  (cir/shim-fix! (f h) call at kind symbol))
+(export-c [assembly :as "sg_assembly"])
+(export-c [assembly-fix :as "sg_assembly_fix"])
 
 ;;; A return of several values, each in the next register of its kind.
 (defn returns [(h u64) (n i64) (vals (ptr u32))] (-> void)
@@ -344,3 +361,7 @@
 (export-c [debug-data :as "sg_debug_data"])
 (export-c [debug-section :as "sg_debug_section"])
 (export-c [debug-reloc :as "sg_debug_reloc"])
+;;; The function just read, as text, if `SG_SHOW` is its name.
+(defn show [(h u64)] (-> void)
+  (let [name (libc/getenv c"SG_SHOW")]
+    (when (and (!= name (p/cast (ptr i8) 0)) (= (str/from-cstr name) (.name (f h)))) (dump/cir (f h)))))

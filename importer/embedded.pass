@@ -1,0 +1,94 @@
+# Assembly that is a module's own and no function's: `global_asm!`, and functions
+# written in nothing else. The assembler makes an object file of it, and what that
+# holds is put with what is compiled here: each section at the end of the one of its
+# name, each symbol where it is then, and each address filled in by the linker.
+
+library
+
+use "native.asm" as asm;
+use "rustc.assembler" as text;
+use "rustc.bridge" as to;
+use "rustc.calls" as calls;
+use "rustc.held" as held;
+use "rustc.llvm" as llvm;
+use "rustc.object" as object;
+
+const NO-CONTENTS = 1;       # zeros, which the file does not have
+const THREAD-ZEROS = 0x12;
+
+# The object, read before the functions are: what it refers to has to be kept.
+fn read!(s: ref[held::State]) -> void {
+  bind { source = text::module-text(s.module); o = address(s, embedded); } {
+    unless(text::blank?(source)) {
+      bind { wrong = text::assemble(source, text::triple(s.module), s.cpu, s.features, address(o, file)); } {
+        if(len(wrong) > 0, held::fault!(s, wrong, llvm::nothing()), do {
+          object::read!(o);
+          for p in range(0, len(o.parts)) { when(kind-of(o, p) == THREAD-ZEROS) { held::fault!(s, "each thread's zeros in assembly", llvm::nothing()); }; };
+          for k in range(0, len(o.symbols)) { symbol-seen!(s, element(address(o, symbols), k)); };
+          for k in range(0, len(o.fixes)) { when(fix-kind(element(address(o, fixes), k)) < 0) { held::fault!(s, "address in a module's assembly", llvm::nothing()); }; };
+        });
+      };
+    };
+    text::forget(source);
+  };
+}
+fn part-at(o: ref[object::Object], k: i64) -> ref[object::Part] = element(address(o, parts), k);
+fn kind-of(o: ref[object::Object], k: i64) -> i64 = let p = part-at(o, k) in p.flags & 255;
+fn symbol-seen!(s: ref[held::State], y: ref[object::Symbol]) -> void {
+  choose {
+    y.part < 0 - 1 => held::fault!(s, "symbol that is a number, in assembly", llvm::nothing());
+    y.part < 0 and starts-plainly?(y) => bind { g = llvm::named(s.module, text::piece(y.name, 1, len(y.name))); } {
+      unless(llvm::nothing?(g)) { held::facts-known-set!(s, llvm::address-of(g), typed[u32](1)); };
+    };
+    else => do { };
+  };
+}
+fn starts-plainly?(y: ref[object::Symbol]) -> bool = llvm::starts?(y.name, "_");
+
+# The writer's kind for how a place holds an address, or -1 if it has none.
+fn fix-kind(x: ref[object::Fix]) -> i64 = choose {
+  x.kind == object::FIX-ADDRESS and x.of-part => if(x.size == 8, to::IN-SECTION, 0 - 1);
+  x.kind == object::FIX-ADDRESS => if(x.size == 8, asm::R-ABS64, if(x.size == 4, asm::R-ABS32, 0 - 1));
+  x.of-part => 0 - 1;
+  x.kind == object::FIX-DIFFERENCE => if(x.size == 8, to::LESS-64, if(x.size == 4, to::LESS-32, 0 - 1));
+  x.kind == object::FIX-BRANCH => asm::R-BRANCH26;
+  x.kind == object::FIX-PAGE => asm::R-PAGE21;
+  x.kind == object::FIX-OFFSET => asm::R-PAGEOFF12;
+  x.kind == object::FIX-TABLE-PAGE or x.kind == object::FIX-THREAD-PAGE => asm::R-GOT-PAGE21;
+  x.kind == object::FIX-TABLE-OFFSET or x.kind == object::FIX-THREAD-OFFSET => asm::R-GOT-PAGEOFF12;
+  x.kind == object::FIX-TABLE => if(x.size == 4, to::TABLE-32, 0 - 1);
+  else => 0 - 1;
+};
+
+# With what is compiled.
+fn embed!(s: ref[held::State]) -> void {
+  bind { o = address(s, embedded); var sections = list[i64]; var bases = list[i64]; var starts = list[u32]; var symbols = list[u32]; } {
+    for k in range(0, len(o.parts)) {
+      bind { p = part-at(o, k); } {
+        bind { into = if(kind-of(o, k) == NO-CONTENTS, asm::SEC-BSS, to::section-for(s.h, llvm::kept-name(p.segment), llvm::kept-name(p.name), as[u32](p.flags))); } {
+          push!(borrow(sections), into);
+          push!(borrow(bases), to::append(s.h, into, if(kind-of(o, k) == NO-CONTENTS, zero[ref[u8]], object::contents(o, p)), p.size, p.align));
+          push!(borrow(starts), to::mark(s.h, into, bases[k]));
+        };
+      };
+    };
+    for k in range(0, len(o.symbols)) {
+      bind { y = element(address(o, symbols), k); } {
+        bind { symbol = if(starts-plainly?(y), calls::routine(s, text::piece(y.name, 1, len(y.name))), to::sym(s.h, llvm::kept-name(y.name), typed[u8](1), typed[u8](8))); } {
+          push!(borrow(symbols), symbol);
+          if(y.part >= 0,
+             to::define(s.h, symbol, sections[y.part], bases[y.part] + y.at, choose { not(y.outside) => typed[u8](0); y.weak => typed[u8](2); else => typed[u8](1); },
+                        as[u8](if(y.hidden, 2, 0) | if(y.kept, 16, 0))),
+             do { });
+        };
+      };
+    };
+    for x in o.fixes {
+      to::fix(s.h, sections[x.part], bases[x.part] + x.at, if(x.of-part, starts[x.symbol], symbols[x.symbol]), fix-code(x), x.plus,
+              if(x.of-part, bases[x.symbol] - address-of-part(o, x.symbol), 0));
+    };
+    free!(borrow(sections)); free!(borrow(bases)); free!(borrow(starts)); free!(borrow(symbols));
+  };
+}
+fn address-of-part(o: ref[object::Object], k: i64) -> i64 = let p = part-at(o, k) in p.address;
+fn fix-code(x: object::Fix) -> i64 { bind { var y = x; } { fix-kind(borrow(y)); }; }

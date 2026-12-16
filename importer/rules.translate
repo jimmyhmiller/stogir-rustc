@@ -1,0 +1,60 @@
+# What each of LLVM's operations is in CIR.
+translate rustc.llvm-ops into native-backend.cir.ops
+through rustc.held
+
+# Of a type: the bits of a scalar or of each lane, how many lanes, and what it
+# is; `scalar` is an integer or a pointer one word holds, `number` such a word
+# of at most 64 bits, and `wide` an integer of several words.
+given width(t: type): number
+given lanes(t: type): number
+given words(t: type): number
+given vector(t: type): test
+given mask(t: type): test
+given real(t: type): test
+given scalar(t: type): test
+given integer(t: type): test
+given small(t: type): test
+given wide(t: type): test
+# Types made from others, lane for lane.
+given int(w: number): type
+given float(w: number): type
+given ints(t: type, w: number): type
+given reals(t: type, w: number): type
+given truth(t: type): type
+given bits-of(t: type): type
+given lane-type(t: type): type
+
+# LLVM's comparisons, and CIR's numbers for them.
+number eq = 32
+number ne = 33
+number ugt = 34
+number uge = 35
+number ult = 36
+number ule = 37
+number sgt = 38
+number sge = 39
+number slt = 40
+number sle = 41
+# And of reals.
+number oeq = 1
+number ogt = 2
+number oge = 3
+number olt = 4
+number ole = 5
+number one = 6
+number ord = 7
+number uno = 8
+number ueq = 9
+number ugt-real = 10
+number uge-real = 11
+number ult-real = 12
+number ule-real = 13
+number une = 14
+form order(p: number): number => cases(p - 32, 0, 1, 8, 9, 6, 7, 4, 5, 2, 3)
+form signed-order(p: number): test => p >= sgt
+
+with integers.translate
+with vectors.translate
+with reals.translate
+with memory.translate
+with neon.translate
