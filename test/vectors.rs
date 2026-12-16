@@ -101,6 +101,51 @@ mod table {
     }
 }
 
+/// Eight rows of vectors turned into columns: more whole registers alive across
+/// calls than a callee keeps all of.
+#[cfg(target_arch = "aarch64")]
+mod turned {
+    use std::arch::aarch64::*;
+    #[derive(Clone, Copy)]
+    #[repr(C, align(16))]
+    pub struct V { neon: int16x8_t }
+    #[inline]
+    fn vtrq32(a: int16x8_t, b: int16x8_t) -> (int16x8_t, int16x8_t) {
+        unsafe {
+            let r = vtrnq_s32(vreinterpretq_s32_s16(a), vreinterpretq_s32_s16(b));
+            (vreinterpretq_s16_s32(r.0), vreinterpretq_s16_s32(r.1))
+        }
+    }
+    #[inline(never)]
+    pub fn transpose(data: [V; 8]) -> [V; 8] {
+        unsafe {
+            let (q0, q2) = vtrq32(data[0].neon, data[2].neon);
+            let (q1, q3) = vtrq32(data[1].neon, data[3].neon);
+            let (q4, q6) = vtrq32(data[4].neon, data[6].neon);
+            let (q5, q7) = vtrq32(data[5].neon, data[7].neon);
+            let b1 = vtrnq_s16(q0, q1);
+            let b2 = vtrnq_s16(q2, q3);
+            let b3 = vtrnq_s16(q4, q5);
+            let b4 = vtrnq_s16(q6, q7);
+            [
+                V { neon: vcombine_s16(vget_low_s16(b1.0), vget_low_s16(b3.0)) },
+                V { neon: vcombine_s16(vget_low_s16(b1.1), vget_low_s16(b3.1)) },
+                V { neon: vcombine_s16(vget_low_s16(b2.0), vget_low_s16(b4.0)) },
+                V { neon: vcombine_s16(vget_low_s16(b2.1), vget_low_s16(b4.1)) },
+                V { neon: vcombine_s16(vget_high_s16(b1.0), vget_high_s16(b3.0)) },
+                V { neon: vcombine_s16(vget_high_s16(b1.1), vget_high_s16(b3.1)) },
+                V { neon: vcombine_s16(vget_high_s16(b2.0), vget_high_s16(b4.0)) },
+                V { neon: vcombine_s16(vget_high_s16(b2.1), vget_high_s16(b4.1)) },
+            ]
+        }
+    }
+    pub fn show() {
+        let a: [[i16; 8]; 8] = std::array::from_fn(|i| std::array::from_fn(|j| (i * 8 + j) as i16 + 1));
+        let r: [[i16; 8]; 8] = unsafe { std::mem::transmute(transpose(std::mem::transmute(a))) };
+        for row in r { println!("{row:?}") }
+    }
+}
+
 fn main() {
     all();
     let mut h = 1;
@@ -123,4 +168,6 @@ fn main() {
             println!("table {:x?}", table::asked(black_box(&ctrl), tag));
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    turned::show();
 }
