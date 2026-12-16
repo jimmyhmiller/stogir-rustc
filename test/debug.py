@@ -6,11 +6,13 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+import host
+
 root = Path(__file__).resolve().parents[1]
 build = Path(os.environ.get("SG_OUT", root.parent / "out/rustc"))
 env = {k: v for k, v in os.environ.items() if not k.startswith(("SG_", "DECLARATIVE_"))}
 env["PATH"] = env.get("LLVM_PREFIX", "/opt/homebrew/opt/llvm") + "/bin:" + env["PATH"]
-env["SDKROOT"] = subprocess.check_output([root / "tools/sdk.sh"], text=True).strip()
+env = host.settings(env)
 env["SG_ONLY"] = "1"
 source = root / "test/locals.rs"
 line = next(i for i, s in enumerate(source.read_text().splitlines(), 1) if "// Break here" in s)
@@ -38,7 +40,7 @@ def check(folder, level, *how):
     run(
         "rustc",
         "+nightly-2026-08-20",
-        "-Zcodegen-backend=" + str(build / "night/libstogir.dylib"),
+        "-Zcodegen-backend=" + str(host.plugin(build)),
         f"-Copt-level={level}",
         "-Ccodegen-units=1",
         *(how or ["-Cembed-bitcode=no"]),
@@ -129,7 +131,7 @@ with tempfile.TemporaryDirectory(prefix="rustc-variables-", dir=build) as tmp:
     folder = Path(tmp)
     del env["SG_LOG"], env["SG_PHASES"]
     truth = shown(folder, "truth")
-    native = "-Zcodegen-backend=" + str(build / "night/libstogir.dylib")
+    native = "-Zcodegen-backend=" + str(host.plugin(build))
     least = sum(map(len, shown(folder, "llvm", "-Copt-level=3").values())) * 9 // 10
     for how in (["-Copt-level=1"], ["-Copt-level=2"], ["-Copt-level=3"], ["-Copt-level=3", "-Clto=fat"]):
         found = shown(folder, "native", native, *how)

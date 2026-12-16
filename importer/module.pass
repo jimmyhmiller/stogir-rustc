@@ -12,6 +12,9 @@ use "rustc.embedded" as embedded;
 use "rustc.held" as held;
 use "rustc.llvm" as llvm;
 use "rustc.llvm-ops" as ops;
+use "rustc.objects" as objects;
+use "rustc.places" as places;
+use "rustc.same" as same;
 use "rustc.walk" as walk;
 
 fn true?(x: i32) -> bool = x != typed[i32](0);
@@ -59,16 +62,19 @@ fn keep-first!(s: ref[held::State]) -> void {
     };
   };
 }
+# On Macs the order in the file is the order of the calls; in ELF the linker has the
+# numbers, from the sections' names, and those of one number are in the file's.
 fn list-first!(s: ref[held::State]) -> void {
   bind { g = llvm::named(s.module, FIRST); } {
     unless(llvm::nothing?(g)) {
-      bind { c = llvm::LLVMGetInitializer(g); to-section = section(s, "__DATA", "__mod_init_func", as[u32](type-flags("mod_init_funcs"))); } {
-        bind { n = first-count(s, c); var zeros = repeat[u8](8 * n, typed[u8](0)); } {
-          bind { base = to::append(s.h, to-section, element(borrow(zeros), 0), 8 * n, 8); } {
-            for k in range(0, n) {
-              bind { var place = 0; } {
-                for j in range(0, n) { when(before?(c, j, k)) { set place = place + 1; }; };
-                to::reloc(s.h, to-section, base + 8 * place, held::symbols-get(s, llvm::address-of(first-part(c, k, 1))), 0);
+      bind { c = llvm::LLVMGetInitializer(g); } {
+        bind { n = first-count(s, c); var zeros = repeat[u8](8, typed[u8](0)); } {
+          for place in range(0, n) {
+            bind { k = first-at(c, n, place); } {
+              bind { to-section = places::first-calls(s, first-number(c, k)); } {
+                bind { at = to::append(s.h, to-section, element(borrow(zeros), 0), 8, 8); } {
+                  to::reloc(s.h, to-section, at, held::symbols-get(s, llvm::address-of(first-part(c, k, 1))), 0);
+                };
               };
             };
           };
@@ -76,6 +82,13 @@ fn list-first!(s: ref[held::State]) -> void {
         };
       };
     };
+  };
+}
+# The one that `place` others come before.
+fn first-at(c: ref[llvm::LLVMOpaqueValue], n: i64, place: i64) -> i64 {
+  bind { var found = 0; } {
+    for k in range(0, n) { when((count j in range(0, n) : before?(c, j, k)) == place) { set found = k; }; };
+    found;
   };
 }
 
@@ -98,6 +111,7 @@ fn section-end?(name: String) -> bool = llvm::starts?(name, "\x1;section$start$"
 # them, which the writer adds.
 fn name-of(s: ref[held::State], g: ref[llvm::LLVMOpaqueValue]) -> ref[i8] { bind { name = llvm::name-text(g); } { choose {
   len(name) == 0 => new-name!(s);
+  to::elf?(s.h) => if(llvm::starts?(name, "\x1;"), llvm::after(llvm::value-name(g), 1), llvm::value-name(g));
   section-end?(name) => llvm::after(llvm::value-name(g), 1);
   llvm::starts?(name, "\x1;_") => llvm::after(llvm::value-name(g), 2);
   llvm::starts?(name, "\x1;") => do { held::fault!(s, "name", g); llvm::value-name(g); };
@@ -106,14 +120,20 @@ fn name-of(s: ref[held::State], g: ref[llvm::LLVMOpaqueValue]) -> ref[i8] { bind
 fn new-name!(s: ref[held::State]) -> ref[i8] { set s.unnamed = s.unnamed + 1; llvm::numbered(s.unnamed - 1); }
 
 # What the writer is told of a symbol: 2 hidden, 3 of this file alone, and 4 each
-# thread's own, 8 with its name as it is, 16 kept by the linker.
+# thread's own, 8 with its name as it is, 16 kept by the linker, 32 that others see
+# but do not take the place of.
 fn visibility(s: ref[held::State], g: ref[llvm::LLVMOpaqueValue]) -> i64 =
-  choose { llvm::LLVMGetLinkage(g) == llvm::LLVMPrivateLinkage => 3; llvm::LLVMGetVisibility(g) == llvm::LLVMHiddenVisibility => 2; else => 0; }
+  choose {
+    llvm::LLVMGetLinkage(g) == llvm::LLVMPrivateLinkage => 3;
+    llvm::LLVMGetVisibility(g) == llvm::LLVMHiddenVisibility => 2;
+    llvm::LLVMGetVisibility(g) == llvm::LLVMProtectedVisibility => objects::PROTECTED;
+    else => 0;
+  }
     | if(variable?(g) and true?(llvm::LLVMIsThreadLocal(g)), 4, 0) | if(section-end?(llvm::name-text(g)), 8, 0) | if(keeping(s, g) == RETAINED, 16, 0);
 
 fn declare!(s: ref[held::State], g: ref[llvm::LLVMOpaqueValue]) -> void {
   unless(keeping(s, g) == A-LIST) {
-    unless(linkage?(g) and llvm::LLVMGetVisibility(g) != llvm::LLVMProtectedVisibility) { held::fault!(s, "linkage or visibility", g); };
+    unless(linkage?(g) and (to::elf?(s.h) or llvm::LLVMGetVisibility(g) != llvm::LLVMProtectedVisibility)) { held::fault!(s, "linkage or visibility", g); };
     held::symbols-set!(s, llvm::address-of(g),
       to::sym(s.h, name-of(s, g), choose { walk::local?(g) => BINDS-LOCALLY; weak?(g) => BINDS-WEAKLY; else => BINDS-GLOBALLY; }, as[u8](visibility(s, g))));
   };
@@ -158,7 +178,11 @@ fn declare-variables!(s: ref[held::State], nameless: bool) -> void {
 # What rustc promises of a function's pointers. A reference is the only way to its
 # memory while the function runs, if anything changes that; a shared one to what has
 # no cell in it is not written through either; and a function may be known to keep
-# nothing that can be written through once it has returned.
+# nothing that can be written through once it has returned. What is passed by value,
+# or is to hold the result, is a variable of the function's own: when it returns that
+# is no more, and what its address was as a number says nothing of the caller's.
+fn of-callee?(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], at: i64) -> bool =
+  walk::attribute?(f, s.numbers.attributes.sret, at) or walk::attribute?(f, s.numbers.attributes.dead-on-return, at);
 fn promise!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {
   bind { var sole = typed[u64](0); var unwritten = typed[u64](0); var lets-go = typed[u64](0); var forgets = typed[u64](0); var at = 0; } {
     for i in range(0, as[i64](llvm::LLVMCountParams(f))) {
@@ -172,7 +196,7 @@ fn promise!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {
             when(walk::attribute?(f, s.numbers.attributes.captures, i + 1)) {
               bind { kept = llvm::LLVMGetEnumAttributeValue(llvm::LLVMGetEnumAttributeAtIndex(f, as[u32](i + 1), s.numbers.attributes.captures)); } {
                 unless(keeps-provenance?(kept)) { set lets-go = lets-go | bit; };
-                when(kept == typed[u64](0)) { set forgets = forgets | bit; };
+                when(kept == typed[u64](0) or (not(keeps-provenance?(kept)) and of-callee?(s, f, i + 1))) { set forgets = forgets | bit; };
               };
             };
           };
@@ -187,58 +211,14 @@ fn promise!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {
 # else does; the last two are that it can be written through.
 fn keeps-provenance?(captures: u64) -> bool = (captures & typed[u64](12)) == typed[u64](12) or (captures & typed[u64](0xC0)) == typed[u64](0xC0);
 
-# ---------------------------------------------------------------- sections
-
-const THREAD-DATA = typed[u32](0x11);
-const THREAD-VARIABLES = typed[u32](0x13);
-const CODE = typed[u32](0x80000400);
-
-fn section(s: ref[held::State], segment: String, name: String, flags: u32) -> i64 {
-  bind { var at = 0 - 1; } {
-    for k in range(0, len(s.sections)) { when(s.sections[k].segment == segment and s.sections[k].name == name) { set at = s.sections[k].number; }; };
-    if(at >= 0, at, do {
-      bind { n = to::section-for(s.h, llvm::kept-name(segment), llvm::kept-name(name), flags); } {
-        push!(borrow(s.sections), make held::Section { segment = segment; name = name; flags = flags; number = n; });
-        n;
-      };
-    });
-  };
-}
-# Mach-O's numbers for the types and attributes a section may be said to have.
-fn type-flags(name: String) -> i64 = choose {
-  name == "" or name == "regular" => 0;
-  name == "cstring_literals" => 2;
-  name == "4byte_literals" => 3;
-  name == "8byte_literals" => 4;
-  name == "literal_pointers" => 5;
-  name == "mod_init_funcs" => 9;
-  name == "mod_term_funcs" => 10;
-  name == "coalesced" => 11;
-  name == "interposing" => 13;
-  name == "16byte_literals" => 14;
-  name == "thread_local_regular" => 17;
-  else => 0 - 1;
-};
-fn attribute-flags(name: String) -> i64 = choose {
-  name == "" or name == "none" => 0;
-  name == "pure_instructions" => 0x80000000;
-  name == "no_dead_strip" => 0x10000000;
-  name == "live_support" => 0x08000000;
-  else => 0 - 1;
-};
-# `SEGMENT,section,type,attributes`, as the program says where something goes. A
-# section of initializers is that whether it says so or not.
-fn said-section(s: ref[held::State], g: ref[llvm::LLVMOpaqueValue]) -> i64 = section-said(s, g, llvm::section-text(g));
-fn section-said(s: ref[held::State], g: ref[llvm::LLVMOpaqueValue], text: String) -> i64 {
-  do {
-    bind { kind = type-flags(llvm::part-of(text, 2)); more = attribute-flags(llvm::part-of(text, 3)); name = llvm::part-of(text, 1); } {
-      if(kind < 0 or more < 0 or len(name) == 0 or len(name) > 16 or len(llvm::part-of(text, 0)) > 16,
-         do { held::fault!(s, "section", g); 0; },
-         section(s, llvm::part-of(text, 0), name,
-                 as[u32](if(kind != 0, kind, choose { name == "__mod_init_func" => 9; name == "__mod_term_func" => 10; else => 0; }) | more | if(not(llvm::nothing?(g)) and function?(g), 0x80000400, 0))));
-    };
-  };
-}
+# Where the program says `g` goes.
+fn said-section(s: ref[held::State], g: ref[llvm::LLVMOpaqueValue]) -> i64 =
+  places::said(s, g, llvm::section-text(g),
+    places::goods(function?(g), variable?(g) and not(never-written?(g) and no-address?(llvm::LLVMGetInitializer(g))), variable?(g) and true?(llvm::LLVMIsThreadLocal(g))));
+# What is set before the program runs is no constant to it.
+fn never-written?(g: ref[llvm::LLVMOpaqueValue]) -> bool = true?(llvm::LLVMIsGlobalConstant(g)) and not(true?(llvm::LLVMIsExternallyInitialized(g)));
+# Whether nothing of it is an address, which the loader may have to write.
+fn no-address?(c: ref[llvm::LLVMOpaqueValue]) -> bool = llvm::nothing?(c) or not(constants::address-in?(c));
 
 # ---------------------------------------------------------------- variables
 
@@ -255,8 +235,7 @@ fn define!(s: ref[held::State], g: ref[llvm::LLVMOpaqueValue]) -> void {
     unless(llvm::nothing?(c) or keeping(s, g) == A-LIST or keeping(s, g) == JOINED or llvm::LLVMGetLinkage(g) == llvm::LLVMAvailableExternallyLinkage) {
       bind {
         t = held::llvm-type(s, llvm::LLVMGlobalGetValueType(g));
-        # What is set before the program runs is no constant to it.
-        fixed = true?(llvm::LLVMIsGlobalConstant(g)) and not(true?(llvm::LLVMIsExternallyInitialized(g)));
+        fixed = never-written?(g);
         own = true?(llvm::LLVMIsThreadLocal(g));
         said = len(llvm::section-text(g)) > 0;
       } {
@@ -279,14 +258,14 @@ fn contents!(s: ref[held::State], g: ref[llvm::LLVMOpaqueValue], c: ref[llvm::LL
     in-order!(borrow(addresses));
     bind {
       to-section = choose {
-        own => section(s, "__DATA", "__thread_data", THREAD-DATA);
+        own and not(said and to::elf?(s.h)) => places::thread-data(s, true?(llvm::LLVMIsNull(c)));
         said => said-section(s, g);
         fixed => if(len(addresses) > 0, READ-ONLY-ADDRESSES, READ-ONLY);
         else => WRITTEN;
       };
-      storage = if(own, to::sym(s.h, new-name!(s), BINDS-LOCALLY, typed[u8](3)), symbol);
+      storage = if(own and not(to::elf?(s.h)), to::sym(s.h, new-name!(s), BINDS-LOCALLY, typed[u8](3)), symbol);
     } {
-      when(own) { push!(borrow(s.thread-variables), make held::ThreadVariable { descriptor = symbol; storage = storage; }); };
+      when(own and not(to::elf?(s.h))) { push!(borrow(s.thread-variables), make held::ThreadVariable { descriptor = symbol; storage = storage; }); };
       bind { base = to::data(s.h, storage, to-section, element(borrow(bytes), 0), size, align); } {
         # What the optimizer may read of it: not of one that may be another's.
         when(fixed and not(own) and not(weak?(g)) and not(any a in addresses : constants::distance?(a))) { known-contents!(s, g, storage, size, borrow(bytes), borrow(addresses)); };
@@ -315,7 +294,7 @@ fn words-at(x: mut[list[i64]]) -> ref[i64] = if(len(x) == 0, zero[ref[i64]], ele
 # its first contents are.
 fn describe-thread-variables!(s: ref[held::State]) -> void {
   when(len(s.thread-variables) > 0) {
-    bind { into = section(s, "__DATA", "__thread_vars", THREAD-VARIABLES); known = llvm::named(s.module, "_tlv_bootstrap"); var fields = list[u8]; } {
+    bind { into = places::section(s, "__DATA", "__thread_vars", 0x13); known = llvm::named(s.module, "_tlv_bootstrap"); var fields = list[u8]; } {
       for _k in range(0, 24) { push!(borrow(fields), typed[u8](0)); };
       bind { first = if(llvm::nothing?(known), to::sym(s.h, llvm::kept-name("_tlv_bootstrap"), BINDS-GLOBALLY, typed[u8](0)), held::symbols-get(s, llvm::address-of(known))); } {
         for v in s.thread-variables {
@@ -342,7 +321,7 @@ fn tell-objective-c!(s: ref[held::State]) -> void {
         bind { var bytes = list[u8]; both = as[u64](version) | (bits << typed[u64](32)); } {
           for k in range(0, 8) { push!(borrow(bytes), as[u8]((both >> as[u64](8 * k)) & typed[u64](0xFF))); };
           to::data(s.h, to::sym(s.h, new-name!(s), BINDS-LOCALLY, typed[u8](3)),
-                   section-said(s, llvm::nothing(), md::flag-text(s.context, s.module, "Objective-C Image Info Section")), element(borrow(bytes), 0), 8, 4);
+                   places::said(s, llvm::nothing(), md::flag-text(s.context, s.module, "Objective-C Image Info Section"), places::goods(false, true, false)), element(borrow(bytes), 0), 8, 4);
           free!(borrow(bytes));
         };
       };
@@ -356,12 +335,12 @@ fn begin!(s: ref[held::State]) -> void {
   push!(borrow(s.types), held::type-row(held::K-VOID, 0, 0, held::VOID));
 }
 
-# Blocks with a trap within them end there.
-fn note-traps!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {
+# Blocks with a trap within them end there, and so do those that assume what is false.
+fn note-ends!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {
   bind { var u = llvm::LLVMGetFirstUse(f); } {
     while(not(llvm::no-use?(u))) {
       bind { i = llvm::LLVMGetUser(u); } {
-        when(walk::call-of?(i, f)) { held::facts-known-set!(s, walk::fact(llvm::address-of-block(llvm::LLVMGetInstructionParent(i)), walk::FACT-TRAPS), typed[u32](1)); };
+        when(walk::trap-call?(i) or walk::never-call?(i)) { held::facts-known-set!(s, walk::fact(llvm::address-of-block(llvm::LLVMGetInstructionParent(i)), walk::FACT-TRAPS), typed[u32](1)); };
       };
       set u = llvm::LLVMGetNextUse(u);
     };
@@ -414,7 +393,7 @@ fn import!(s: ref[held::State], d: ref[debug::Debug]) -> void {
     while(not(llvm::nothing?(f))) {
       choose {
         llvm::LLVMGetIntrinsicID(f) == typed[u32](0) => do { declare!(s, f); promise!(s, f); };
-        llvm::name-text(f) == "llvm.trap" => note-traps!(s, f);
+        llvm::name-text(f) == "llvm.trap" or llvm::name-text(f) == "llvm.assume" => note-ends!(s, f);
         else => do { };
       };
       set f = llvm::LLVMGetNextFunction(f);
@@ -436,16 +415,33 @@ fn import!(s: ref[held::State], d: ref[debug::Debug]) -> void {
   };
 }
 
-# The module for LTO to read, where LLVM puts it. Linkers leave the segment out,
-# and want its second section wherever there is the first.
+# The module for LTO to read.
 fn embed-bitcode!(s: ref[held::State]) -> void {
-  to::append(s.h, section(s, "__LLVM", "__bitcode", 0), s.bitcode, s.bitcode-size, 1);
-  section(s, "__LLVM", "__cmdline", 0);
+  to::append(s.h, places::bitcode(s), s.bitcode, s.bitcode-size, 1);
+  places::command-line(s);
+}
+
+# Functions whose code came out the same are one, where the address says nothing but
+# what the function does, and none gives way to another module's.
+fn fold!(s: ref[held::State]) -> void {
+  bind { var which = list[u32]; var f = llvm::LLVMGetFirstFunction(s.module); } {
+    while(not(llvm::nothing?(f))) {
+      when(llvm::LLVMGetUnnamedAddress(f) == llvm::LLVMGlobalUnnamedAddr and not(true?(llvm::LLVMIsDeclaration(f))) and not(weak?(f))) {
+        push!(borrow(which), held::symbols-get(s, llvm::address-of(f)));
+      };
+      set f = llvm::LLVMGetNextFunction(f);
+    };
+    same::fold!(s.h, borrow(which));
+    free!(borrow(which));
+  };
 }
 
 # Compile what was read. Its size as an object file, at to::bytes.
 fn compile!(s: ref[held::State], d: ref[debug::Debug]) -> i64 {
-  to::finish-module(s.h);
+  to::compile-module(s.h);
+  # What is told of each function by itself is told of each.
+  when(s.folding and held::optimized(s) and not(s.described)) { fold!(s); };
+  to::place-module(s.h);
   when(s.described) { describe!(s, d); };
   describe-thread-variables!(s);
   embedded::embed!(s);

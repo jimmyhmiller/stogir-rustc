@@ -1,0 +1,195 @@
+# The bytes of a few registers in any order, by what every x86-64 has. One register's
+# lanes of 32 bits go anywhere by one instruction, and lanes of 16 bits within a
+# half by one for each half; so do any of 16 bits in two ways, one for what comes of
+# either half, and bytes as lanes of 16 bits of which one byte is kept, moved or not.
+# What comes of several registers is each one's, put together.
+
+library
+
+use "native.cir-ops" as cop;
+use "rustc.held" as held;
+
+fn simd1(s: ref[held::State], a: u32, what: i64) -> u32 = held::emit(s, cop::OP-SIMD1, cop::T-V128, a, held::NO-WORD, held::NO-WORD, what, 0);
+fn simd2(s: ref[held::State], a: u32, b: u32, what: i64) -> u32 = held::emit(s, cop::OP-SIMD2, cop::T-V128, a, b, held::NO-WORD, what, 0);
+fn both(s: ref[held::State], code: i64, a: u32, b: u32) -> u32 = held::emit(s, code, cop::T-V128, a, b, held::NO-WORD, 0, 0);
+
+# Instructions as sse-lanes.translate names them.
+fn with-byte(op: i64, n: i64) -> i64 = op | 0x1000 | (n << 13);
+const TURNS = 0x160;             # punpcklbw, and those of wider lanes after it
+const TURNS-HIGH = 0x168;
+const ORDER-32 = 0x170;
+const ORDER-LOW = 0x370;         # of the four lanes of 16 bits in the low half
+const ORDER-HIGH = 0x270;
+const TWO-AND-TWO = 0xC6;        # two lanes of 32 bits of one, and two of another
+const BYTES-DOWN = 0x173 | (3 << 22) | (1 << 25);
+const BYTES-UP = 0x173 | (7 << 22) | (1 << 25);
+const PLACES-DOWN = 0x171 | (2 << 22) | (1 << 25);
+const PLACES-UP = 0x171 | (6 << 22) | (1 << 25);
+
+fn arranged(s: ref[held::State], from: mut[list[u32]], order: mut[list[i64]]) -> u32 {
+  bind { var x = 0 - 1; var y = 0 - 1; var more = false; } {
+    for k in range(0, 16) {
+      when(order[k] >= 0) {
+        bind { r = order[k] / 16; } {
+          choose { x < 0 => set x = r; r == x or r == y => do { }; y < 0 => set y = r; else => set more = true; };
+        };
+      };
+    };
+    choose {
+      x < 0 => held::wide-word(s, cop::T-V128, typed[u64](0), typed[u64](0));
+      y < 0 => bytes-of(s, from[x], borrow(order), x);
+      else => bind { made = if(more, held::NO-WORD, of-two(s, borrow(from), borrow(order), x, y)); } {
+        if(made != held::NO-WORD, made, of-each(s, borrow(from), borrow(order)));
+      };
+    };
+  };
+}
+
+# Each register's bytes where they go, with zeros for the others', one over another.
+fn of-each(s: ref[held::State], from: mut[list[u32]], order: mut[list[i64]]) -> u32 {
+  bind { var r = held::NO-WORD; } {
+    for t in range(0, len(from)) {
+      when(any k in range(0, 16) : order[k] >= 0 and order[k] / 16 == t) {
+        bind { kept = both(s, cop::OP-VAND, bytes-of(s, from[t], borrow(order), t), bytes-from(s, borrow(order), t)); } {
+          set r = if(r == held::NO-WORD, kept, both(s, cop::OP-VOR, r, kept));
+        };
+      };
+    };
+    r;
+  };
+}
+fn bytes-from(s: ref[held::State], order: mut[list[i64]], t: i64) -> u32 {
+  bind { var x = list[i64]; } {
+    for k in range(0, 16) { push!(borrow(x), if(order[k] >= 0 and order[k] / 16 == t, 0xFF, 0)); };
+    bind { w = of-numbers(s, borrow(x), 8); } { free!(borrow(x)); w; };
+  };
+}
+fn of-numbers(s: ref[held::State], x: mut[list[i64]], w: i64) -> u32 {
+  bind { var low = typed[u64](0); var high = typed[u64](0); half = 64 / w; } {
+    for k in range(0, half) {
+      set low = low | (as[u64](x[k]) << as[u64](k * w));
+      set high = high | (as[u64](x[half + k]) << as[u64](k * w));
+    };
+    held::wide-word(s, cop::T-V128, low, high);
+  };
+}
+
+# ---------------------------------------------------------------- of two
+
+# Lanes by turns, two of 32 bits of each, or the end of one and the start of the other.
+fn of-two(s: ref[held::State], from: mut[list[u32]], order: mut[list[i64]], x: i64, y: i64) -> u32 {
+  bind { first = two-so(s, borrow(from), borrow(order), x, y); } { if(first != held::NO-WORD, first, two-so(s, borrow(from), borrow(order), y, x)); };
+}
+fn two-so(s: ref[held::State], from: mut[list[u32]], order: mut[list[i64]], x: i64, y: i64) -> u32 {
+  bind { var made = held::NO-WORD; } {
+    for z in range(0, 4) {
+      for high in range(0, 2) {
+        when(made == held::NO-WORD and by-turns?(borrow(order), x, y, 1 << z, high * 8)) {
+          set made = simd2(s, from[x], from[y], if(z == 3, 0x16C + high, if(high == 1, TURNS-HIGH, TURNS) + z));
+        };
+      };
+    };
+    when(made == held::NO-WORD and lanes?(borrow(order), 4) and halves?(borrow(order), x, y)) {
+      set made = simd2(s, from[x], from[y], with-byte(TWO-AND-TWO, order-byte(borrow(order), 4, 0)));
+    };
+    for n in range(1, 16) {
+      when(made == held::NO-WORD and across?(borrow(order), x, y, n)) {
+        set made = both(s, cop::OP-VOR, simd1(s, from[x], with-byte(BYTES-DOWN, n)), simd1(s, from[y], with-byte(BYTES-UP, 16 - n)));
+      };
+    };
+    made;
+  };
+}
+fn by-turns?(order: mut[list[i64]], x: i64, y: i64, b: i64, first: i64) -> bool =
+  (all k in range(0, 16) : order[k] < 0 or order[k] == 16 * if(k / b % 2 == 0, x, y) + first + k / b / 2 * b + k % b);
+fn halves?(order: mut[list[i64]], x: i64, y: i64) -> bool = (all k in range(0, 16) : order[k] < 0 or order[k] / 16 == if(k < 8, x, y));
+fn across?(order: mut[list[i64]], x: i64, y: i64, n: i64) -> bool =
+  (all k in range(0, 16) : order[k] < 0 or order[k] == if(k + n < 16, 16 * x + k + n, 16 * y + k + n - 16));
+
+# Whether whole lanes of `b` bytes are moved, and which one lane `j` is of its register.
+fn lanes?(order: mut[list[i64]], b: i64) -> bool =
+  (all k in range(0, 16) : order[k] < 0 or (order[k] % b == k % b and (all m in range(k / b * b, k) : order[m] < 0 or order[m] / b == order[k] / b)));
+fn lane-at(order: mut[list[i64]], b: i64, j: i64) -> i64 {
+  bind { var r = 0 - 1; } { for k in range(j * b, j * b + b) { when(r < 0 and order[k] >= 0) { set r = order[k] % 16 / b; }; }; r; };
+}
+# Four of them as two bits each, from the `first` on.
+fn order-byte(order: mut[list[i64]], b: i64, first: i64) -> i64 {
+  bind { var x = 0; } { for j in range(0, 4) { set x = x | ((max(0, lane-at(borrow(order), b, first + j)) & 3) << (2 * j)); }; x; };
+}
+
+# ---------------------------------------------------------------- of one
+
+# Bytes of `x`, which is register `t`: where the order says another's, any.
+fn bytes-of(s: ref[held::State], x: u32, order: mut[list[i64]], t: i64) -> u32 {
+  bind { var own = list[i64]; } {
+    for k in range(0, 16) { push!(borrow(own), if(order[k] >= 0 and order[k] / 16 == t, order[k] % 16, 0 - 1)); };
+    bind { r = choose {
+      (all k in range(0, 16) : own[k] < 0 or own[k] == k) => x;
+      lanes?(borrow(own), 4) => simd1(s, x, with-byte(ORDER-32, order-byte(borrow(own), 4, 0)));
+      lanes?(borrow(own), 2) => bind { var places = list[i64]; } {
+        for j in range(0, 8) { push!(borrow(places), lane-at(borrow(own), 2, j)); };
+        bind { w = places-of(s, x, borrow(places)); } { free!(borrow(places)); w; };
+      };
+      by-turns?(borrow(own), 0, 0, 1, 0) => simd2(s, x, x, TURNS);
+      by-turns?(borrow(own), 0, 0, 1, 8) => simd2(s, x, x, TURNS-HIGH);
+      else => in-four(s, x, borrow(own));
+    }; } { free!(borrow(own)); r; };
+  };
+}
+# The low bytes of lanes that are to be low, the high that are to be low, and so on.
+fn in-four(s: ref[held::State], x: u32, own: mut[list[i64]]) -> u32 {
+  bind { var r = held::NO-WORD; } {
+    for to in range(0, 2) {
+      for of in range(0, 2) {
+        bind { var places = list[i64]; var kept = list[i64]; } {
+          for j in range(0, 8) {
+            bind { at = own[2 * j + to]; } { bind { mine = at >= 0 and at % 2 == of; } {
+              push!(borrow(places), if(mine, at / 2, 0 - 1));
+              push!(borrow(kept), if(mine, 0xFF << (8 * to), 0));
+            }; };
+          };
+          when(any j in range(0, 8) : places[j] >= 0) {
+            bind { moved = places-of(s, x, borrow(places)); } {
+              bind { set-right = choose { of == to => moved; to == 0 => simd1(s, moved, with-byte(PLACES-DOWN, 8)); else => simd1(s, moved, with-byte(PLACES-UP, 8)); }; } {
+                bind { part = both(s, cop::OP-VAND, set-right, of-numbers(s, borrow(kept), 16)); } {
+                  set r = if(r == held::NO-WORD, part, both(s, cop::OP-VOR, r, part));
+                };
+              };
+            };
+          };
+          free!(borrow(places)); free!(borrow(kept));
+        };
+      };
+    };
+    r;
+  };
+}
+
+# Lanes of 16 bits: `places` has which goes where, or less than 0 for any.
+fn places-of(s: ref[held::State], x: u32, places: mut[list[i64]]) -> u32 {
+  choose {
+    (all j in range(0, 8) : places[j] < 0 or places[j] / 4 == j / 4) => within-halves(s, x, borrow(places));
+    (all j in range(0, 8) : places[j] < 4) => within-halves(s, simd1(s, x, with-byte(ORDER-32, 0x44)), borrow(places));
+    (all j in range(0, 8) : places[j] < 0 or places[j] >= 4) => within-halves(s, simd1(s, x, with-byte(ORDER-32, 0xEE)), borrow(places));
+    else => both(s, cop::OP-VOR, from-half(s, x, borrow(places), 0), from-half(s, x, borrow(places), 1));
+  };
+}
+fn within-halves(s: ref[held::State], x: u32, places: mut[list[i64]]) -> u32 {
+  bind { low = half-order(borrow(places), 0); high = half-order(borrow(places), 4); } {
+    bind { one = if(low == AS-IT-IS, x, simd1(s, x, with-byte(ORDER-LOW, low))); } {
+      if(high == AS-IT-IS, one, simd1(s, one, with-byte(ORDER-HIGH, high)));
+    };
+  };
+}
+const AS-IT-IS = 0xE4;
+fn half-order(places: mut[list[i64]], first: i64) -> i64 {
+  bind { var x = 0; } { for j in range(0, 4) { set x = x | (if(places[first + j] < 0, j, places[first + j] % 4) << (2 * j)); }; x; };
+}
+fn from-half(s: ref[held::State], x: u32, places: mut[list[i64]], half: i64) -> u32 {
+  bind { var own = list[i64]; var kept = list[i64]; } {
+    for j in range(0, 8) {
+      bind { mine = places[j] >= 0 and places[j] / 4 == half; } { push!(borrow(own), if(mine, places[j], 0 - 1)); push!(borrow(kept), if(mine, 0xFFFF, 0)); };
+    };
+    bind { r = both(s, cop::OP-VAND, places-of(s, x, borrow(own)), of-numbers(s, borrow(kept), 16)); } { free!(borrow(own)); free!(borrow(kept)); r; };
+  };
+}

@@ -82,6 +82,7 @@ record Attributes {
   readonly: u32 = llvm::attribute("readonly");
   readnone: u32 = llvm::attribute("readnone");
   captures: u32 = llvm::attribute("captures");
+  dead-on-return: u32 = llvm::attribute("dead_on_return");
   naked: u32 = llvm::attribute("naked");
 }
 construct Attributes as attributes();
@@ -123,6 +124,7 @@ record State {
   f: ref[cir::Func] = to::f(h);
   level: i64 = level;
   module: ref[llvm::LLVMOpaqueModule] = module;
+  makers: list[Node];        # what gave the operands of the operation in hand (made-by?)
   layout: ref[llvm::LLVMOpaqueTargetData] = llvm::LLVMGetModuleDataLayout(module);
   context: ref[llvm::LLVMOpaqueContext] = llvm::LLVMGetModuleContext(module);
   faults: list[String];
@@ -145,6 +147,7 @@ record State {
   symbol-count: i64;
   numbers: ref[Numbers] = numbers();
   ours-alone: bool;      # a call is made as LLVM would not make it
+  folding: bool;         # functions whose code is the same may be one (rustc.same)
   # What is known of the module's functions and variables, by address: which have
   # to be kept though nothing here refers to them (1), and for the linker too (2);
   # and of functions and blocks (`FACT-`).
@@ -520,6 +523,49 @@ fn make-node(s: ref[State], op: i64, t: u32, count: i64, a: Held, b: Held, c: He
 fn node-of(op: i64, t: u32, count: i64, inst: ref[llvm::LLVMOpaqueValue]) -> Node =
   make Node { op = op; type = t; count = count; a = none(); b = none(); c = none(); d = none(); imm = 0; imm2 = 0; inst = inst; };
 
+# What an access lacks of the strongest order: that what follows is seen after it,
+# that what precedes is seen before it, that all see it in one order.
+fn lacks(order: i32) -> i64 = choose {
+  order == llvm::LLVMAtomicOrderingSequentiallyConsistent => 0;
+  order == llvm::LLVMAtomicOrderingAcquireRelease => 4;
+  order == llvm::LLVMAtomicOrderingAcquire => 6;
+  order == llvm::LLVMAtomicOrderingRelease => 5;
+  else => 7;
+};
+fn access(i: ref[llvm::LLVMOpaqueValue]) -> i64 = let order = llvm::LLVMGetOrdering(i) in
+  if(llvm::LLVMGetVolatile(i) != typed[i32](0), 1, 0) | if(order == llvm::LLVMAtomicOrderingNotAtomic, 0, 2 | (lacks(order) << 2));
+fn instruction-node(s: ref[State], i: ref[llvm::LLVMOpaqueValue], code: i32) -> Node {
+  bind { var n = node-of(as[i64](code), llvm-type(s, llvm::LLVMTypeOf(i)), as[i64](llvm::LLVMGetNumOperands(i)), i); } {
+    choose {
+      code == llvm::LLVMICmp => set n.imm = as[i64](llvm::LLVMGetICmpPredicate(i));
+      code == llvm::LLVMFCmp => set n.imm = as[i64](llvm::LLVMGetFCmpPredicate(i));
+      code == llvm::LLVMLoad or code == llvm::LLVMStore => set n.imm = access(i);
+      # Order between a thread and its own signal handlers is the compiler's alone.
+      code == llvm::LLVMFence => set n.imm = if(llvm::LLVMIsAtomicSingleThread(i) != typed[i32](0), 16, lacks(llvm::LLVMGetOrdering(i)));
+      code == llvm::LLVMAtomicCmpXchg => set n.imm = lacks(llvm::LLVMGetCmpXchgSuccessOrdering(i)) & lacks(llvm::LLVMGetCmpXchgFailureOrdering(i));
+      code == llvm::LLVMAtomicRMW => do { set n.imm = as[i64](llvm::LLVMGetAtomicRMWBinOp(i)); set n.imm2 = lacks(llvm::LLVMGetOrdering(i)); };
+      else => do { };
+    };
+    n;
+  };
+}
+
+# What gave an operand, for a rule that looks at that too: only an instruction, not
+# what a rule made, and one a rule may see as it is.
+fn made-by?(s: ref[State], n: ref[Node], k: i64, op: i64) -> bool {
+  when(reads-memory?(op)) { panic("a rule looks at what gave its operand, which memory decided"); };
+  if(made?(n) or not(instruction?(llvm::LLVMGetOperand(n.inst, as[u32](k)), op)), false, do {
+    while(len(s.makers) <= k) { push!(borrow(s.makers), node-of(0, VOID, 0, llvm::nothing())); };
+    put(borrow(s.makers), k, instruction-node(s, llvm::LLVMGetOperand(n.inst, as[u32](k)), as[i32](op)));
+    whole?(s, maker(s, k));
+  });
+}
+fn instruction?(i: ref[llvm::LLVMOpaqueValue], op: i64) -> bool =
+  llvm::LLVMGetValueKind(i) == llvm::LLVMInstructionValueKind and as[i64](llvm::LLVMGetInstructionOpcode(i)) == op;
+fn reads-memory?(op: i64) -> bool = op == ops::LOAD or op == ops::ATOMICRMW or op == ops::CMPXCHG or op == ops::VA-ARG;
+fn maker(s: ref[State], k: i64) -> ref[Node] = element(address(s, makers), k);
+
+fn optimized(s: ref[State]) -> bool = s.level >= 2;
 fn translated(s: ref[State], n: ref[Node]) -> Held { rules::translate(s, n); }
 fn apply1(s: ref[State], op: i64, t: u32, a: Held, imm: i64) -> Held { bind { var n = make-node(s, op, t, 1, a, none(), none(), none(), imm, 0); } { rules::translate(s, borrow(n)); }; }
 fn apply2(s: ref[State], op: i64, t: u32, a: Held, b: Held, imm: i64) -> Held { bind { var n = make-node(s, op, t, 2, a, b, none(), none(), imm, 0); } { rules::translate(s, borrow(n)); }; }

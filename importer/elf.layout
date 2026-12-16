@@ -1,0 +1,82 @@
+# An ELF relocatable object: what is in each section, what the linker fills in, the
+# symbols, the names of both, and the table that says where each section is.
+use "rustc.elf" as elf;
+file f: elf::File
+
+block header {
+  u8 0x7f  text "ELF"
+  u8 2  u8 1  u8 1  u8 0  u64 0       # 64-bit, little end first, System V
+  u16 1                               # a relocatable object
+  u16 elf::machine()
+  u32 1
+  u64 0  u64 0  u64 sections.at
+  u32 0  u16 64  u16 0  u16 0
+  u16 64  u16 if(elf::all-parts(f) >= elf::MOST, 0, elf::all-parts(f))  u16 elf::or-elsewhere(elf::strings-part(f))
+}
+
+block contents {
+  each p in f.parts {
+    when (elf::stored?(p)) { align p.align }
+    mark
+    when (elf::stored?(p)) { bytes p.from, p.size }
+  }
+}
+
+block before-fixes { align 8 }
+block fixes { each x in f.fixes { u64 x.at  u64 x.to << 32 | x.kind  u64 x.plus } }
+
+# The symbols: the first is none, and those no other file knows come before the others.
+block symbols {
+  each k in range(0, len(f.names)) {
+    u32 if(len(f.names[k].name) == 0, 0,
+           if(f.names[k].shares, place(strings, elf::named-by(f, f.names[k].part)) + elf::before-own(f, f.names[k].part), place(strings, len(f.parts) + k)) - strings.at)
+    u8 f.names[k].binding << 4 | f.names[k].type  u8 f.names[k].seen
+    u16 elf::or-elsewhere(f.names[k].part)
+    u64 f.names[k].at  u64 f.names[k].size
+  }
+}
+block symbol-parts { when (f.wide) { each n in f.names { u32 if(n.part >= elf::MOST, n.part, 0) } } }
+
+block strings {
+  u8 0
+  each k in range(0, len(f.parts)) {
+    mark
+    when (elf::named-by(f, k) == k) { text f.parts[k].before  text f.parts[k].family  text elf::point(f.parts[k])  text f.parts[k].own  u8 0 }
+  }
+  each n in f.names { mark  when (len(n.name) > 0 and not(n.shares)) { text n.name  u8 0 } }
+  mark  text ".symtab"  u8 0
+  mark  text ".strtab"  u8 0
+  mark  text ".note.GNU-stack"  u8 0
+  mark  text ".symtab_shndx"  u8 0
+}
+
+# A section: where its name is, its type and flags, where it is and how large, two
+# numbers whose meaning depends on the type, how it lies, and the size of what it is
+# a table of.
+block before-sections { align 8 }
+block sections {
+  u32 0  u32 0  u64 0  u64 0  u64 0
+  u64 if(elf::all-parts(f) >= elf::MOST, elf::all-parts(f), 0)  u32 if(elf::strings-part(f) >= elf::MOST, elf::strings-part(f), 0)
+  u32 0  u64 0  u64 0
+  each k in range(1, len(f.parts)) {
+    u32 place(strings, elf::named-by(f, k)) + elf::before-family(f, k) - strings.at
+    u32 f.parts[k].type  u64 f.parts[k].flags  u64 0
+    when (f.parts[k].work < 0) {
+      u64 place(contents, k)  u64 f.parts[k].size  u32 0  u32 0  u64 f.parts[k].align  u64 0
+    }
+    when (f.parts[k].work >= 0) {
+      u64 fixes.at + 24 * elf::begins(f, f.parts[k])  u64 24 * elf::how-many(f, f.parts[k])
+      u32 elf::symbols-part(f)  u32 f.parts[k].work  u64 8  u64 24
+    }
+  }
+  u32 place(strings, len(f.parts) + len(f.names)) - strings.at
+  u32 elf::SYMBOLS  u64 0  u64 0  u64 symbols.at  u64 symbols.size  u32 elf::strings-part(f)  u32 f.own  u64 8  u64 24
+  u32 place(strings, len(f.parts) + len(f.names) + 1) - strings.at
+  u32 elf::STRINGS  u64 0  u64 0  u64 strings.at  u64 strings.size  u32 0  u32 0  u64 1  u64 0
+  u32 place(strings, len(f.parts) + len(f.names) + 2) - strings.at
+  u32 elf::BYTES  u64 0  u64 0  u64 strings.at  u64 0  u32 0  u32 0  u64 1  u64 0
+  when (f.wide) {
+    u32 place(strings, len(f.parts) + len(f.names) + 3) - strings.at
+    u32 elf::NUMBERS  u64 0  u64 0  u64 symbol-parts.at  u64 symbol-parts.size  u32 elf::symbols-part(f)  u32 0  u64 4  u64 4
+  }
+}

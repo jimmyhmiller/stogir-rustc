@@ -1,0 +1,88 @@
+# Functions whose code came out the same, where nobody is to tell them apart by
+# their addresses: one is put in the module, and the others are names of it.
+#
+# Two are the same if their bytes are, and the same places in them name what is the
+# same; so finding two can make those who call them the same, and it is done over
+# until nothing more is.
+
+library
+
+use "native-backend.machine" as machine;
+use "rustc.bridge" as to;
+
+# A function that may be one with another: what hashing its code gives, which does
+# not change as names come to be the same, and whether it has been found to be.
+record Body { symbol: u32; code: u64; one: bool; }
+
+fn mixed(h: u64, x: u64) -> u64 = (h ^ x) * typed[u64](0x100000001B3);
+
+fn code-hash(c: ref[machine::Compiled]) -> u64 {
+  bind { var h = typed[u64](0xCBF29CE484222325); } {
+    for b in c.code { set h = mixed(h, as[u64](b)); };
+    for at in c.reloc-at { set h = mixed(h, as[u64](at)); };
+    for kind in c.reloc-kind { set h = mixed(h, as[u64](kind)); };
+    for x in c.unwind { set h = mixed(h, as[u64](x)); };
+    h;
+  };
+}
+
+# What name `k` of the code of `s` is for. What is its own is the same in any.
+fn named(h: u64, s: u32, c: ref[machine::Compiled], k: i64) -> i64 =
+  let kind = c.reloc-kind[k], x = c.reloc-symbol[k] in
+  if(to::own-place?(kind) or not(to::symbol-named?(x, kind)), x,
+     let t = to::placed-as(h, to::symbol-of(x, kind)) in if(t == s, 0 - 1, as[i64](t) + (x - as[i64](to::symbol-of(x, kind)))));
+
+fn whole-hash(h: u64, b: ref[Body]) -> u64 {
+  bind { var all = b.code; c = to::compiled(h, b.symbol); } {
+    for k in range(0, len(c.reloc-symbol)) { set all = mixed(all, as[u64](named(h, b.symbol, c, k))); };
+    all;
+  };
+}
+
+fn same?(h: u64, x: u32, y: u32) -> bool =
+  let a = to::compiled(h, x), b = to::compiled(h, y) in
+  len(a.code) == len(b.code) and len(a.reloc-at) == len(b.reloc-at) and len(a.unwind) == len(b.unwind) and to::placed-alike?(h, x, y)
+    and (all k in range(0, len(a.code)) : a.code[k] == b.code[k])
+    and (all k in range(0, len(a.reloc-at)) : a.reloc-at[k] == b.reloc-at[k] and a.reloc-kind[k] == b.reloc-kind[k] and named(h, x, a, k) == named(h, y, b, k))
+    and (all k in range(0, len(a.unwind)) : a.unwind[k] == b.unwind[k]);
+
+# One look at all of them: how many were found to be another.
+fn look!(h: u64, bodies: mut[list[Body]], slots: mut[list[i64]]) -> i64 {
+  bind { var found = 0; last = len(slots) - 1; } {
+    for k in range(0, len(slots)) { put(borrow(slots), k, 0 - 1); };
+    for k in range(0, len(bodies)) {
+      unless(bodies[k].one) {
+        bind { var at = as[i64](whole-hash(h, element(borrow(bodies), k)) >> typed[u64](7)) & last; var looking = true; } {
+          while(looking) {
+            choose {
+              slots[at] < 0 => do { put(borrow(slots), at, k); set looking = false; };
+              same?(h, bodies[slots[at]].symbol, bodies[k].symbol) => do {
+                to::place-as!(h, bodies[k].symbol, bodies[slots[at]].symbol);
+                put(borrow(bodies), k, make Body { symbol = bodies[k].symbol; code = bodies[k].code; one = true; });
+                set found = found + 1;
+                set looking = false;
+              };
+              else => set at = (at + 1) & last;
+            };
+          };
+        };
+      };
+    };
+    found;
+  };
+}
+
+# Of the functions `which`, whose addresses tell nobody anything.
+fn fold!(h: u64, which: ref[list[u32]]) -> void {
+  bind { var bodies = list[Body]; var slots = list[i64]; } {
+    for s in which { when(to::compiled?(h, s)) { push!(borrow(bodies), make Body { symbol = s; code = code-hash(to::compiled(h, s)); one = false; }); }; };
+    when(len(bodies) > 1) {
+      bind { var size = 16; } {
+        while(size < 2 * len(bodies)) { set size = size * 2; };
+        for _ in range(0, size) { push!(borrow(slots), 0); };
+      };
+      while(look!(h, borrow(bodies), borrow(slots)) > 0) { };
+    };
+    free!(borrow(bodies)); free!(borrow(slots));
+  };
+}

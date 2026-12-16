@@ -8,31 +8,39 @@
 (import "native.cir" :as cir)
 (import "native.cir-ops" :as op)
 (import "native.asm" :as asm)
-(import "native-backend.machine-a64" :as a64)
+(import "native-backend.machine" :as a64)
 (import "native-backend.dump" :as dump)
-(import "native-backend.a64.target" :as isa)
 (import "native-backend.rt.graph" :as graph)
 (import "native-backend.rt.said" :as said)
-(import "rustc.writer" :as writer)
+(import "rustc.elf" :as elf)
+(import "rustc.elf-layout" :as elf-layout)
+(import "rustc.macho" :as macho)
+(import "rustc.macho-layout" :as macho-layout)
 (import "rustc.unwind" :as unwind)
+(import "rustc.objects" :as objects)
 (defstruct FunctionInfo [(text i64) (align i64)])
 (defstruct Unit
   [(ta asm/Asm) (level i32) (work (ptr a64/Work)) (func cir/Func)
    (module (ptr a64/Module)) (functions (ArrayList FunctionInfo)) (debug bool)
+   (same (ArrayList u32))   ; for a symbol, the one whose code is its, if there is another
    (personality u32)   ; what every function with a handler names, once one has been seen
-   (vis (ArrayList u8)) (out buf/Buf) (eh unwind/State)])
+   (vis (ArrayList u8)) (out (ArrayList u8)) (eh unwind/Tables)
+   (elf bool)])   ; what kind of file it is to be: that, or Mach-O
 (defn u :inline (Always) [(h u64)] (-> (ptr Unit)) (p/cast (ptr Unit) h))
 (defn f :inline (Always) [(h u64)] (-> (ptr cir/Func)) (field (u h) func))
 (defn a :inline (Always) [(h u64)] (-> (ptr asm/Asm)) (field (u h) ta))
 
-(defn create [(level i32) (size i32)] (-> u64)
+(defn elf? [(h u64)] (-> bool) (.elf (u h)))
+
+(defn create [(level i32) (size i32) (elf bool)] (-> u64)
   (let [unit (box! (malloc-allocator) Unit
                (Unit :ta (asm/Asm::new) :level level :func (cir/Func::new)
                      :work (if (< level 2) (a64/work-create) (p/cast (ptr a64/Work) 0))
                      :module (if (< level 2) (p/cast (ptr a64/Module) 0)
                                  (box! (malloc-allocator) a64/Module (a64/module-create)))
-                     :functions (ArrayList::new [FunctionInfo] (malloc-allocator)) :debug false :personality (cir/none)
-                     :vis (ArrayList::new [u8] (malloc-allocator)) :out (buf/Buf::new) :eh (unwind/state)))]
+                     :functions (ArrayList::new [FunctionInfo] (malloc-allocator)) :debug false
+                     :same (ArrayList::new [u32] (malloc-allocator)) :personality (cir/none)
+                     :vis (ArrayList::new [u8] (malloc-allocator)) :out (ArrayList::new [u8] (malloc-allocator)) :eh (unwind/tables) :elf elf))]
     ;; Keep the full optimizing pipeline for -Os and -Oz. At -Os only
     ;; duplicate tiny accessors. At -Oz allow single-use and explicit
     ;; inlining only, so ordinary calls never duplicate a function body.
@@ -41,7 +49,7 @@
             limit (if (= size 1) 12 0)]
         (when (> (.small settings) limit) (set! (.small settings) limit))))
     (when (> level 1) (set! (.exact-floats (.settings (.module unit))) true))
-    (unwind/init! (field unit ta))
+    (unwind/begin! (field unit ta) (field unit eh) elf)
     (p/cast u64 unit)))
 (defn allow-threads [(h u64) (count (ptr i64))] (-> void)
   (when (>= (.level (u h)) 2) (set! (.allowed (.module (u h))) count)))
@@ -56,10 +64,11 @@
         (a64/module-free! m)
         (alloc/destroy [a64/Module] (malloc-allocator) m)))
   (free! (field (u h) functions))
+  (free! (field (u h) same))
   (cir/func-free! (f h))
   (asm/asm-free! (a h))
   (free! (field (u h) vis))
-  (buf/buf-free! (field (u h) out))
+  (free! (mut (.out (u h))))
   (alloc/destroy [Unit] (malloc-allocator) (u h)))
 (defn sym [(h u64) (name (ptr i8)) (binding u8) (vis u8)] (-> u32)
   ;; The assembler may have interned runtime symbols since the last declaration.
@@ -75,12 +84,15 @@
     (push! (mut (.sects (a h)))
       (asm/mk-section (str/from-cstr segment) (str/from-cstr name) 0 flags))
     id))
-;;; The section of that name, which is made if there is none.
+;;; The section of that name, which is made if there is none. In ELF several can
+;;; have it, if not the same is said of them.
 (defn section-for [(h u64) (segment (ptr i8)) (name (ptr i8)) (flags u32)] (-> i64)
   (let [(mut found) -1]
     (for k (range 0 (len (.sects (a h))))
       (let [s (asm/sect-at (a h) k)]
-        (when (and (= (.segname s) (str/from-cstr segment)) (= (.sectname s) (str/from-cstr name))) (set! found k))))
+        (when (and (= (.segname s) (str/from-cstr segment)) (= (.sectname s) (str/from-cstr name))
+                   (or (not (elf? h)) (= (.flags s) flags)))
+          (set! found k))))
     (if (>= found 0) found (section h segment name flags))))
 ;;; Bytes with no symbol of their own yet: where in the section they are.
 (defn append [(h u64) (sect i64) (b (ptr u8)) (n i64) (align i64)] (-> i64)
@@ -96,10 +108,10 @@
   (set! (mut (field (u h) vis)) (cast i64 s) (| (get (.vis (u h)) (cast i64 s)) vis)))
 ;;; How a place holds an address, where the assembler's kinds do not say: from the
 ;;; start of a section, less another, or as far as its entry in the table.
-(const IN-SECTION unwind/R-TEXT64)
-(const LESS-64 unwind/R-SUB64)
-(const LESS-32 unwind/R-SUB32)
-(const TABLE-32 unwind/R-GOT-PC32)
+(const IN-SECTION objects/IN-SECTION)
+(const LESS-64 objects/LESS-64)
+(const LESS-32 objects/LESS-32)
+(const TABLE-32 objects/TABLE-32)
 ;;; The linker puts `target` at `at` so; what is there already becomes `more` more.
 (defn fix [(h u64) (sect i64) (at i64) (target u32) (kind i64) (plus i64) (more i64)] (-> void)
   (when (!= more 0)
@@ -129,7 +141,7 @@
   (when (!= personality (cir/none)) (set! (.personality (u h)) personality))
   (if (< (.level (u h)) 2)
       (do (a64/compile-one-in! (f h) (a h) s (.level (u h)) (.debug (u h)) (.work (u h)) text align)
-          (unwind/record! (a h) s (field (u h) eh) personality (.unwind (.out (.work (u h))))))
+          (unwind/record! (a h) (field (u h) eh) s personality (.unwind (.out (.work (u h))))))
       ; Keep a compact, immutable body for the inliner. The builder's
       ; scratch lists can be reused immediately by the next function.
       (let [saved (box! (malloc-allocator) cir/Func (zeroed cir/Func))]
@@ -139,30 +151,73 @@
 
 ;;; Compile what can be named from outside, and what that comes to refer to once
 ;;; calls were replaced, on as many threads as rustc has for this unit beside its
-;;; others. Emission order is always the input order.
-(defn finish-module [(h u64)] (-> i64)
-  (if (< (.level (u h)) 2) 0
+;;; others.
+(defn compile-module [(h u64)] (-> void)
+  (when (>= (.level (u h)) 2)
       (let [m (.module (u h))
-            (mut roots) (ArrayList::new [u32] (malloc-allocator))
-            (mut count) 0]
+            (mut roots) (ArrayList::new [u32] (malloc-allocator))]
         (a64/module-count! m)
         (for s (.order m) (unless (get (.private m) (cast i64 s)) (push! (mut roots) s)))
         (a64/compile-reached! m (a h) (.level (u h)) 1 (slice roots))
+        (free! (mut roots)))))
+
+;;; What was compiled of the function `s`, if anything was: only what is reached is.
+(defn compiled? [(h u64) (s u32)] (-> bool)
+  (let [m (.module (u h))] (and (a64/defines? m (cast i64 s)) (a64/reached? m (cast i64 s)))))
+(defn compiled [(h u64) (s u32)] (-> (ptr a64/Compiled)) (elem (mut (.compiled (.module (u h)))) (cast i64 s)))
+(defn info-of [(h u64) (s u32)] (-> FunctionInfo)
+  (get (.functions (u h)) (get (.position (.module (u h))) (cast i64 s))))
+(defn placed-alike? [(h u64) (x u32) (y u32)] (-> bool)
+  (let [a (info-of h x) b (info-of h y)] (and (= (.text a) (.text b)) (= (.align a) (.align b)))))
+
+;;; Whether the C library has a routine of this name that the backend knows.
+(defn library-routine? [(name String)] (-> bool) (!= (a64/routine-named name) 0))
+
+;;; The function whose code is put in the module for `s`: itself, unless one the
+;;; same has been found.
+(defn placed-as [(h u64) (s u32)] (-> u32)
+  (let [(mut t) s]
+    (while (and (< (cast i64 t) (len (.same (u h)))) (!= (get (.same (u h)) (cast i64 t)) t))
+      (set! t (get (.same (u h)) (cast i64 t))))
+    t))
+(defn place-as! [(h u64) (s u32) (t u32)] (-> void)
+  (while (<= (len (.same (u h))) (cast i64 s)) (push! (mut (field (u h) same)) (cast u32 (len (.same (u h))))))
+  (set! (mut (field (u h) same)) (cast i64 s) t))
+
+;;; How a compiled function says what a place in its code names: something of its
+;;; own, a routine or a symbol, maybe with a distance in the high word.
+(defn own-place? [(kind i64)] (-> bool) (a64/own-place? kind))
+(defn symbol-named? [(x i64) (kind i64)] (-> bool) (< (a64/reloc-target x kind) a64/RUNTIME))
+(defn symbol-of [(x i64) (kind i64)] (-> u32) (cast u32 (a64/reloc-target x kind)))
+
+;;; Emission order is always the input order.
+(defn place-module [(h u64)] (-> i64)
+  (if (< (.level (u h)) 2) 0
+      (let [m (.module (u h))
+            (mut count) 0]
         (for s (.order m)
           (let [i (cast i64 s)]
-            (when (a64/reached? m i)
+            (when (and (a64/reached? m i) (= (placed-as h s) s))
               (let [body (elem (mut (.compiled m)) i)
                     info (get (.functions (u h)) (get (.position m) i))]
                 (set! count (+ count 1))
                 (a64/place-code-in! (a h) s body (.text info) (.align info))
                 ; A handler can come with a function put in place of a call.
-                (unwind/record! (a h) s (field (u h) eh) (.personality (u h)) (.unwind body))))))
-        (free! (mut roots))
+                (unwind/record! (a h) (field (u h) eh) s (.personality (u h)) (.unwind body))))))
+        (for s (.order m)
+          (when (and (a64/reached? m (cast i64 s)) (!= (placed-as h s) s))
+            (define-alias h s (placed-as h s))))
         count)))
 (defn object [(h u64)] (-> i64)
-  (buf/buf-free! (field (u h) out))
-  (set! (.out (u h)) (writer/emit-macho! (a h) (.vis (u h))))
-  (.len (.out (u h))))
+  (free! (mut (.out (u h))))
+  (if (elf? h)
+      (let [(mut file) (elf/arranged (a h) (.vis (u h)))]
+        (set! (.out (u h)) (elf-layout/write (p/cast (ptr elf/File) (mut file))))
+        (elf/free-file! (mut file)))
+      (let [(mut file) (macho/arranged (a h) (.vis (u h)))]
+        (set! (.out (u h)) (macho-layout/write (p/cast (ptr macho/File) (mut file))))
+        (macho/free-file! (mut file))))
+  (len (.out (u h))))
 (defn bytes [(h u64)] (-> (ptr u8)) (.data (.out (u h))))
 (defn block [(h u64)] (-> u32) (cir/new-block! (f h)))
 (defn position [(h u64) (bid u32)] (-> void) (cir/set-block! (f h) bid))
@@ -187,7 +242,8 @@
 (defn branch [(h u64) (d u32)] (-> void) (cir/br! (f h) d))
 (defn ifbr [(h u64) (c u32) (t u32) (e u32)] (-> void) (cir/condbr! (f h) c t e))
 (defn ret [(h u64) (v u32)] (-> void) (if (= v (cir/none)) (cir/ret0! (f h)) (cir/ret1! (f h) v)))
-(defn trap [(h u64)] (-> void) (cir/unreachable! (f h)))
+(defn trap [(h u64)] (-> void) (cir/trap! (f h)))
+(defn never [(h u64)] (-> void) (cir/never! (f h)))
 (defn switchbr [(h u64) (x u32) (d u32) (n i64) (vals (ptr u64)) (targets (ptr u32))] (-> void)
   (let [(mut vs) (ArrayList::new [u64] (malloc-allocator)) (mut ts) (ArrayList::new [u32] (malloc-allocator))]
     (for i (range 0 n) (push! (mut vs) (p/load (p/index vals i))) (push! (mut ts) (p/load (p/index targets i))))
@@ -318,7 +374,7 @@
     (buf/emit-bytes! (asm/sect-buf (a h) sect) data n)
     sect))
 (defn debug-reloc [(h u64) (sect i64) (off i64) (symbol u32)] (-> void)
-  (asm/reloc! (a h) sect off symbol unwind/R-TEXT64 0))
+  (asm/reloc! (a h) sect off symbol objects/IN-SECTION 0))
 ;;; Every function of the unit has a frame record, for who walks the stack by them.
 (defn keep-frames [(h u64)] (-> void) (set! (.keep-frame-pointer (a h)) true))
 ;;; The function begun may be what a library routine is made of.

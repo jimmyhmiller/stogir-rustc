@@ -1,0 +1,40 @@
+# What the rules for vectors ask, and name: those each machine has of its own, and
+# those that are the same for all (vectors.translate).
+
+given shuffled(n: node): value in rustc.vectors
+given of-first-lane(n: node): test in rustc.vectors
+given optimized(): test in rustc.held
+given single?(t: type): test
+given reinterpreted(x: value, t: type): value in rustc.vectors
+given first-lanes(x: value, n: number): value in rustc.vectors
+given last-lanes(x: value, n: number): value in rustc.vectors
+given lane-powers(n: number, w: number): word in rustc.vectors
+given each-half(n: number): word in rustc.vectors
+given low-bytes(n: number): word in rustc.vectors
+given in-order(n: node): value in rustc.vectors
+given picked(x: value, k: value): value in rustc.vectors
+given replaced(x: value, y: value, k: value): value in rustc.vectors
+given lane-taken(x: value, k: number): value in rustc.vectors
+given lane-put(x: value, y: value, k: number): value in rustc.vectors
+given masked-loaded(n: node): value in rustc.vectors
+given masked-stored(n: node): nothing in rustc.vectors
+given joined(t: type, x: value, y: value): value
+given vector-of(lane: type, n: number): type
+given lane-bits(t: type): number
+given packed(t: type): test
+given mask-lane(t: type): number
+given apart?(t: type): test
+
+# Lanes of a width no register has, each in a word of its own.
+form loose(t: type): test          => apart?(t) and lanes(t) > 1 and width(t) % 64 != 0
+form whole-int(t: type): test      => packed(t) and integer(t)
+# Not all of them work on halves, which are made wider and narrower again as alone.
+form whole-real(t: type): test     => packed(t) and real(t) and width(t) != 16
+form whole-any(t: type): test      => packed(t) and real(t)
+# The type that has the same bits in lanes of `w`.
+form lanes-of(t: type, w: number): type => vector-of(int(w), width(t) * lanes(t) / w)
+form double-bits(x)                     => BITCAST:F64(x)
+# One in each lane of a word.
+form each-place(w: number): number      => if w == 8 then 0x0101010101010101 else if w == 16 then 0x0001000100010001 else if w == 32 then 0x0000000100000001 else 1
+# What no machine is to see: some instructions cannot say it.
+rule [o in shl, lshr, ashr] : o(x, const n) when whole-int and n == 0 => x

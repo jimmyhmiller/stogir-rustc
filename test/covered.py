@@ -14,6 +14,8 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import host
+
 root = Path(__file__).resolve().parents[1]
 build = Path(os.environ.get("SG_OUT", root.parent / "out/rustc")).resolve()
 parser = argparse.ArgumentParser(description=__doc__)
@@ -25,9 +27,9 @@ parser.add_argument("--jobs", type=int, default=4)
 args = parser.parse_args()
 tests = args.sources.resolve()
 base = {k: v for k, v in os.environ.items() if not k.startswith(("SG_", "DECLARATIVE_", "RUST", "CARGO", "LLVM_"))}
-base["SDKROOT"] = subprocess.check_output([root / "tools/sdk.sh"], text=True).strip()
+base = host.settings(base)
 rustc = ["rustc", "+nightly-2026-08-20", "-Awarnings", *args.flags.split()]
-backend = "-Zcodegen-backend=" + str(build / "night/libstogir.dylib")
+backend = "-Zcodegen-backend=" + str(host.plugin(build))
 
 
 def read(path, revision):

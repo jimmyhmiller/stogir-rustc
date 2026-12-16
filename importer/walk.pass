@@ -24,7 +24,7 @@ fn function?(v: ref[llvm::LLVMOpaqueValue]) -> bool = llvm::LLVMGetValueKind(v) 
 
 # Facts kept by address, of things aligned so that the low bits are free.
 const FACT-QUIET = typed[u64](1);      # 1 if a function does not throw, 0 if it may
-const FACT-TRAPS = typed[u64](2);      # a block that ends at a trap within it
+const FACT-TRAPS = typed[u64](2);      # a block that ends within it, at a trap or where it cannot come
 const FACT-SYMBOL = typed[u64](3);     # of what a constant is the contents of: its symbol,
 const FACT-ALIGN = typed[u64](4);      # and how it is aligned
 fn fact(v: u64, what: u64) -> u64 = v | what;
@@ -36,8 +36,8 @@ fn call-attribute?(v: ref[llvm::LLVMOpaqueValue], kind: u32, index: i64) -> bool
 const OF-FUNCTION = 0xFFFFFFFF;
 
 # Rust often gives a landing pad to a call that throws nothing. One here is shown
-# not to by what it calls in turn; what is outside, or is being looked at
-# already, may.
+# not to by what it calls in turn; what is outside, but for the C library's own,
+# or is being looked at already, may.
 fn quiet-call?(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], depth: i64) -> bool { choose {
   call-attribute?(i, s.numbers.attributes.nounwind, OF-FUNCTION) => true;
   not(function?(llvm::LLVMGetCalledValue(i))) => false;
@@ -48,7 +48,10 @@ fn quiet-call?(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], depth: i64) -
 fn quiet?(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], depth: i64) -> bool {
   bind { key = fact(llvm::address-of(f), FACT-QUIET); } { bind { known = held::facts-known-get(s, fact(llvm::address-of(f), FACT-QUIET)); } { choose {
     known != held::NO-WORD => known == typed[u32](1);
-    not(local?(f)) or true?(llvm::LLVMIsDeclaration(f)) => false;
+    true?(llvm::LLVMIsDeclaration(f)) => do {
+      bind { r = to::library-routine?(llvm::name-text(f)); } { held::facts-known-set!(s, key, if(r, typed[u32](1), typed[u32](0))); r; };
+    };
+    not(local?(f)) => false;
     else => do {
       held::facts-known-set!(s, key, typed[u32](0));
       bind { r = throws-nothing?(s, f, depth); } { when(r) { held::facts-known-set!(s, key, typed[u32](1)); }; r; };
@@ -166,32 +169,8 @@ fn brought-from(phi: ref[llvm::LLVMOpaqueValue], b: ref[llvm::LLVMOpaqueBasicBlo
 
 # ---------------------------------------------------------------- operations
 
-# What an access lacks of the strongest order: that what follows is seen after it,
-# that what precedes is seen before it, that all see it in one order.
-fn lacks(order: i32) -> i64 = choose {
-  order == llvm::LLVMAtomicOrderingSequentiallyConsistent => 0;
-  order == llvm::LLVMAtomicOrderingAcquireRelease => 4;
-  order == llvm::LLVMAtomicOrderingAcquire => 6;
-  order == llvm::LLVMAtomicOrderingRelease => 5;
-  else => 7;
-};
-fn access(i: ref[llvm::LLVMOpaqueValue]) -> i64 = let order = llvm::LLVMGetOrdering(i) in
-  if(true?(llvm::LLVMGetVolatile(i)), 1, 0) | if(order == llvm::LLVMAtomicOrderingNotAtomic, 0, 2 | (lacks(order) << 2));
-
 fn operation(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], code: i32) -> held::Held {
-  bind { var n = held::node-of(as[i64](code), held::llvm-type(s, llvm::LLVMTypeOf(i)), as[i64](llvm::LLVMGetNumOperands(i)), i); } {
-    choose {
-      code == llvm::LLVMICmp => set n.imm = as[i64](llvm::LLVMGetICmpPredicate(i));
-      code == llvm::LLVMFCmp => set n.imm = as[i64](llvm::LLVMGetFCmpPredicate(i));
-      code == llvm::LLVMLoad or code == llvm::LLVMStore => set n.imm = access(i);
-      # Order between a thread and its own signal handlers is the compiler's alone.
-      code == llvm::LLVMFence => set n.imm = if(true?(llvm::LLVMIsAtomicSingleThread(i)), 16, lacks(llvm::LLVMGetOrdering(i)));
-      code == llvm::LLVMAtomicCmpXchg => set n.imm = lacks(llvm::LLVMGetCmpXchgSuccessOrdering(i)) & lacks(llvm::LLVMGetCmpXchgFailureOrdering(i));
-      code == llvm::LLVMAtomicRMW => do { set n.imm = as[i64](llvm::LLVMGetAtomicRMWBinOp(i)); set n.imm2 = lacks(llvm::LLVMGetOrdering(i)); };
-      else => do { };
-    };
-    rules::translate(s, borrow(n));
-  };
+  bind { var n = held::instruction-node(s, i, code); } { rules::translate(s, borrow(n)); };
 }
 
 # ---------------------------------------------------------------- calls
@@ -394,7 +373,7 @@ fn resumed!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue]) -> void {
     calls::plainly!(borrow(c), held::word-at(s, x, 0));
     calls::made!(s, borrow(c), calls::routine(s, "_Unwind_Resume"), held::NO-WORD, if(s.level >= 2, calls::RESUMES, 0));
     calls::release!(borrow(c));
-    to::trap(s.h);
+    to::never(s.h);
   };
 }
 fn landed(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue]) -> held::Held {
@@ -415,7 +394,7 @@ fn end!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], i: ref[llvm::LLVMOpa
   code == llvm::LLVMCondBr =>
     to::ifbr(s.h, held::word(s, held::value(s, llvm::LLVMGetCondition(i))), block-of(s, llvm::LLVMGetSuccessor(i, typed[u32](0))), block-of(s, llvm::LLVMGetSuccessor(i, typed[u32](1))));
   code == llvm::LLVMSwitch => switched!(s, i);
-  code == llvm::LLVMUnreachable => to::trap(s.h);
+  code == llvm::LLVMUnreachable => to::never(s.h);
   code == llvm::LLVMResume => resumed!(s, i);
   code == llvm::LLVMInvoke => do {
     bind { plain = plain-invoke?(s, i); } {
@@ -461,6 +440,7 @@ fn fill-block!(s: ref[held::State], d: ref[debug::Debug], f: ref[llvm::LLVMOpaqu
         choose {
           must-end?(i) => do { called(s, i); set open = false; };
           stops and trap-call?(i) => do { to::trap(s.h); set open = false; };
+          stops and never-call?(i) => do { to::never(s.h); set open = false; };
           ends?(code) => do {
             bring!(s, b, i, false, s.block);
             bind { from = s.block; } { end!(s, f, i, code); bring!(s, b, i, true, from); };
@@ -474,6 +454,11 @@ fn fill-block!(s: ref[held::State], d: ref[debug::Debug], f: ref[llvm::LLVMOpaqu
 }
 fn trap-call?(i: ref[llvm::LLVMOpaqueValue]) -> bool =
   llvm::LLVMGetInstructionOpcode(i) == llvm::LLVMCall and function?(llvm::LLVMGetCalledValue(i)) and llvm::name-text(llvm::LLVMGetCalledValue(i)) == "llvm.trap";
+# It is assumed that what is false is true.
+fn never-call?(i: ref[llvm::LLVMOpaqueValue]) -> bool =
+  llvm::LLVMGetInstructionOpcode(i) == llvm::LLVMCall and function?(llvm::LLVMGetCalledValue(i)) and llvm::name-text(llvm::LLVMGetCalledValue(i)) == "llvm.assume"
+    and false?(llvm::LLVMGetOperand(i, typed[u32](0)));
+fn false?(x: ref[llvm::LLVMOpaqueValue]) -> bool = llvm::LLVMGetValueKind(x) == llvm::LLVMConstantIntValueKind and llvm::LLVMConstIntGetZExtValue(x) == typed[u64](0);
 
 fn parameters!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {
   for i in range(0, as[i64](llvm::LLVMCountParams(f))) {

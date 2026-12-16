@@ -10,9 +10,11 @@ import sys
 import tempfile
 from pathlib import Path
 
+import host
+
 root = Path(__file__).resolve().parents[1]
 build = Path(os.environ.get("SG_OUT", root.parent / "out/rustc"))
-target = "aarch64-apple-darwin"
+target = host.TARGET
 channel = "+nightly-2026-08-20"
 parser = argparse.ArgumentParser()
 parser.add_argument("--out", type=Path)
@@ -35,7 +37,7 @@ for name in (
     "RUSTC_WORKSPACE_WRAPPER",
 ):
     base.pop(name, None)
-base["SDKROOT"] = subprocess.check_output([root / "tools/sdk.sh"], text=True).strip()
+base = host.settings(base)
 prefix = Path(base.get("LLVM_PREFIX", "/opt/homebrew/opt/llvm"))
 base["PATH"] = str(prefix / "bin") + os.pathsep + base["PATH"]
 
@@ -64,7 +66,7 @@ def check_rustc(tmp, source, alone=False):
             execute(flags, base)
             expected = execute([tmp / "demo"], base)
         log = tmp / (Path(source).stem + "-level-" + level)
-        flags.append("-Zcodegen-backend=" + str(build / "night/libstogir.dylib"))
+        flags.append("-Zcodegen-backend=" + str(host.plugin(build)))
         env = dict(base, SG_LOG=str(log), SG_ONLY="1")
         execute(flags, env)
         rows = [line.split("\t") for line in log.read_text().splitlines()]
@@ -120,6 +122,51 @@ def check_instructions(objects):
     return targets[0]
 
 
+def check_smaller(tmp):
+    """Copies and functions that optimizing leaves out, and those it has to keep."""
+    results = {}
+    for level, more in (("2", []), ("3", []), ("s", []), ("3", ["-Zmerge-functions=disabled"]), ("1", [])):
+        obj = tmp / "smaller.o"
+        execute(
+            ["rustc", channel, "--edition=2021", "test/smaller.rs", "-Awarnings", "--emit=obj", "-Copt-level=" + level,
+             *more, "-Zcodegen-backend=" + str(host.plugin(build)), "-o", obj],
+            dict(base, SG_ONLY="1"),
+        )
+        at = {}
+        for line in execute(["llvm-nm", obj], base).splitlines():
+            found = re.search(r"^([0-9a-f]+) [tT] \S*?((?:triple|odd|count)_\w+)$", line)
+            if found:
+                at[found[2]] = found[1]
+        if len(at) != 7:
+            raise SystemExit(f"Functions missing at -O{level}: {at}")
+        folded = [at[name + "_u"] == at[name + "_i"] for name in ("triple", "odd", "count")]
+        if folded != [level != "1" and not more] * 3 or at["odd_more"] in (at["odd_u"], at["odd_i"]):
+            raise SystemExit(f"Wrong functions are one at -O{level} {more}: {at}")
+        if level != "1":
+            asm = execute(["llvm-objdump", "-dr", "--no-show-raw-insn", obj], base)
+            for name, copies in (("moved", 0), ("wrapped", 0), ("handed", 0), ("looked", 2)):
+                body = re.search(rf"(?m)^[0-9a-f]+ <_{name}>:\n([^\n]+\n)+", asm).group()
+                if body.count("_memcpy") != copies:
+                    raise SystemExit(f"{body.count('_memcpy')} copies in {name} at -O{level}, not {copies}")
+        results[" ".join([level, *more])] = at
+    print("smaller: copies left out and functions folded", flush=True)
+    return results
+
+
+def check_stops(tmp):
+    """Programs that stop where they are to, at every level."""
+    for level in ("0", "1", "2", "3", "s", "z"):
+        execute(["rustc", channel, "--edition=2021", "test/stops.rs", "-Copt-level=" + level,
+                 "-Zcodegen-backend=" + str(host.plugin(build)), "-o", tmp / "stops"], dict(base, SG_ONLY="1"))
+        for x, which, said in (("2", "0", "5"), ("2", "1", "5"), ("6", "1", "3"), ("6", "2", "6")):
+            if execute([tmp / "stops", x, which], base).strip() != said:
+                raise SystemExit(f"stops {x} {which} at -O{level} does not say {said}")
+        for x, which in (("3", "0"), ("7", "0"), ("7", "1"), ("99", "1"), ("7", "2")):
+            execute([tmp / "stops", x, which], base, expect_failure=True)
+    print("stops: where they are to", flush=True)
+    return True
+
+
 def check_frames(tmp):
     results = {}
     for level in ("0", "1", "2", "3"):
@@ -135,7 +182,7 @@ def check_frames(tmp):
                 channel,
                 "--crate-type=rlib",
                 "--edition=2021",
-                "-Zcodegen-backend=" + str(build / "night/libstogir.dylib"),
+                "-Zcodegen-backend=" + str(host.plugin(build)),
                 "-Copt-level=" + level,
                 "-Cembed-bitcode=no",
                 "-Csave-temps",
@@ -225,7 +272,7 @@ def check_scale(tmp):
         execute(
             [
                 *flags,
-                "-Zcodegen-backend=" + str(build / "night/libstogir.dylib"),
+                "-Zcodegen-backend=" + str(host.plugin(build)),
                 "-Csave-temps",
                 "--out-dir",
                 folder,
@@ -293,7 +340,7 @@ def check_instrumented(tmp):
                 command = ["rustc", channel, "--edition=2021", f"test/{source}.rs", "-Awarnings", "-Ccodegen-units=4", what, *flags,
                            "-Cunsafe-allow-abi-mismatch=sanitizer", "-o", program]
                 if native:
-                    command.append("-Zcodegen-backend=" + str(build / "night/libstogir.dylib"))
+                    command.append("-Zcodegen-backend=" + str(host.plugin(build)))
                 log = tmp / (name + ".tsv")
                 execute(command, dict(base, **({"SG_ONLY": "1", "SG_LOG": str(log)} if native else {})))
                 if native and "lto" not in name and len(log.read_text().splitlines()) < 3:
@@ -423,6 +470,8 @@ with tempfile.TemporaryDirectory(prefix="rustc-test-", dir=build) as path:
         "masks": check_rustc(tmp, "test/masks.rs", alone=True),
         "sure": check_rustc(tmp, "test/sure.rs", alone=True),
         "corners": check_rustc(tmp, "test/corners.rs"),
+        "smaller": check_smaller(tmp),
+        "stops": check_stops(tmp),
         "frames": check_frames(tmp),
         "scale": check_scale(tmp),
         "instrumented": check_instrumented(tmp),

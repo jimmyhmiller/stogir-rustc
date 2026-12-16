@@ -1,4 +1,4 @@
-"""Publish immutable local dylibs and Cargo configurations for this build."""
+"""Publish immutable local libraries and Cargo configurations for this build."""
 
 import hashlib
 import json
@@ -10,7 +10,11 @@ from pathlib import Path
 root = Path.cwd()
 target = sys.argv[1]
 sysroot = Path(sys.argv[2]).resolve(strict=True)
-names = ("libstogir.dylib", "libstogir_import.dylib")
+suffix = ".dylib" if sys.platform == "darwin" else ".so"
+names = ("libstogir" + suffix, "libstogir_import" + suffix)
+# Where Apple's headers and libraries are; other systems have one place for theirs.
+sdk = os.environ.get("SDKROOT", "")
+sdk_setting = f"[env]\nSDKROOT = {json.dumps(sdk)}\n" if sdk else ""
 # Cargo fingerprints the spelling of the backend flag. An in-place rebuild
 # at a fixed path otherwise reuses objects from the previous emitter.
 stamp = hashlib.sha256()
@@ -26,12 +30,10 @@ for name in names:
 # A fresh backend path also prevents strict mode from accepting a warm
 # fallback object, or an LLVM control from reusing a native result.
 for mode in ("rustc", "strict", "llvm"):
-    path = dest / (mode + ".dylib")
+    path = dest / (mode + suffix)
     if not path.exists():
         path.symlink_to(names[0])
-    text = f"""[env]
-SDKROOT = {json.dumps(os.environ["SDKROOT"])}
-[build]
+    text = f"""{sdk_setting}[build]
 target = "{target}"
 [target.{target}]
 rustflags = [{json.dumps("-Zcodegen-backend=" + str(path))}]
@@ -52,5 +54,5 @@ rustflags = [{json.dumps("-Zcodegen-backend=" + str(path))}]
 # These paths are fixed for this build. Save them after publishing the
 # config files so the launcher needs neither rustc nor Python to find them.
 paths = root / "paths.tmp"
-paths.write_text(f"{sysroot}\n{dest}\n{os.environ['SDKROOT']}\n")
+paths.write_text(f"{sysroot}\n{dest}\n{sdk}\n")
 paths.replace(root / "paths")

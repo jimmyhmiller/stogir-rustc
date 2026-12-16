@@ -172,6 +172,13 @@ fn lane-number(s: ref[held::State], c: ref[llvm::LLVMOpaqueValue], t: u32, w: i6
 
 # ---------------------------------------------------------------- data
 
+# Whether any address is in it, or what it is has been computed from.
+fn address-in?(c: ref[llvm::LLVMOpaqueValue]) -> bool = choose {
+  global?(c) => true;
+  blank?(c) or integer?(c) => false;
+  else => any k in range(0, as[i64](llvm::LLVMGetNumOperands(c))) : address-in?(part(c, k));
+};
+
 # An address in it: so many bytes past a symbol, or how far that is past another.
 record Address { at: i64; symbol: u32; plus: i64; less: u32; size: i64; }
 fn distance?(a: Address) -> bool = a.less != held::NO-WORD;

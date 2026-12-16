@@ -69,7 +69,7 @@ fn crossed(s: ref[held::State], t: u32, k: i64, w: u32) -> u32 = let at = scalar
     held::emit(s, cop::OP-PAIR, cop::T-I128, held::emit(s, cop::OP-VLOW64, cop::T-I64, w, held::NO-WORD, held::NO-WORD, 0, 0),
                held::emit(s, cop::OP-VHIGH64, cop::T-I64, w, held::NO-WORD, held::NO-WORD, 0, 0), held::NO-WORD, 0, 0);
   is == cop::T-F64 and held::word-type(s, t, k) == cop::T-V128 =>
-    held::emit(s, cop::OP-VPACK64, cop::T-V128, w, held::wide-word(s, cop::T-F64, typed[u64](0), typed[u64](0)), held::NO-WORD, 0, 0);
+    held::emit(s, cop::OP-VANY64, cop::T-V128, w, held::NO-WORD, held::NO-WORD, 0, 0);
   else => w;
 };
 

@@ -17,6 +17,8 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import host
+
 root = Path(__file__).resolve().parents[1]
 build = Path(os.environ.get("SG_OUT", root.parent / "out/rustc")).resolve()
 parser = argparse.ArgumentParser(description=__doc__)
@@ -29,12 +31,12 @@ args = parser.parse_args()
 tests = args.sources.resolve()
 scripts = tests.parents[1] / "src/etc"
 base = {k: v for k, v in os.environ.items() if not k.startswith(("SG_", "DECLARATIVE_", "RUST", "CARGO"))}
-base["SDKROOT"] = subprocess.check_output([root / "tools/sdk.sh"], text=True).strip()
+base = host.settings(base)
 base["PYTHONPATH"] = str(scripts)
 rustc = ["rustc", "+nightly-2026-08-20"]
 sysroot = subprocess.check_output([*rustc, "--print", "sysroot"], text=True).strip()
-base["DYLD_LIBRARY_PATH"] = f"{sysroot}/lib"
-backend = "-Zcodegen-backend=" + str(build / "night/libstogir.dylib")
+base[host.LIBRARIES] = f"{sysroot}/lib"
+backend = "-Zcodegen-backend=" + str(host.plugin(build))
 
 
 def read(path):

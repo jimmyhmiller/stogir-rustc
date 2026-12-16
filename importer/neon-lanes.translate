@@ -1,0 +1,141 @@
+# Vectors as AArch64 does them (vectors.translate has what is the same for all).
+#
+# An instruction is named by its code with zeros for its registers, made from the
+# fields its kind has. `q` is always set: all of a register is worked on.
+
+given byte-repeats(): word in rustc.vectors
+
+# The size of a lane as instructions say it: 0 to 3 for 8 to 64 bits.
+form lane-size(w: number): number                                           => if w == 8 then 0 else if w == 16 then 1 else if w == 32 then 2 else 3
+# Two registers into one, lane by lane; one; one by a constant.
+form same3(u: number, size: number, op: number): number                => 0x4E200400 | (u << 29) | (size << 22) | (op << 11)
+form misc(u: number, size: number, op: number): number                 => 0x4E200800 | (u << 29) | (size << 22) | (op << 12)
+form by-number(u: number, n: number, op: number): number               => 0x4F000400 | (u << 29) | (n << 16) | (op << 11)
+# Those on reals: `a` is the bit that tells two with one number apart.
+form real3(w: number, u: number, a: number, op: number): number        => 0x4E200400 | (u << 29) | (a << 23) | ((w >> 6) << 22) | (op << 11)
+form real1(w: number, u: number, a: number, op: number): number        => 0x4E200800 | (u << 29) | (a << 23) | ((w >> 6) << 22) | (op << 12)
+# Lane `k` of `w` bits in every lane, and lane 0 as lane `k` of another.
+form copied(w: number, k: number): number                              => 0x4E000400 | (((2 * k + 1) << lane-size(w)) << 16)
+form put-at(w: number, k: number): number                              => 0x6E000400 | (((2 * k + 1) << lane-size(w)) << 16)
+
+rule mul(x, y) when whole-int and width == 8              => SIMD2(x, y, same3(0, 0, 0x13))
+# 64 bits from products of 32: the low halves', and both crossed ones above it.
+rule mul(x, y) when whole-int and width == 64 =>
+  crossed = SIMD2(SIMD1(y, misc(0, 2, 0)), x, same3(0, 2, 0x13)) ;
+  high = SIMD1(SIMD1(crossed, misc(1, 2, 2)), by-number(0, 64 + 32, 0x0A)) ;
+  VADD64(high, SIMD2(SIMD1(x, 0x0EA12800), SIMD1(y, 0x0EA12800), 0x2EA0C000))
+
+# By the same number in every lane, or by each its own, which goes the other way
+# below zero.
+rule shl(x, const n) when whole-int and n < width         => SIMD1(x, by-number(0, width + n, 0x0A))
+rule lshr(x, const n) when whole-int and n < width        => SIMD1(x, by-number(1, 2 * width - n, 0))
+rule ashr(x, const n) when whole-int and n < width        => SIMD1(x, by-number(0, 2 * width - n, 0))
+rule shl(x, n) when whole-int                             => SIMD2(x, n, same3(1, lane-size(width), 0x08))
+rule lshr(x, n) when whole-int                            => SIMD2(x, sub(0, n), same3(1, lane-size(width), 0x08))
+rule ashr(x, n) when whole-int                            => SIMD2(x, sub(0, n), same3(0, lane-size(width), 0x08))
+
+# A mask's lanes are as wide as fit a register: what is compared may be narrower.
+form widened-mask(x, w: number, m: number) when w == m    => x
+form widened-mask(x, w, m)                                => widened-mask(SIMD1(x, 0x0F00A400 | (w << 16)), 2 * w, m)
+form narrowed-mask(x, m: number, w: number) when m == w   => x
+form narrowed-mask(x, m, w)                               => narrowed-mask(SIMD1(x, 0x0E212800 | (lane-size(m / 2) << 22)), m / 2, w)
+form not-any(x)                                           => SIMD1(x, 0x6E205800)
+form equal(x, y, w: number)                               => SIMD2(x, y, same3(1, lane-size(w), 0x11))
+form compared-as(x, y, w: number, p: number) when p == eq => equal(x, y, w)
+form compared-as(x, y, w, p) when p == ne                 => not-any(equal(x, y, w))
+form compared-as(x, y, w, p) when p == ugt                => SIMD2(x, y, same3(1, lane-size(w), 0x06))
+form compared-as(x, y, w, p) when p == uge                => SIMD2(x, y, same3(1, lane-size(w), 0x07))
+form compared-as(x, y, w, p) when p == ult                => SIMD2(y, x, same3(1, lane-size(w), 0x06))
+form compared-as(x, y, w, p) when p == ule                => SIMD2(y, x, same3(1, lane-size(w), 0x07))
+form compared-as(x, y, w, p) when p == sgt                => SIMD2(x, y, same3(0, lane-size(w), 0x06))
+form compared-as(x, y, w, p) when p == sge                => SIMD2(x, y, same3(0, lane-size(w), 0x07))
+form compared-as(x, y, w, p) when p == slt                => SIMD2(y, x, same3(0, lane-size(w), 0x06))
+form compared-as(x, y, w, p)                              => SIMD2(y, x, same3(0, lane-size(w), 0x07))
+# With zero, as one instruction with one operand.
+form with-zero(x, w: number, p: number) when p == eq      => SIMD1(x, misc(0, lane-size(w), 0x09))
+form with-zero(x, w, p) when p == ne                      => SIMD2(x, x, same3(0, lane-size(w), 0x11))
+form with-zero(x, w, p) when p == sgt                     => SIMD1(x, misc(0, lane-size(w), 0x08))
+form with-zero(x, w, p) when p == sge                     => SIMD1(x, misc(1, lane-size(w), 0x08))
+form with-zero(x, w, p) when p == slt                     => SIMD1(x, misc(0, lane-size(w), 0x0A))
+form with-zero(x, w, p)                                   => SIMD1(x, misc(1, lane-size(w), 0x09))
+rule icmp(x, const n) when whole-int(x) and n == 0 and (predicate <= ne or predicate >= sgt) => widened-mask(with-zero(x, width(x), predicate), width(x), mask-lane)
+
+rule [o U in zext 1, sext 0] : o(x) when whole-int and whole-int(x) and width == 2 * width(x) => SIMD1(x, 0x0F00A400 | (U << 29) | (width(x) << 16))
+rule trunc(x) when whole-int and whole-int(x) and width(x) == 2 * width => SIMD1(x, 0x0E212800 | (lane-size(width) << 22))
+rule abs(x, _) when whole-int                             => SIMD1(x, misc(0, lane-size(width), 0x0B))
+rule [o U O in smax 0 0x0C, smin 0 0x0D, umax 1 0x0C, umin 1 0x0D] : o(x, y) when whole-int and width < 64 => SIMD2(x, y, same3(U, lane-size(width), O))
+rule [o U O in sadd-sat 0 0x01, uadd-sat 1 0x01, ssub-sat 0 0x05, usub-sat 1 0x05, sshl-sat 0 0x09, ushl-sat 1 0x09] : o(x, y) when whole-int => SIMD2(x, y, same3(U, lane-size(width), O))
+
+# Counts of two neighbours added, in lanes twice as wide.
+form paired-up(x, from: number, w: number) when from == w => x
+form paired-up(x, from, w)                                => paired-up(SIMD1(x, misc(1, lane-size(from), 0x02)), 2 * from, w)
+rule ctpop(x) when whole-int and width == 8               => SIMD1(x, misc(0, 0, 0x05))
+rule ctpop(x) when whole-int                              => paired-up(SIMD1(x, misc(0, 0, 0x05)), 8, width)
+rule ctlz(x, _) when whole-int and width < 64             => SIMD1(x, misc(1, lane-size(width), 0x04))
+rule bswap(x) when whole-int and width == 16              => SIMD1(x, misc(0, 0, 0x01))
+rule bswap(x) when whole-int and width == 32              => SIMD1(x, misc(1, 0, 0x00))
+rule bswap(x) when whole-int and width == 64              => SIMD1(x, misc(0, 0, 0x00))
+rule bitreverse(x) when whole-int and width == 8          => SIMD1(x, misc(1, 1, 0x05))
+rule bitreverse(x) when whole-int                         => bswap(SIMD1(x, misc(1, 1, 0x05)) as out)
+
+rule [o U A O in fadd 0 0 0x1A, fsub 0 1 0x1A, fmul 1 0 0x1B, fdiv 1 0 0x1F, maximum 0 0 0x1E, minimum 0 1 0x1E,
+      maxnum 0 0 0x18, minnum 0 1 0x18] : o(x, y) when whole-real => SIMD2(x, y, real3(width, U, A, O))
+# Made quiet first, a NaN of either kind loses to a number.
+rule [o A in maximumnum 0, minimumnum 1] : o(x, y) when whole-real =>
+  SIMD2(SIMD2(x, x, real3(width, 0, A, 0x18)), SIMD2(y, y, real3(width, 0, A, 0x18)), real3(width, 0, A, 0x18))
+rule [o in fma, fmuladd] : o(x, y, z) when whole-real     => SIMD-ON2(z, x, y, real3(width, 0, 0, 0x19))
+rule [o U A O in fneg 1 1 0x0F, fabs 0 1 0x0F, sqrt 1 1 0x1F, roundeven 0 0 0x18, rint 1 0 0x19, nearbyint 1 1 0x19, ceil 0 1 0x18, floor 0 0 0x19,
+      ftrunc 0 1 0x19, round 1 0 0x18] : o(x) when whole-real => SIMD1(x, real1(width, U, A, O))
+rule copysign(x, y) when whole-real                       => SIMD-ON2((1 << (width - 1)) as bits-of(out), y, x, 0x6E601C00)
+
+form above(x, y, w: number)                               => SIMD2(x, y, real3(w, 1, 1, 0x1C))
+form not-below(x, y, w: number)                           => SIMD2(x, y, real3(w, 1, 0, 0x1C))
+form real-compared(x, y, w: number, p: number) when p == oeq => SIMD2(x, y, real3(w, 0, 0, 0x1C))
+form real-compared(x, y, w, p) when p == ogt              => above(x, y, w)
+form real-compared(x, y, w, p) when p == oge              => not-below(x, y, w)
+form real-compared(x, y, w, p) when p == olt              => above(y, x, w)
+form real-compared(x, y, w, p) when p == ole              => not-below(y, x, w)
+form real-compared(x, y, w, p) when p == one              => VOR(above(x, y, w), above(y, x, w))
+form real-compared(x, y, w, p) when p == ord              => VOR(not-below(x, y, w), above(y, x, w))
+# The others are what these are not: 8 and 7, 9 and 6, …, 14 and 1.
+form real-compared(x, y, w, p)                            => not-any(real-compared(x, y, w, 15 - p))
+
+rule sext(icmp(x, const n)) when whole-int and whole-int(x) and width == width(x) and n == 0 and (predicate <= ne or predicate >= sgt) => with-zero(x, width, predicate)
+rule fpext(x) when whole-any and whole-any(x) and width == 2 * width(x) => SIMD1(x, 0x0E217800 | ((width >> 6) << 22))
+rule fptrunc(x) when whole-any and whole-any(x) and width(x) == 2 * width => SIMD1(x, 0x0E216800 | ((width(x) >> 6) << 22))
+# In two steps the first leaves a mark of what it took away, so that the second
+# rounds as one would.
+rule fptrunc(x) when whole-any and whole-any(x)           => fptrunc:out(SIMD1(x, 0x2E616800) as reals(x, 32))
+rule [o U in fptosi 0, fptoui 1] : o(x) when whole-int and whole-real(x) and width == width(x) => SIMD1(x, real1(width, U, 1, 0x1B))
+rule [o U in fptosi-sat 0, fptoui-sat 1] : o(x) when whole-int and whole-real(x) and width == width(x) => SIMD1(x, real1(width, U, 1, 0x1B))
+# To half as wide, the nearest there is, as an instruction from halves gives.
+rule [o N in fptosi 0x0E614800, fptoui 0x2E614800] : o(x) when whole-real(x) and whole-int and width == 16 and width(x) == 32 => SIMD1(o:ints(x, 32)(x), N)
+rule [o U in sitofp 0, uitofp 1] : o(x) when whole-real and whole-int(x) and width == width(x) => SIMD1(x, real1(width, U, 0, 0x1D))
+
+# ---- lanes
+# Once in each place of a word: known, that is a number, and selection knows the form.
+rule splat(x) when packed and width < 64 and not (real and width == 32) and optimized                   => VSPLAT64(double-bits(MUL(AND(bitcast:bits-of(x)(x), (1 << width) - 1), each-place(width))))
+rule splat(x) when packed and width < 64 and not (real and width == 32) => SIMD1(VSPLAT64(double-bits(x)), copied(width, 0))
+rule set-lane(x, y) when packed and width < 64            => SIMD-ON1(x, VSPLAT64(double-bits(bitcast:bits-of(y)(y))), put-at(width, k))
+rule set-lane(x, y) when mask                             => SIMD-ON1(x, VSPLAT64(BITCAST:F64(NEG(y))), put-at(mask-lane, k))
+
+# The sum of `n` neighbouring lanes, in the lowest.
+form summed-up(x, n: number, w: number) when n == 1       => x
+form summed-up(x, n, w)                                   => summed-up(SIMD2(x, x, same3(0, lane-size(w), 0x17)), n / 2, w)
+# A bit for each lane, and the other way. From 9 lanes on each has a byte, which
+# eight powers fit: the two halves apart.
+form mask-bits(x, n: number, w: number) when w == 8       => VLOW64(summed-up(VAND(x, lane-powers(16, 8)), 8, 8))
+form mask-bits(x, n, w)                                   => VLOW64(summed-up(VAND(x, lane-powers(n, w)), power-above(n), w))
+form bits-mask(x, n: number, w: number) when w == 8       =>
+  b = lane-powers(16, 8) ; all = SIMD2(VSPLAT64(BITCAST:F64(x)), byte-repeats, 0x4E000000) ; equal(VAND(all, b), b, 8)
+form bits-mask(x, n, w)                                   =>
+  b = lane-powers(n, w) ; all = SIMD1(VSPLAT64(BITCAST:F64(x)), copied(w, 0)) ; equal(VAND(all, b), b, w)
+form bitwise(c, x, y)                                     => SIMD-ON2(c, x, y, 0x6E601C00)
+form moved-down(x, n: number)                             => SIMD2(x, x, 0x6E000000 | (n << 11))
+form together(x, y, n: number) when n == 8                => SIMD2(x, y, 0x4EC03800)
+form together(x, y, n)                                    => SIMD2(SIMD2(x, x, 0x6E000000 | (n << 11)), y, 0x6E000000 | (((16 - n) & 15) << 11))
+
+# All lanes as one, by one instruction.
+rule reduce-add(x) when words(x) == 1 and packed(x) and lanes(x) * width(x) == 128 and width(x) < 64 => trim(VLOW64(SIMD1(x, 0x4E31B800 | (lane-size(width(x)) << 22))), width)
+rule [o C in reduce-smax 0x4E30A800, reduce-smin 0x4E31A800, reduce-umax 0x6E30A800, reduce-umin 0x6E31A800] : o(x)
+  when words(x) == 1 and packed(x) and lanes(x) * width(x) == 128 and width(x) < 64 => trim(VLOW64(SIMD1(x, C | (lane-size(width(x)) << 22))), width)

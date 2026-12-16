@@ -11,6 +11,8 @@ import subprocess
 import sys
 import tempfile
 
+import host
+
 HERE = pathlib.Path(__file__).resolve().parent
 TOOLCHAIN = "nightly-2026-08-20"
 # Each type: how many bytes of it say something, and in pieces of which size.
@@ -89,10 +91,8 @@ def main():
     parser.add_argument("--keep", type=pathlib.Path)
     opts = parser.parse_args()
     out = pathlib.Path(os.environ.get("SG_OUT", HERE.parents[1] / "out"))
-    backend = [f"-Zcodegen-backend={out / 'night' / 'libstogir.dylib'}"]
-    env = dict(os.environ, SG_ONLY="1")
-    sdk = subprocess.run([HERE.parent / "tools" / "sdk.sh"], capture_output=True, text=True, check=True)
-    env["SDKROOT"] = sdk.stdout.strip()
+    backend = [f"-Zcodegen-backend={host.plugin(out)}"]
+    env = host.settings(dict(os.environ, SG_ONLY="1"))
     failed = False
     with tempfile.TemporaryDirectory(prefix="stogir-abi-") as temporary:
         folder = opts.keep or pathlib.Path(temporary)

@@ -2,10 +2,11 @@
 # A local rustc codegen backend. Only the source copy inside out/ is patched.
 set -euo pipefail
 source "$(dirname "$0")/env.sh"
-[[ $(uname -sm) == "Darwin arm64" ]] || { echo "Requires Apple silicon" >&2; exit 1; }
-SDKROOT="$("$root/tools/sdk.sh")"
-export SDKROOT
-[[ $(llvm-config --version) == 23.1.4 ]] || { echo "Expected LLVM 23.1.4 headers" >&2; exit 1; }
+if [[ $target == *-apple-darwin ]]; then
+    SDKROOT="$("$root/tools/sdk.sh")"
+    export SDKROOT
+fi
+[[ $(llvm-config --version) == 23.1.* ]] || { echo "Expected LLVM 23.1 headers: LLVM_PREFIX says where" >&2; exit 1; }
 sys="$(rustc "+$toolchain" --print sysroot)"
 export COMPILER="$sys/lib/rustlib/rustc-src/rust/compiler"
 export RLIB="$sys/lib/rustlib/$target/lib"
@@ -36,10 +37,19 @@ if [[ ${1:-all} == all || ${1:-all} == rustc ]]; then
     done
 fi
 # Both components bind to the compiler's LLVM.
-clang -dynamiclib -o night/libstogir_import.dylib -Wl,-force_load,libstogir_backend.a \
-  -L"$sys/lib" -lLLVM -Wl,-rpath,"$sys/lib" -Wl,-install_name,@loader_path/libstogir_import.dylib
-clang++ -dynamiclib -o night/libstogir.dylib night/stogir_backend.o night/*Wrapper.o \
-  night/Linker.o -Lnight -lstogir_import -L"$sys/lib" -lLLVM "$sys"/lib/librustc_driver*.dylib \
-  "$RLIB"/libstd-*.dylib -Wl,-rpath,"$sys/lib" -Wl,-rpath,"$RLIB"
+if [[ $target == *-apple-darwin ]]; then
+    clang -dynamiclib -o night/libstogir_import.dylib -Wl,-force_load,libstogir_backend.a \
+      -L"$sys/lib" -lLLVM -Wl,-rpath,"$sys/lib" -Wl,-install_name,@loader_path/libstogir_import.dylib
+    clang++ -dynamiclib -o night/libstogir.dylib night/stogir_backend.o night/*Wrapper.o \
+      night/Linker.o -Lnight -lstogir_import -L"$sys/lib" -lLLVM "$sys"/lib/librustc_driver*.dylib \
+      "$RLIB"/libstd-*.dylib -Wl,-rpath,"$sys/lib" -Wl,-rpath,"$RLIB"
+else
+    llvm=("$sys"/lib/libLLVM.so.*)
+    clang -shared -o night/libstogir_import.so -Wl,--whole-archive libstogir_backend.a -Wl,--no-whole-archive \
+      "${llvm[0]}" -lm -lpthread -ldl -Wl,-rpath,"$sys/lib" -Wl,-soname,libstogir_import.so -Wl,-z,defs
+    clang++ -shared -o night/libstogir.so night/stogir_backend.o night/*Wrapper.o night/Linker.o \
+      -Lnight -lstogir_import "${llvm[0]}" "$sys"/lib/librustc_driver*.so "$RLIB"/libstd-*.so \
+      -Wl,-rpath,'$ORIGIN' -Wl,-rpath,"$sys/lib" -Wl,-rpath,"$RLIB" -Wl,-z,defs
+fi
 python3 "$root/night/install.py" "$target" "$sys"
 echo "Ready: $build/rustc.toml"

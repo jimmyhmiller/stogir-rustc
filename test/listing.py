@@ -11,6 +11,8 @@ and the line of each instruction.
 import os, pathlib, re, struct, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
+import host
+
 HERE = pathlib.Path(__file__).resolve().parent
 OUT = pathlib.Path(os.environ.get("SG_OUT", HERE.parents[1] / "out/rustc"))
 TOOLCHAIN = "+nightly-2026-08-20"
@@ -167,7 +169,7 @@ def build(source, level, debug, folder):
     folder.mkdir()
     base = folder / source.stem
     command = ["rustc", TOOLCHAIN, "-Awarnings", f"-Copt-level={level}", f"-Cdebuginfo={debug}", "-Ccodegen-units=1",
-               "--edition=2024", f"-Zcodegen-backend={OUT}/night/libstogir.dylib",
+               "--edition=2024", f"-Zcodegen-backend={host.plugin(OUT)}",
                f"--emit=asm={base}.s,obj={base}.o", str(source)]
     done = subprocess.run(command, capture_output=True, text=True, cwd=folder, env={**os.environ, "SG_ONLY": "1"})
     if done.returncode:

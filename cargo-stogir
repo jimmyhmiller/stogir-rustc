@@ -30,7 +30,13 @@ fi
     IFS= read -r directory
     IFS= read -r SDKROOT
 } < "$build/paths"
-export SDKROOT
+suffix=so
+if [[ -n $SDKROOT ]]; then
+    export SDKROOT
+    suffix=dylib
+else
+    unset SDKROOT
+fi
 if [[ ! -x $sys/bin/rustc || ! -x $sys/bin/cargo ]]; then
     echo "Missing $toolchain at $sys. Rebuild with $root/build.sh" >&2
     exit 1
@@ -39,7 +45,7 @@ export RUSTC="$sys/bin/rustc" RUSTDOC="$sys/bin/rustdoc"
 # Both environment forms take priority over target.*.rustflags in a config.
 # Preserve the caller's flags while still selecting this backend.
 if [[ -n ${CARGO_ENCODED_RUSTFLAGS+x} || -n ${RUSTFLAGS+x} ]]; then
-    backend="-Zcodegen-backend=$directory/$mode.dylib"
+    backend="-Zcodegen-backend=$directory/$mode.$suffix"
     sep=$'\x1f'
     if [[ -z ${CARGO_ENCODED_RUSTFLAGS+x} ]]; then
         read -ra flags <<< "$RUSTFLAGS"

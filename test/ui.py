@@ -16,10 +16,12 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+import host
+
 root = Path(__file__).resolve().parents[1]
 build = Path(os.environ.get("SG_OUT", root.parent / "out/rustc")).resolve()
 channel = "+nightly-2026-08-20"
-host = "aarch64-apple-darwin"
+triple = host.TARGET
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("sources", type=Path, help="rustc's tests/ui")
 parser.add_argument("only", nargs="*", help="only tests whose path has one of these in it")
@@ -30,10 +32,10 @@ parser.add_argument("--limit", type=int, default=120, help="seconds for one buil
 args = parser.parse_args()
 ui = args.sources.resolve()
 base = {k: v for k, v in os.environ.items() if not k.startswith(("SG_", "DECLARATIVE_", "RUST", "CARGO"))}
-base["SDKROOT"] = subprocess.check_output([root / "tools/sdk.sh"], text=True).strip()
+base = host.settings(base)
 sysroot = subprocess.check_output(["rustc", channel, "--print", "sysroot"], text=True).strip()
 # The machine, system and so on that a test may be for or not.
-HERE = {"aarch64", "apple", "macos", "unix", "64bit", "arm64", "stable-host", "endian-little", host}
+HERE = {"unix", "64bit", "stable-host", "endian-little", triple} | ({"aarch64", "apple", "macos", "arm64"} if host.MAC else {"x86_64", "linux", "gnu", "elf"})
 # The sanitizers there are for it that LLVM's passes and a library are all of.
 SANITIZERS = {f"needs-sanitizer-{x}" for x in ("support", "address", "leak", "thread", "realtime")}
 # What LLVM does for the whole session, as was asked of it by name.
@@ -95,12 +97,12 @@ def compile_one(path, said, folder, native, level, revision, extra):
     cmd = ["rustc", channel, path, "--edition", edition, "-Awarnings", f"--sysroot={sysroot}", f"-Copt-level={level}",
            "-L", folder, "-L", f"native={helpers.name}", "-Zunstable-options", "--check-cfg=cfg(test,FALSE)", *args.flags]
     if native:
-        cmd.append(f"-Zcodegen-backend={build / 'night/libstogir.dylib'}")
+        cmd.append(f"-Zcodegen-backend={host.plugin(build)}")
     if revision:
         cmd += ["--cfg", revision.replace("-", "_")]
     # The compiler's own copy is installed beside the standard library's.
     if re.search(r"extern crate (libc\b|.* as libc\b)", Path(path).read_text(errors="replace")):
-        for found in (Path(sysroot) / "lib/rustlib" / host / "lib").glob("liblibc-*.rlib"):
+        for found in (Path(sysroot) / "lib/rustlib" / triple / "lib").glob("liblibc-*.rlib"):
             cmd += ["--extern", f"libc={found}", "--extern", f"libc={found.with_suffix('.rmeta')}"]
     for flags in said.get("compile-flags", []):
         cmd += flags.replace("{{src-base}}", str(ui)).replace("{{build-base}}", str(folder)).split()
@@ -141,10 +143,10 @@ def auxiliaries(path, said, folder, native, level, seen):
                     into += ["-Cprefer-dynamic"]
                 compile_one(source, theirs, folder, native, level, None, into if kind == "aux-bin" else into + ["--out-dir", folder])
             if name:
-                found = [p for p in folder.glob(f"lib{stem}.*") if p.suffix in (".rlib", ".dylib")]
+                found = [p for p in folder.glob(f"lib{stem}.*") if p.suffix in (".rlib", host.SUFFIX)]
                 externs += ["--extern", f"{name}={found[0]}"]
             elif kind == "proc-macro":
-                externs += ["--extern", f"{stem}={folder / f'lib{stem}.dylib'}"]
+                externs += ["--extern", f"{stem}={folder / f'lib{stem}{host.SUFFIX}'}"]
     return externs
 
 
@@ -155,7 +157,8 @@ def outcome(path, said, native, level, revision):
         program = folder / "test"
         compile_one(path, said, folder, native, level, revision,
                     externs + ([] if "no-prefer-dynamic" in said else ["-Cprefer-dynamic"]) + ["-o", program])
-        env = dict(base, DYLD_LIBRARY_PATH=f"{folder}:{sysroot}/lib:{sysroot}/lib/rustlib/{host}/lib", RUST_TEST_THREADS="1", RUSTC=sysroot + "/bin/rustc")
+        env = dict(base, RUSTC=sysroot + "/bin/rustc", RUST_TEST_THREADS="1")
+        env[host.LIBRARIES] = f"{folder}:{sysroot}/lib:{sysroot}/lib/rustlib/{triple}/lib"
         for x in said.get("exec-env", []):
             k, _, v = x.partition("=")
             env[k] = v

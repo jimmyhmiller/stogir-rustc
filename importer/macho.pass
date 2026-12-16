@@ -1,0 +1,148 @@
+# The parts of a Mach-O object file (macho.layout), of what was compiled: sections
+# that have something in them, symbols with the file's own first and those that are
+# elsewhere last, and the linker's work by section.
+
+library
+
+use "native.asm" as asm;
+use "native.buf" as buf;
+use "rustc.objects" as objects;
+
+record Part { in: ref[asm::Section]; zeros: bool; size: i64; address: i64; }
+record Name { of: ref[asm::Symbol]; told: i64; part: i64; at: i64; }
+record File {
+  parts: list[Part];
+  names: list[Name];
+  fixes: list[objects::Fix];
+  first: list[i64];      # the fixes of part k begin there
+  align: i64 = 16;       # what the contents as a whole lie at
+  end: i64;              # of the last part, and
+  stored: i64;           # of the last that the file has
+  own: i64;              # how many symbols no other file knows,
+  others: i64;           # how many it may, and how many are elsewhere
+  missing: i64;
+}
+construct File as new-file();
+release File as free-file!(f);
+
+fn size-of(a: ref[asm::Asm], s: i64) -> i64 = let x = asm::sect-at(a, s) in if(s == asm::SEC-BSS, x.zsize, x.data.len);
+fn aligned(n: i64, to: i64) -> i64 = (n + to - 1) & (0 - to);
+
+fn add-part!(f: mut[File], a: ref[asm::Asm], s: i64, number: mut[list[i64]]) -> void {
+  bind { x = asm::sect-at(a, s); size = size-of(a, s); } {
+    bind { at = aligned(f.end, 1 << x.align); } {
+      push!(borrow(f.parts), make Part { in = x; zeros = s == asm::SEC-BSS; size = size; address = at; });
+      set f.end = at + size;
+      unless(s == asm::SEC-BSS) { set f.stored = at + size; set f.align = max(f.align, 1 << x.align); };
+      put(borrow(number), s, len(f.parts));
+    };
+  };
+}
+
+# Which symbols come first, second and third. A private function whose every call
+# was replaced has no definition, and nothing to say.
+const NOWHERE = 3;
+fn class(s: ref[asm::Symbol]) -> i64 = let own = s.binding == typed[u8](0) in if(s.sect >= 0, if(own, 0, 1), if(own, NOWHERE, 2));
+
+fn arranged(a: ref[asm::Asm], vis: list[u8]) -> File {
+  bind {
+    var f = new-file(); var part-of = repeat[i64](len(a.sects), 0);
+    count = as[i64](asm::sym-count(a)); var number = repeat[i64](count, 0 - 1);
+  } {
+    for s in range(0, len(a.sects)) { when(s != asm::SEC-BSS and (s == asm::SEC-TEXT or size-of(a, s) > 0)) { add-part!(borrow(f), a, s, borrow(part-of)); }; };
+    when(size-of(a, asm::SEC-BSS) > 0) { add-part!(borrow(f), a, asm::SEC-BSS, borrow(part-of)); };
+    for c in range(0, NOWHERE) {
+      for k in range(0, count) {
+        bind { s = asm::sym-at(a, as[u32](k)); } {
+          when(class(s) == c) {
+            bind { part = if(s.sect >= 0, part-of[s.sect], 0); } {
+              put(borrow(number), k, len(f.names));
+              push!(borrow(f.names), make Name { of = s; told = objects::told(vis, k); part = part; at = if(part > 0, f.parts[part - 1].address + s.off, 0); });
+            };
+          };
+        };
+      };
+      choose { c == 0 => set f.own = len(f.names); c == 1 => set f.others = len(f.names) - f.own; else => set f.missing = len(f.names) - f.own - f.others; };
+    };
+    bind { var all = list[objects::Fix]; } {
+      for r in a.relocs { when(part-of[r.sect] > 0) { add-fix!(borrow(f), a, r, vis, borrow(part-of), number[as[i64](r.sym)], borrow(all)); }; };
+      set f.fixes = objects::by-part(borrow(all), len(f.parts), borrow(f.first));
+      free!(borrow(all));
+    };
+    free!(borrow(part-of));
+    free!(borrow(number));
+    f;
+  };
+}
+
+# The format's numbers for the ways to hold an address.
+const ADDRESS = 0;
+const LESS = 1;
+const BRANCH = 2;
+const PAGE = 3;
+const PAGE-OFFSET = 4;
+const TABLE-PAGE = 5;
+const TABLE-PAGE-OFFSET = 6;
+const TABLE = 7;
+const THREAD-PAGE = 8;
+const THREAD-PAGE-OFFSET = 9;
+const PLUS = 10;
+fn kind-of(kind: i64, thread: bool) -> i64 { choose {
+  kind == asm::R-BRANCH26 => BRANCH;
+  kind == asm::R-PAGE21 => PAGE;
+  kind == asm::R-PAGEOFF12 => PAGE-OFFSET;
+  kind == asm::R-GOT-PAGE21 => if(thread, THREAD-PAGE, TABLE-PAGE);
+  kind == asm::R-GOT-PAGEOFF12 => if(thread, THREAD-PAGE-OFFSET, TABLE-PAGE-OFFSET);
+  kind == asm::R-ABS64 or kind == asm::R-ABS32 or kind == objects::IN-SECTION => ADDRESS;
+  kind == objects::LESS-64 or kind == objects::LESS-32 => LESS;
+  kind == objects::TABLE-32 => TABLE;
+  else => do { panic("no Mach-O relocation is of kind {}", kind); 0; };
+}; }
+fn relative?(kind: i64) -> bool = kind == BRANCH or kind == PAGE or kind == TABLE-PAGE or kind == TABLE or kind == THREAD-PAGE;
+
+fn add-fix!(f: mut[File], a: ref[asm::Asm], r: asm::Reloc, vis: list[u8], part-of: mut[list[i64]], name: i64, all: mut[list[objects::Fix]]) -> void {
+  when(name < 0) { panic("an address of symbol {}, which is nowhere", r.sym); };
+  bind {
+    code = as[i64](r.kind); part = part-of[r.sect] - 1; b = asm::sect-buf(a, r.sect);
+    thread = (objects::told(vis, as[i64](r.sym)) & objects::THREADS) != 0;
+  } {
+    bind { kind = kind-of(code, thread); of-part = code == objects::IN-SECTION; home = f.names[name].part; } {
+      # An instruction has no room for how much is added: that is said before it.
+      when(r.addend != 0) {
+        choose {
+          kind == PAGE or kind == PAGE-OFFSET or kind == BRANCH =>
+            push!(borrow(all), make objects::Fix { part = part; at = r.off; to = r.addend & 0xFFFFFF; kind = PLUS; plus = 0; size = 2; relative = false; named = false; });
+          code == asm::R-ABS64 => buf::patch64!(b, r.off, buf::read64(b, r.off) + as[u64](r.addend));
+          else => do { };
+        };
+      };
+      # What a section has is told from where the file says that section is.
+      when(of-part and home > 1) { buf::patch64!(b, r.off, buf::read64(b, r.off) + as[u64](f.parts[home - 1].address)); };
+      push!(borrow(all), make objects::Fix {
+        part = part; at = r.off; to = if(of-part, home, name); kind = kind; plus = 0;
+        size = if(code == asm::R-ABS64 or of-part or code == objects::LESS-64, 3, 2); relative = relative?(kind); named = not(of-part); });
+    };
+  };
+}
+
+# What the file says of a symbol.
+const DEFINED-HERE = 0x0E;
+const OUTSIDE = 0x01;
+const OF-PROGRAM = 0x10;
+const KEPT = 0x20;
+const MAY-MISS = 0x40;
+const ONE-OF-SEVERAL = 0x80;
+const WEAK = typed[u8](2);
+fn type-of(n: Name) -> i64 = let here = n.part > 0, own = n.of.binding == typed[u8](0) in
+  if(here, DEFINED-HERE, 0) | if(here and own, 0, OUTSIDE)
+    | if(here and not(own) and ((n.told & objects::PRIVATE) == 1 or (n.told & objects::PRIVATE) == objects::HIDDEN), OF-PROGRAM, 0);
+fn more-of(n: Name) -> i64 =
+  if(n.of.binding == WEAK, if(n.part > 0, ONE-OF-SEVERAL, MAY-MISS), 0) | if((n.told & objects::RETAINED) != 0, KEPT, 0);
+# A private name is the linker's alone: it still begins something, which is left out
+# if nothing needs it. C's names all have a line before them.
+fn before(n: Name) -> String = let line = (n.told & objects::PLAIN) == 0, own = (n.told & objects::PRIVATE) == objects::PRIVATE in choose {
+  own and line => "l_";
+  own => "l";
+  line => "_";
+  else => "";
+};

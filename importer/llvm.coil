@@ -14,7 +14,7 @@
   LLVMGetFirstGlobalAlias LLVMGetNextGlobalAlias LLVMGetFirstGlobalIFunc LLVMAliasGetAliasee
   LLVMGetNamedGlobal LLVMGetNamedFunction
   LLVMIsDeclaration LLVMGetLinkage LLVMGetVisibility LLVMGetSection LLVMGetAlignment LLVMGetUnnamedAddress
-  LLVMGlobalGetValueType LLVMIsThreadLocal LLVMIsExternallyInitialized LLVMIsGlobalConstant LLVMGetInitializer
+  LLVMGlobalGetValueType LLVMIsThreadLocal LLVMGetThreadLocalMode LLVMIsExternallyInitialized LLVMIsGlobalConstant LLVMGetInitializer
   LLVMGetValueName2 LLVMGetValueKind LLVMTypeOf LLVMPrintValueToString LLVMPrintTypeToString
   LLVMCountParams LLVMGetParam LLVMIsFunctionVarArg LLVMGetIntrinsicID
   LLVMGetFirstBasicBlock LLVMGetNextBasicBlock LLVMGetBasicBlockTerminator
@@ -231,6 +231,18 @@
 (defn starts? [(text String) (with String)] (-> bool) (starts-with? text with))
 ;;; C's text from its `n`-th byte on.
 (defn after [(text (ptr i8)) (n i64)] (-> (ptr i8)) (primitive/index text n))
+;;; What comes after `with` and a point, or nothing.
+(defn dotted-after [(text String) (with String)] (-> String)
+  (if (and (> (len text) (+ (len with) 1)) (= (byte-at text (len with)) #\.)) (sub text (+ (len with) 1) (len text)) ""))
+;;; `with` and `n` in `digits` digits.
+(defn padded-name [(with String) (n i64) (digits i64)] (-> String)
+  (let [(mut out) (str/StringBuilder::new (malloc-allocator)) (mut place) 1]
+    (push-str! (mut out) with)
+    (for _k (range 1 digits) (set! place (* place 10)))
+    (while (> place 0)
+      (push! (mut out) (cast u8 (+ 48 (% (/ n place) 10))))
+      (set! place (/ place 10)))
+    (finish! (mut out))))
 ;;; A name that is the importer's own, for what the module gives none.
 ;;; (Written by hand: a module may have one of these for every constant in it.)
 (const OWN ".sg.local.")

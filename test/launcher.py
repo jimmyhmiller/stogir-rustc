@@ -5,6 +5,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+import host
+
 root = Path(__file__).resolve().parents[1]
 base = {
     k: v
@@ -62,18 +64,18 @@ def check_host(folder, level):
     records = [line.split("\t") for line in log.read_text().splitlines()]
     verify(records, "stogir")
     objects = [Path(r[1]) for r in records]
-    host = [p.name for p in objects if p.is_relative_to(target / level)]
+    built = [p.name for p in objects if p.is_relative_to(target / level)]
     for prefix in ("build_script_build", "tokio_macros"):
-        if not any(name.startswith(prefix) for name in host):
+        if not any(name.startswith(prefix) for name in built):
             raise SystemExit(f"Missing {level} host compilation of {prefix}")
     if not any(
-        p.is_relative_to(target / "aarch64-apple-darwin" / level)
+        p.is_relative_to(target / host.TARGET / level)
         and p.name.startswith("check_tokio")
         for p in objects
     ):
         raise SystemExit("Missing Tokio target compilation")
     print(
-        level, len(host), "host objects and", len(objects) - len(host), "target objects", flush=True
+        level, len(built), "host objects and", len(objects) - len(built), "target objects", flush=True
     )
 
 
@@ -87,13 +89,12 @@ def check_decline(folder, level):
 extern "Swift" fn same(x: u64) -> u64 { x }
 fn main() { if same(std::hint::black_box(5)) == 5 { println!("ok") } }
 """)
-    backend = Path(os.environ.get("SG_OUT", root.parent / "out/rustc")) / "night/libstogir.dylib"
-    sdk = subprocess.check_output([root / "tools/sdk.sh"], text=True).strip()
+    backend = host.plugin(host.build_folder())
     for strict in (False, True):
         out = folder / f"decline-{level}-{strict}"
         out.mkdir()
         log, phases = out / "trace", out / "phases"
-        env = dict(base, SG_LOG=str(log), SG_PHASES=str(phases), SDKROOT=sdk)
+        env = host.settings(dict(base, SG_LOG=str(log), SG_PHASES=str(phases)))
         if strict:
             env["SG_ONLY"] = "1"
         cmd = [
@@ -150,7 +151,7 @@ pub unsafe fn clear(p: *mut u8, n: usize) {
     while i < n { unsafe { *p.add(i) = 0 }; i += 1; }
 }
 """)
-    backend = Path(os.environ.get("SG_OUT", root.parent / "out/rustc")) / "night/libstogir.dylib"
+    backend = host.plugin(host.build_folder())
     prefix = Path(os.environ.get("LLVM_PREFIX", "/opt/homebrew/opt/llvm")) / "bin"
     output = folder / "flags.o"
 

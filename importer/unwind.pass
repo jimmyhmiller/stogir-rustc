@@ -1,0 +1,240 @@
+# What an unwinder is told of each function: how to find its caller from any place in
+# it, as .eh_frame has that, and where an exception that comes out of a call goes, as
+# C++'s tables have that, which Rust's personality reads too. A function that moves no
+# stack needs a word of the linker's compact table on Macs, and elsewhere the same as
+# any other.
+
+library
+
+use "native.asm" as asm;
+use "native.buf" as buf only [Buf];
+use "native-backend.machine" as machine;
+use "rustc.objects" as objects;
+
+record Tables {
+  elf: bool;
+  compact: i64;              # the sections
+  frames: i64;
+  landings: i64;
+  anchor: u32;               # where the frames begin, which what is in them counts from
+  plain: i64 = 0 - 1;        # what is said once for all functions with no handler, and
+  handling: i64 = 0 - 1;     # for those with one, if it has been said
+  by-name: u32;              # in ELF, a word with the personality's address
+}
+construct Tables as tables();
+
+fn added(a: ref[asm::Asm], segment: String, name: String, align: i64, flags: i64) -> i64 {
+  push!(address(a, sects), asm::mk-section(segment, name, align, as[u32](flags)));
+  len(a.sects) - 1;
+}
+fn begin!(a: ref[asm::Asm], t: ref[Tables], elf: bool) -> void {
+  set a.unwind-tables = true;
+  set t.elf = elf;
+  if(elf, do {
+    set t.frames = added(a, "", ".eh_frame", 3, objects::FRAMES | objects::LOADED);
+    set t.landings = added(a, "", ".gcc_except_table", 2, objects::LOADED);
+  }, do {
+    set t.compact = added(a, "__LD", "__compact_unwind", 3, 0x02000000);
+    set t.frames = added(a, "__TEXT", "__eh_frame", 3, 0x6800000b);
+    set t.landings = added(a, "__TEXT", "__gcc_except_tab", 2, 0);
+  });
+}
+
+fn byte!(b: ref[Buf], n: i64) -> void { buf::emit8!(b, as[u8](n)); }
+fn word!(b: ref[Buf], n: i64) -> void { buf::emit32!(b, as[u32](n & 0xFFFFFFFF)); }
+fn number!(b: ref[Buf], n: i64) -> void { buf::uleb!(b, as[u64](n)); }
+fn length-said!(b: ref[Buf], start: i64, align: i64) -> void { buf::align-to!(b, align); buf::patch32!(b, start, as[u32](b.len - start - 4)); }
+
+# ---------------------------------------------------------------- pointers
+
+# Pointers in these tables are to where they are themselves: of four bytes in ELF,
+# and of eight on Macs, where the linker takes one address from another for it.
+const SELF-FOUR = 0x1B;
+const SELF-EIGHT = 0x10;
+const THROUGH-TABLE = 0x9B;      # four bytes, to a word that has the address
+fn pointer-kind(t: ref[Tables]) -> i64 = if(t.elf, SELF-FOUR, SELF-EIGHT);
+fn pointer-bytes(t: ref[Tables]) -> i64 = if(t.elf, 4, 8);
+fn pointer!(a: ref[asm::Asm], t: ref[Tables], b: ref[Buf], symbol: u32) -> void {
+  bind { at = b.len; } {
+    if(t.elf, do {
+      asm::reloc!(a, t.frames, at, symbol, objects::FROM-HERE, 0);
+      word!(b, 0);
+    }, do {
+      asm::reloc!(a, t.frames, at, t.anchor, objects::LESS-64, 0);
+      asm::reloc!(a, t.frames, at, symbol, asm::R-ABS64, 0);
+      buf::emit64!(b, zero[u64] - as[u64](at));
+    });
+  };
+}
+# The personality, through a word that has its address: the linker's on Macs.
+fn personality!(a: ref[asm::Asm], t: ref[Tables], b: ref[Buf], personality: u32) -> void {
+  byte!(b, THROUGH-TABLE);
+  if(t.elf, do {
+    when(t.by-name == typed[u32](0)) { set t.by-name = word-with(a, personality) + typed[u32](1); };
+    asm::reloc!(a, t.frames, b.len, t.by-name - typed[u32](1), objects::FROM-HERE, 0);
+    word!(b, 0);
+  }, do {
+    asm::reloc!(a, t.frames, b.len, personality, objects::TABLE-32, 0);
+    word!(b, 0 - b.len);
+  });
+}
+fn word-with(a: ref[asm::Asm], symbol: u32) -> u32 {
+  bind { b = asm::sect-buf(a, asm::SEC-DATA-CONST); } {
+    buf::align-to!(b, 8);
+    asm::sect-align-at-least!(a, asm::SEC-DATA-CONST, 3);
+    bind { at = b.len; } {
+      buf::emit64!(b, typed[u64](0));
+      asm::reloc!(a, asm::SEC-DATA-CONST, at, symbol, asm::R-ABS64, 0);
+      asm::sym-add-def!(a, "", asm::SEC-DATA-CONST, at, 8, typed[u8](0));
+    };
+  };
+}
+
+# ---------------------------------------------------------------- what all functions share
+
+const REMEMBER = 0x0A;
+const RECALL = 0x0B;
+const FOUND-FROM = 0x0C;         # the caller's stack pointer, from a register
+const IS-AT = 0x80;              # a register's place, from that
+const IS-AT-FAR = 0x05;
+const AS-IT-WAS = 0xC0;
+const AS-IT-WAS-FAR = 0x06;
+fn shared!(a: ref[asm::Asm], t: ref[Tables], personality: u32, handling: bool) -> i64 {
+  bind { b = asm::sect-buf(a, t.frames); } { bind { start = b.len; } {
+    word!(b, 0); word!(b, 0);
+    byte!(b, 1);
+    byte!(b, 122);                                  # zR, or zPLR: what follows, by letters
+    when(handling) { byte!(b, 80); byte!(b, 76); };
+    byte!(b, 82); byte!(b, 0);
+    number!(b, 1);                                  # places in code by the byte,
+    buf::sleb!(b, 0 - 8);                           # and on the stack by eights, downward
+    byte!(b, machine::DWARF-RETURN);
+    byte!(b, if(handling, 7, 1));
+    when(handling) { personality!(a, t, b, personality); byte!(b, pointer-kind(t)); };
+    byte!(b, pointer-kind(t));
+    byte!(b, FOUND-FROM); byte!(b, machine::dwarf-register(machine::STACK-REGISTER)); byte!(b, machine::RETURN-BYTES);
+    when(machine::RETURN-BYTES > 0) { byte!(b, IS-AT + machine::DWARF-RETURN); byte!(b, 1); };
+    length-said!(b, start, if(t.elf, 8, 4));
+    start;
+  }; };
+}
+
+# ---------------------------------------------------------------- where exceptions go
+
+# The rows of a function (backend/frames.pass) come as three numbers each: a place in
+# its code, a register, and how far. These in a register's place say where a call
+# that may throw returns to and where its exception goes, with what is done of it.
+const CALLS = 0 - 3;
+const LANDS = 0 - 4;
+const CLEANUP = 1;
+const CATCH = 2;
+const STOP = 3;                  # nothing may come out of it
+# Every place that throws is told of: one that is not is where the program is to stop,
+# and one told of with nowhere to go is left.
+fn site!(b: ref[Buf], from: i64, to: i64, landing: i64, action: i64) -> void {
+  when(from < to) { number!(b, from); number!(b, to - from); number!(b, landing); byte!(b, action); };
+}
+fn action-said(action: i64) -> i64 = choose { action == CLEANUP => 0; action == CATCH => 1; else => 3; };
+fn number-bytes(n: i64) -> i64 = if(n >= 128, 1 + number-bytes(n >> 7), 1);
+# An unwinder looks at what is before the place a call returns to.
+const WITHIN-CALL = 4;
+fn landings!(a: ref[asm::Asm], t: ref[Tables], size: i64, rows: list[i64]) -> u32 {
+  bind { b = asm::sect-buf(a, t.landings); var sites = invoke Buf.new(); var end = 0; } {
+    for j in range(0, len(rows) / 3) {
+      when(rows[3 * j + 1] == CALLS) {
+        bind { pc = rows[3 * j]; action = rows[3 * j + 2] & 3; landing = rows[3 * j + 3]; } {
+          when(pc - 1 < end or rows[3 * j + 4] != LANDS or (rows[3 * j + 5] & 3) != action or action == 0 or landing > size or landing <= 0) {
+            panic("where an exception goes is told amiss: from {} to {} of {}", pc, landing, size);
+          };
+          bind { from = max(end, pc - WITHIN-CALL); } {
+            site!(borrow(sites), end, from, 0, 0);
+            site!(borrow(sites), from, pc, landing, action-said(action));
+          };
+          set end = pc;
+        };
+      };
+    };
+    site!(borrow(sites), end, size, 0, 0);
+    # What is thrown has no type: the table of them, after the actions of two bytes
+    # each, has but the one that stands for any.
+    bind { bytes = sites.len; } { bind { rest = 1 + number-bytes(bytes) + bytes + 8; } { bind { total = 2 + number-bytes(rest) + rest; } {
+      while((b.len + total) % 4 != 0) { byte!(b, 0); };
+      bind { symbol = asm::sym-add-def!(a, ".sg.lsda", t.landings, b.len, total + 1, typed[u8](0)); } {
+        byte!(b, 0xFF); byte!(b, THROUGH-TABLE);
+        number!(b, rest);
+        byte!(b, 1);
+        number!(b, bytes);
+        buf::emit-bytes!(b, sites.data, bytes);
+        byte!(b, 0x7F); byte!(b, 0);                # of no type at all
+        byte!(b, 1); byte!(b, 0);                   # of any
+        word!(b, 0);
+        byte!(b, 0);
+        buf::align-to!(b, 4);
+        buf::buf-free!(borrow(sites));
+        symbol;
+      };
+    }; }; };
+  };
+}
+
+# ---------------------------------------------------------------- a function
+
+fn onward!(b: ref[Buf], by: i64) -> void { choose {
+  by == 0 => do { };
+  by < 0 => panic("places in code are told of out of order");
+  by < 64 => byte!(b, 0x40 + by);
+  by < 256 => do { byte!(b, 2); byte!(b, by); };
+  by < 65536 => do { byte!(b, 3); buf::emit16!(b, as[u16](by)); };
+  else => do { byte!(b, 4); word!(b, by); };
+}; }
+fn row!(b: ref[Buf], which: i64, distance: i64) -> void { choose {
+  which == 0 - 1 => byte!(b, REMEMBER);
+  which == 0 - 2 => byte!(b, RECALL);
+  else => bind { r = machine::dwarf-register(which); } { choose {
+    which == machine::STACK-REGISTER or distance > 0 => do {
+      byte!(b, FOUND-FROM); number!(b, r); number!(b, distance + if(which == machine::STACK-REGISTER, machine::RETURN-BYTES, 0));
+    };
+    distance == 0 => if(r < 64, byte!(b, AS-IT-WAS + r), do { byte!(b, AS-IT-WAS-FAR); number!(b, r); });
+    else => do { if(r < 64, byte!(b, IS-AT + r), do { byte!(b, IS-AT-FAR); number!(b, r); }); number!(b, (0 - distance) / 8); };
+  }; };
+}; }
+fn frame!(a: ref[asm::Asm], t: ref[Tables], symbol: u32, personality: u32, size: i64, rows: list[i64]) -> void {
+  bind { b = asm::sect-buf(a, t.frames); handling = (any j in range(0, len(rows) / 3) : rows[3 * j + 1] == CALLS); } {
+    when(b.len == 0 and not(t.elf)) { set t.anchor = asm::sym-add-def!(a, ".sg.eh_frame", t.frames, 0, 0, typed[u8](0)); };
+    when(handling and t.handling < 0) { set t.handling = shared!(a, t, personality, true); };
+    when(not(handling) and t.plain < 0) { set t.plain = shared!(a, t, personality, false); };
+    bind { shared = if(handling, t.handling, t.plain); start = b.len; var last = 0; } {
+      word!(b, 0);
+      word!(b, start + 4 - shared);
+      pointer!(a, t, b, symbol);
+      if(t.elf, word!(b, size), buf::emit64!(b, as[u64](size)));
+      if(handling, do { byte!(b, pointer-bytes(t)); pointer!(a, t, b, landings!(a, t, size, rows)); }, byte!(b, 0));
+      for j in range(0, len(rows) / 3) {
+        when(rows[3 * j] > size) { panic("a place past the end of a function is told of"); };
+        when(rows[3 * j + 1] >= 0 - 2) {
+          onward!(b, rows[3 * j] - last);
+          row!(b, rows[3 * j + 1], rows[3 * j + 2]);
+          set last = rows[3 * j];
+        };
+      };
+      length-said!(b, start, 8);
+    };
+  };
+}
+
+const STAYS = 0x02000000;        # the stack pointer is where it was; or .eh_frame says
+const IN-FRAMES = 0x03000000;
+fn record!(a: ref[asm::Asm], t: ref[Tables], symbol: u32, personality: u32, rows: list[i64]) -> void {
+  bind { f = asm::sym-at(a, symbol); } { bind { at = f.off; size = f.size; } {
+    unless(t.elf) {
+      bind { b = asm::sect-buf(a, t.compact); } {
+        asm::reloc!(a, t.compact, b.len, symbol, objects::IN-SECTION, 0);
+        buf::emit64!(b, as[u64](at));
+        word!(b, size);
+        word!(b, if(len(rows) == 0, STAYS, IN-FRAMES));
+        buf::emit-zeros!(b, 16);
+      };
+    };
+    when(t.elf or len(rows) > 0) { frame!(a, t, symbol, personality, size, rows); };
+  }; };
+}

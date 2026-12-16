@@ -104,12 +104,19 @@
     done))
 (defn path-at [(p (ptr i8))] (-> String) (if (= p (cast (ptr i8) 0)) "" (str/from-cstr p)))
 
+;;; Whether object files for `triple` are ELF: if not, they are Mach-O.
+(defn elf? [(triple String)] (-> bool)
+  (cond (contains? triple "-apple-") false
+        (contains? triple "-linux-") true
+        :else (panic "Stogir makes no object files for {}" triple)))
+
 ;;; The module as an object file at `c-object` and as assembly at `c-assembly`,
 ;;; whichever is not null: 1 if it is there, 0 if LLVM is to
 ;;; make it, for `unsupported` or what has no translation, and -1 if neither may.
 ;;; The `bitcode-size` bytes at `bitcode`, if any, go along in it for LTO. How
-;;; many threads may work on it is at `threads`, and may change meanwhile.
-(defn emit [(m (ptr llvm/LLVMOpaqueModule)) (machine (ptr LLVMOpaqueTargetMachine)) (c-object (ptr i8)) (c-assembly (ptr i8)) (bitcode (ptr u8)) (bitcode-size i64) (threads (ptr i64)) (verify bool) (c-level (ptr i8)) (unsupported (ptr i8))] (-> i32)
+;;; many threads may work on it is at `threads`, and may change meanwhile. With
+;;; `folding`, functions whose code is the same may be one.
+(defn emit [(m (ptr llvm/LLVMOpaqueModule)) (machine (ptr LLVMOpaqueTargetMachine)) (c-object (ptr i8)) (c-assembly (ptr i8)) (bitcode (ptr u8)) (bitcode-size i64) (threads (ptr i64)) (folding bool) (verify bool) (c-level (ptr i8)) (unsupported (ptr i8))] (-> i32)
   (let [assembly (path-at c-assembly)
         object (path-at c-object)
         path (if (= (len object) 0) assembly object)
@@ -124,7 +131,7 @@
       (!= unsupported (cast (ptr i8) 0)) (declined! path m level 0.0 (str/from-cstr unsupported))
       :else
         (let [start (Instant::now)
-              unit (to/create (cast i32 number) (cast i32 size))
+              unit (to/create (cast i32 number) (cast i32 size) (elf? (assembler/triple m)))
               (mut s) (held/state unit number m)
               (mut d) (debug/debug (mut s))]
           (defer (to/release unit))
@@ -134,6 +141,7 @@
           (set! (.cpu s) (llvm/taken (LLVMGetTargetMachineCPU machine)))
           (set! (.features s) (llvm/taken (LLVMGetTargetMachineFeatureString machine)))
           (to/allow-threads unit threads)
+          (set! (.folding s) folding)
           (set! (.bitcode s) bitcode)
           (set! (.bitcode-size s) bitcode-size)
           (module/import! (mut s) (mut d))

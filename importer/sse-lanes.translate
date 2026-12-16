@@ -1,0 +1,174 @@
+# Vectors as x86-64 does them (vectors.translate has what is the same for all): what
+# every such machine has, which is SSE2.
+#
+# An instruction is named as x64.isa says: from the lowest bit, 8 of opcode, 2 for
+# the prefix, 2 for the table, 1 for whether a byte follows, 8 with it, 1 for the
+# width, 3 for a digit in a register's place and 1 for whether that is so.
+
+form wholes(op: number): number                       => 0x100 | op
+form reals-of(w: number, op: number): number          => if w == 64 then 0x100 | op else op
+form with-byte(code: number, n: number): number       => code | 0x1000 | (n << 13)
+# One changed by a number, as shifts are: by bits of each lane, or by bytes of all.
+form by-number(w: number, digit: number, n: number): number =>
+  with-byte(wholes(if w == 16 then 0x71 else if w == 32 then 0x72 else 0x73), n) | (digit << 22) | (1 << 25)
+form left(x, w: number, n: number)                    => SIMD1(x, by-number(w, 6, n))
+form right(x, w: number, n: number)                   => SIMD1(x, by-number(w, 2, n))
+form right-signed(x, w: number, n: number)            => SIMD1(x, by-number(w, 4, n))
+# Lanes of 32 bits in the order `n` says, two bits each.
+form in-order32(x, n: number)                         => SIMD1(x, with-byte(wholes(0x70), n))
+# The lowest half of two, lane by lane by turns.
+form by-turns(x, y, w: number)                        => SIMD2(x, y, wholes(if w == 8 then 0x60 else if w == 16 then 0x61 else 0x62))
+# The top bit of each lane, and nothing.
+form tops(w: number)                                  =>
+  each-half(if w == 8 then 0x8080808080808080 else if w == 16 then 0x8000800080008000 else if w == 32 then 0x8000000080000000 else 0x8000000000000000)
+form none()                                           => each-half(0)
+
+# ---- integers
+rule mul(x, y) when whole-int and width == 8          =>
+  low = right(left(VMUL16(x, y), 16, 8), 16, 8) ;
+  high = left(VMUL16(right(x, 16, 8), right(y, 16, 8)), 16, 8) ;
+  VOR(low, high)
+# 64 bits from products of 32: the low halves', and both crossed ones above it.
+rule mul(x, y) when whole-int and width == 64         =>
+  crossed = VADD64(SIMD2(right(x, 64, 32), y, wholes(0xF4)), SIMD2(x, right(y, 64, 32), wholes(0xF4))) ;
+  VADD64(SIMD2(x, y, wholes(0xF4)), left(crossed, 64, 32))
+rule umulh(x, y) when whole-int and width == 16       => SIMD2(x, y, wholes(0xE4))
+rule smulh(x, y) when whole-int and width == 16       => SIMD2(x, y, wholes(0xE5))
+
+# Bytes are moved in lanes of 16, and what came from the neighbour is taken away.
+rule shl(x, const n) when whole-int and n < width and width == 8  => and(left(x, 16, n) as out, (255 << n) & 255)
+rule lshr(x, const n) when whole-int and n < width and width == 8 => and(right(x, 16, n) as out, 255 >> n)
+rule shl(x, const n) when whole-int and n < width     => left(x, width, n)
+rule lshr(x, const n) when whole-int and n < width    => right(x, width, n)
+rule ashr(x, const n) when whole-int and n < width and (width == 16 or width == 32) => right-signed(x, width, n)
+rule ashr(x, const n) when whole-int and n < width    => sign = 1 << (width - 1 - n) ; sub(xor(lshr(x, n), sign), sign)
+
+form not-any(x)                                       => VXOR(x, each-half(-1))
+form bitwise(c, x, y)                                 => VOR(VAND(c, x), VANDNOT(c, y))
+form widened-mask(x, w: number, m: number) when w == m => x
+form widened-mask(x, w, m)                            => widened-mask(by-turns(x, x, w), 2 * w, m)
+form narrowed-mask(x, m: number, w: number) when m == w => x
+form narrowed-mask(x, m, w) when m == 64              => narrowed-mask(in-order32(x, 0x88), 32, w)
+form narrowed-mask(x, m, w)                           => narrowed-mask(SIMD2(x, x, wholes(if m == 32 then 0x6B else 0x63)), m / 2, w)
+
+form equal(x, y, w: number) when w == 8               => VCEQ8(x, y)
+form equal(x, y, w) when w == 16                      => VCEQ16(x, y)
+form equal(x, y, w) when w == 32                      => VCEQ32(x, y)
+form equal(x, y, w)                                   => same = VCEQ32(x, y) ; VAND(same, in-order32(same, 0xB1))
+# Of 64 bits the high halves decide, or if they are the same the low ones, whose
+# tops have been turned round.
+form above64(x, y)                                    =>
+  more = VCGT32(x, y) ; same = VCEQ32(x, y) ;
+  VOR(VAND(in-order32(more, 0xA0), in-order32(same, 0xF5)), in-order32(more, 0xF5))
+form above(x, y, w: number) when w == 8               => VCGT8(x, y)
+form above(x, y, w) when w == 16                      => VCGT16(x, y)
+form above(x, y, w) when w == 32                      => VCGT32(x, y)
+form above(x, y, w)                                   => turn = each-half(0x80000000) ; above64(VXOR(x, turn), VXOR(y, turn))
+form above-unsigned(x, y, w: number) when w == 64     => turn = tops(32) ; above64(VXOR(x, turn), VXOR(y, turn))
+form above-unsigned(x, y, w)                          => turn = tops(w) ; above(VXOR(x, turn), VXOR(y, turn), w)
+form compared-as(x, y, w: number, p: number) when p == eq => equal(x, y, w)
+form compared-as(x, y, w, p) when p == ne             => not-any(equal(x, y, w))
+form compared-as(x, y, w, p) when p == ugt            => above-unsigned(x, y, w)
+form compared-as(x, y, w, p) when p == uge            => not-any(above-unsigned(y, x, w))
+form compared-as(x, y, w, p) when p == ult            => above-unsigned(y, x, w)
+form compared-as(x, y, w, p) when p == ule            => not-any(above-unsigned(x, y, w))
+form compared-as(x, y, w, p) when p == sgt            => above(x, y, w)
+form compared-as(x, y, w, p) when p == sge            => not-any(above(y, x, w))
+form compared-as(x, y, w, p) when p == slt            => above(y, x, w)
+form compared-as(x, y, w, p)                          => not-any(above(x, y, w))
+
+rule zext(x) when whole-int and whole-int(x) and width == 2 * width(x) => by-turns(x, none, width(x))
+rule sext(x) when whole-int and whole-int(x) and width == 2 * width(x) and width < 64 => right-signed(by-turns(x, x, width(x)), width, width(x))
+rule sext(x) when whole-int and whole-int(x) and width == 2 * width(x) => by-turns(x, VCGT32(none, x), 32)
+# The narrower of two kinds is made as it would be with a sign or without, and these
+# are numbers that fit it.
+rule trunc(x) when whole-int and whole-int(x) and width(x) == 16 and width == 8  => few = VAND(x, each-half(0x00FF00FF00FF00FF)) ; SIMD2(few, few, wholes(0x67))
+rule trunc(x) when whole-int and whole-int(x) and width(x) == 32 and width == 16 => few = right-signed(left(x, 32, 16), 32, 16) ; SIMD2(few, few, wholes(0x6B))
+rule trunc(x) when whole-int and whole-int(x) and width(x) == 64 and width == 32 => in-order32(x, 0x88)
+
+rule abs(x, _) when whole-int                         => below = compared-as(x, none, width, slt) as out ; sub(xor(x, below), below)
+rule smax(x, y) when whole-int and width == 16        => SIMD2(x, y, wholes(0xEE))
+rule smin(x, y) when whole-int and width == 16        => SIMD2(x, y, wholes(0xEA))
+rule umax(x, y) when whole-int and width == 8         => SIMD2(x, y, wholes(0xDE))
+rule umin(x, y) when whole-int and width == 8         => SIMD2(x, y, wholes(0xDA))
+rule [o B in sadd-sat 0xEC, uadd-sat 0xDC, ssub-sat 0xE8, usub-sat 0xD8] : o(x, y) when whole-int and width <= 16 => SIMD2(x, y, wholes(B | (width >> 4)))
+rule uadd-sat(x, y) when whole-int                    => sum = add(x, y) ; or(sum, sext:out(icmp(sum, x, ult)))
+rule usub-sat(x, y) when whole-int                    => and(sub(x, y), sext:out(icmp(x, y, ugt)))
+# What went past an end has the wrong sign: the end is that on the side of `x`.
+form kept-within(x: value, r: value, over: value): value => select(icmp(over, 0, slt), xor(ashr(x, width(x) - 1), (1 << (width(x) - 1)) - 1), r)
+rule sadd-sat(x, y) when whole-int                    => r = add(x, y) ; kept-within(x, r, and(xor(x, r), xor(y, r)))
+rule ssub-sat(x, y) when whole-int                    => r = sub(x, y) ; kept-within(x, r, and(xor(x, y), xor(x, r)))
+
+# The bits of each two, four and eight, and the bytes' together.
+rule ctpop(x) when whole-int and width == 8           =>
+  a = sub(x, and(lshr(x, 1), 0x55)) ; b = add(and(a, 0x33), and(lshr(a, 2), 0x33)) ; and(add(b, lshr(b, 4)), 0x0F)
+form of-bytes(x: value): value                        => ctpop(x as lanes-of(x, 8))
+rule ctpop(x) when whole-int and width == 16          => a = of-bytes(x) as out ; and(add(a, lshr(a, 8)), 0x1F)
+rule ctpop(x) when whole-int and width == 32          => a = of-bytes(x) as out ; b = add(a, lshr(a, 8)) ; and(add(b, lshr(b, 16)), 0x3F)
+rule ctpop(x) when whole-int                          => VSAD8(of-bytes(x), none)
+# Every bit below the top one, and then those that are left.
+form filled-down(x: value, n: number): value when n >= width(x) => x
+form filled-down(x, n)                                => filled-down(or(x, lshr(x, n)), 2 * n)
+rule ctlz(x, _) when whole-int                        => ctpop(xor(filled-down(x, 1), -1))
+rule bswap(x) when whole-int and width == 16          => or(shl(x, 8), lshr(x, 8))
+rule bswap(x) when whole-int and width == 32          => pairs = bswap(x as lanes-of(x, 16)) as out ; or(shl(pairs, 16), lshr(pairs, 16))
+rule bswap(x) when whole-int and width == 64          => in-order32(bswap(x as lanes-of(x, 32)), 0xB1)
+rule bitreverse(x) when whole-int and width == 8      =>
+  a = or(shl(x, 4), lshr(x, 4)) ;
+  b = or(shl(and(a, 0x33), 2), and(lshr(a, 2), 0x33)) ;
+  or(shl(and(b, 0x55), 1), and(lshr(b, 1), 0x55))
+rule bitreverse(x) when whole-int                     => bswap(bitreverse(x as lanes-of(x, 8)) as out)
+
+# ---- reals
+form real-asked(x, y, w: number, n: number)           => SIMD2(x, y, with-byte(reals-of(w, 0xC2), n))
+form real-compared(x, y, w: number, p: number) when p == oeq => real-asked(x, y, w, 0)
+form real-compared(x, y, w, p) when p == ogt          => real-asked(y, x, w, 1)
+form real-compared(x, y, w, p) when p == oge          => real-asked(y, x, w, 2)
+form real-compared(x, y, w, p) when p == olt          => real-asked(x, y, w, 1)
+form real-compared(x, y, w, p) when p == ole          => real-asked(x, y, w, 2)
+form real-compared(x, y, w, p) when p == one          => VAND(real-asked(x, y, w, 4), real-asked(x, y, w, 7))
+form real-compared(x, y, w, p) when p == ord          => real-asked(x, y, w, 7)
+form real-compared(x, y, w, p) when p == uno          => real-asked(x, y, w, 3)
+form real-compared(x, y, w, p) when p == ueq          => VOR(real-asked(x, y, w, 0), real-asked(x, y, w, 3))
+form real-compared(x, y, w, p) when p == ugt-real     => real-asked(x, y, w, 6)
+form real-compared(x, y, w, p) when p == uge-real     => real-asked(x, y, w, 5)
+form real-compared(x, y, w, p) when p == ult-real     => real-asked(y, x, w, 6)
+form real-compared(x, y, w, p) when p == ule-real     => real-asked(y, x, w, 5)
+form real-compared(x, y, w, p)                        => real-asked(x, y, w, 4)
+rule sqrt(x) when whole-real                          => SIMD1(x, reals-of(width, 0x51))
+rule fneg(x) when whole-real                          => VXOR(x, tops(width))
+rule fabs(x) when whole-real                          => VANDNOT(tops(width), x)
+rule copysign(x, y) when whole-real                   => bitwise(tops(width), y, x)
+rule fmuladd(x, y, z) when whole-real                 => fadd(fmul(x, y), z)
+# The machine gives its second operand if either is no number: that is `x`, for
+# which there is `y` if it is the one that is none.
+rule [o O in maxnum 0x5F, minnum 0x5D] : o(x, y) when whole-real => bitwise(real-asked(x, x, width, 3), y, SIMD2(y, x, reals-of(width, O)))
+
+rule fpext(x) when whole-real and whole-real(x) and width(x) == 32 => SIMD1(x, 0x5A)
+rule fptrunc(x) when whole-real and whole-real(x) and width(x) == 64 => SIMD1(x, 0x15A)
+rule fptosi(x) when whole-int and whole-real(x) and width == 32 and width(x) == 32 => SIMD1(x, 0x25B)
+rule fptosi(x) when whole-int and whole-real(x) and width == 32 and width(x) == 64 => SIMD1(x, 0x1E6)
+rule sitofp(x) when whole-real and whole-int(x) and width(x) == 32 and width == 32 => SIMD1(x, 0x5B)
+rule sitofp(x) when whole-real and whole-int(x) and width(x) == 32 and width == 64 => SIMD1(x, 0x2E6)
+
+# ---- lanes
+rule splat(x) when packed and width == 32 and not real => in-order32(VANY64(double-bits(x)), 0)
+rule splat(x) when packed and width < 32              => VSPLAT64(double-bits(MUL(AND(bitcast:bits-of(x)(x), (1 << width) - 1), each-place(width))))
+# `y` in the place of `w` bits at `at` of a word.
+form put-in(word, y, at: number, w: number)           => OR(AND(word, -1 ^ (ones(w) << at)), SHL(AND(y, ones(w)), at))
+form with-lane(x, y, at: number, w: number) when at < 64 => VPACK64(BITCAST:F64(put-in(VLOW64(x), y, at, w)), BITCAST:F64(VHIGH64(x)))
+form with-lane(x, y, at, w)                           => VPACK64(BITCAST:F64(VLOW64(x)), BITCAST:F64(put-in(VHIGH64(x), y, at - 64, w)))
+rule set-lane(x, y) when packed and width < 64        => with-lane(x, bitcast:bits-of(y)(y), k * width, width)
+rule set-lane(x, y) when mask and mask-lane < 64      => with-lane(x, NEG(y), k * mask-lane, mask-lane)
+rule set-lane(x, y) when mask and k == 0              => VPACK64(BITCAST:F64(NEG(y)), BITCAST:F64(VHIGH64(x)))
+rule set-lane(x, y) when mask                         => VPACK64(BITCAST:F64(VLOW64(x)), BITCAST:F64(NEG(y)))
+
+form mask-bits(x, _n: number, w: number)              => VSIGNS8(narrowed-mask(x, w, 8))
+form bits-mask(x, n: number, w: number) when w == 8   =>
+  low = MUL(AND(x, 255), each-place(8)) ; high = MUL(AND(LSHR(x, 8), 255), each-place(8)) ;
+  b = lane-powers(16, 8) ; VCEQ8(VAND(VPACK64(BITCAST:F64(low), BITCAST:F64(high)), b), b)
+form bits-mask(x, n, w)                               =>
+  b = lane-powers(n, w) ; equal(VAND(VSPLAT64(BITCAST:F64(MUL(AND(x, ones(w)), each-place(w)))), b), b, w)
+form moved-down(x, n: number)                         => SIMD1(x, by-number(64, 3, n))
+form together(x, y, n: number) when n == 8            => SIMD2(x, y, wholes(0x6C))
+form together(x, y, n)                                => VOR(VAND(x, low-bytes(n)), SIMD1(y, by-number(64, 7, n)))

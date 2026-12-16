@@ -3,12 +3,15 @@
 
 library
 
+use "native.asm" as asm;
 use "native.cir-ops" as cop;
+use "native-backend.target" as target;
 use "rustc.bridge" as to;
 use "rustc.calls" as calls;
 use "rustc.held" as held;
 use "rustc.llvm" as llvm;
 use "rustc.llvm-ops" as ops;
+use "rustc.metadata" as md;
 
 fn word1(s: ref[held::State], code: i64, t: i64, a: u32, imm: i64) -> u32 = held::emit(s, code, t, a, held::NO-WORD, held::NO-WORD, imm, 0);
 fn word2(s: ref[held::State], code: i64, t: i64, a: u32, b: u32) -> u32 = held::emit(s, code, t, a, b, held::NO-WORD, 0, 0);
@@ -69,7 +72,7 @@ fn register-loaded(s: ref[held::State], p: u32, at: i64, n: i64, volatile: i64) 
 }
 fn real-of(s: ref[held::State], x: u32) -> u32 = word1(s, cop::OP-BITCAST, cop::T-F64, x, 0);
 fn register-of(s: ref[held::State], low: u32, high: u32) -> u32 =
-  word2(s, cop::OP-VPACK64, cop::T-V128, real-of(s, low), if(high == held::NO-WORD, held::wide-word(s, cop::T-F64, typed[u64](0), typed[u64](0)), real-of(s, high)));
+  if(high == held::NO-WORD, word1(s, cop::OP-VANY64, cop::T-V128, real-of(s, low), 0), word2(s, cop::OP-VPACK64, cop::T-V128, real-of(s, low), real-of(s, high)));
 # Lanes that no byte is of are next to each other in memory as bits.
 fn bits-loaded!(s: ref[held::State], t: u32, p: u32, at: i64, volatile: i64, out: mut[list[u32]]) -> void {
   bind { whole = held::int(s, held::held-bits(s, t)); var all = list[u32]; } {
@@ -240,12 +243,44 @@ fn next-variadic(s: ref[held::State], list-at: u32, t: u32) -> held::Held {
   };
 }
 
-# Where this thread's own variable is: what the function its descriptor starts
-# with gives for the descriptor.
+# Where this thread's own variable is. On Macs: what the function its descriptor
+# starts with gives for the descriptor.
 fn thread-address(s: ref[held::State], n: ref[held::Node]) -> held::Held {
-  bind { descriptor = held::operand(s, n, 0); } {
+  if(to::elf?(s.h), held::one(s, n.type, elf-thread-address(s, n)), bind { descriptor = held::operand(s, n, 0); } {
     bind { thunk = to::loadmem(s.h, cop::T-I64, held::word(s, descriptor), 0, 8, typed[i32](0)); } {
       calls::through1(s, thunk, n.type, descriptor);
+    };
+  });
+}
+# In ELF a program and what is loaded with it have theirs as far from the thread's own
+# place as a word says that the linker or the loader fills in. What may be loaded
+# later has to ask, unless the variable says it will not be.
+const MAY-BE-LATER = 2;          # of LLVM's ways, the first two
+fn elf-thread-address(s: ref[held::State], n: ref[held::Node]) -> u32 {
+  bind { g = llvm::LLVMGetOperand(n.inst, typed[u32](0)); } {
+    bind { symbol = held::symbols-get(s, llvm::address-of(g)); } {
+      if(llvm::LLVMGetValueKind(g) != llvm::LLVMGlobalVariableValueKind or symbol == held::NO-WORD, do { held::fault!(s, "thread's variable", n.inst); held::number-word(s, 0); },
+         if(as[i64](llvm::LLVMGetThreadLocalMode(g)) > MAY-BE-LATER or md::flag-number(s.context, s.module, "PIE Level") > 0 or md::flag-number(s.context, s.module, "PIC Level") <= 0,
+            held::emit(s, cop::OP-TLSADDR, cop::T-I64, held::NO-WORD, held::NO-WORD, held::NO-WORD, as[i64](symbol), 0),
+            asked-for(s, symbol)));
+    };
+  };
+}
+# These very bytes: a linker that knows the place after all writes others over them.
+# `lea rdi, [rip + SYMBOL@tlsgd]` and `call __tls_get_addr@PLT`, with prefixes.
+const WHERE-ITS-PAIR-IS = 0x3D8D4866;
+const ASK = 0xE8486666;
+const BY-CALLS = typed[u64](0xFFFF00000FC7);          # what a call may write: x64.isa's caller-saved
+fn asked-for(s: ref[held::State], symbol: u32) -> u32 {
+  unless(target::x64?()) { panic("a thread's variable in a shared object for AArch64 is not found yet"); };
+  bind { var code = list[u8]; var types = list[u8]; var from = list[u32]; } {
+    for k in range(0, 16) { push!(borrow(code), as[u8]((if(k < 8, WHERE-ITS-PAIR-IS, ASK) >> (8 * (k % 8))) & 0xFF)); };
+    push!(borrow(types), as[u8](cop::T-I64)); push!(borrow(from), typed[u32](0));
+    bind { made = to::assembly(s.h, 0, zero[ref[u32]], zero[ref[u32]], 1, element(borrow(types), 0), element(borrow(from), 0), BY-CALLS, element(borrow(code), 0), 16); } {
+      to::assembly-fix(s.h, made, typed[u32](4), as[u32](asm::R-TLSGD), symbol);
+      to::assembly-fix(s.h, made, typed[u32](12), as[u32](asm::R-PLT32), calls::routine(s, "__tls_get_addr"));
+      free!(borrow(code)); free!(borrow(types)); free!(borrow(from));
+      to::result(s.h, made, 0);
     };
   };
 }

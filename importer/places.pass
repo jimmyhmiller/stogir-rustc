@@ -1,0 +1,106 @@
+# Where in an object file what is not plain code or data goes, by the format: what
+# the sections for it are called, and what is said of them.
+
+library
+
+use "native.asm" as asm;
+use "rustc.bridge" as to;
+use "rustc.held" as held;
+use "rustc.llvm" as llvm;
+use "rustc.objects" as objects;
+
+# A section of that name; in ELF, where one name can be had by several, one that is so.
+fn section(s: ref[held::State], segment: String, name: String, flags: i64) -> i64 {
+  bind { var at = 0 - 1; elf = to::elf?(s.h); } {
+    for k in range(0, len(s.sections)) {
+      when(s.sections[k].segment == segment and s.sections[k].name == name and (not(elf) or as[i64](s.sections[k].flags) == flags)) { set at = s.sections[k].number; };
+    };
+    if(at >= 0, at, do {
+      bind { n = to::section-for(s.h, llvm::kept-name(segment), llvm::kept-name(name), as[u32](flags)); } {
+        push!(borrow(s.sections), make held::Section { segment = segment; name = name; flags = as[u32](flags); number = n; });
+        n;
+      };
+    });
+  };
+}
+
+# ---------------------------------------------------------------- those with a purpose
+
+const OF-THREAD = objects::LOADED | objects::WRITABLE | objects::EACH-THREADS;
+# What a thread's variable begins with: in ELF, of those that begin with zeros
+# nothing is in the file.
+fn thread-data(s: ref[held::State], zeros: bool) -> i64 {
+  choose {
+    not(to::elf?(s.h)) => section(s, "__DATA", "__thread_data", 0x11);
+    zeros => section(s, "", ".tbss", OF-THREAD | objects::ZEROS);
+    else => section(s, "", ".tdata", OF-THREAD);
+  };
+}
+# What is called before the program is. ELF's linkers put those with a number in
+# their name first, in order.
+fn first-calls(s: ref[held::State], number: i64) -> i64 {
+  choose {
+    not(to::elf?(s.h)) => section(s, "__DATA", "__mod_init_func", 9);
+    number == NO-NUMBER => section(s, "", ".init_array", CALLED-FIRST);
+    else => section(s, "", first-name(number), CALLED-FIRST);
+  };
+}
+const NO-NUMBER = 65535;
+const CALLED-FIRST = objects::LOADED | objects::WRITABLE | objects::FIRST-CALLS;
+fn first-name(number: i64) -> String = llvm::padded-name(".init_array.", number, 5);
+
+# The module for LTO to read, where LLVM puts it. Linkers leave it out: Apple's by the
+# segment, which wants its second section wherever there is the first.
+fn bitcode(s: ref[held::State]) -> i64 { if(to::elf?(s.h), section(s, "", ".llvmbc", objects::LEFT-OUT), section(s, "__LLVM", "__bitcode", 0)); }
+fn command-line(s: ref[held::State]) -> i64 { if(to::elf?(s.h), section(s, "", ".llvmcmd", objects::LEFT-OUT), section(s, "__LLVM", "__cmdline", 0)); }
+
+# ---------------------------------------------------------------- where the program says
+
+# Mach-O's numbers for the types and attributes a section may be said to have.
+fn type-flags(name: String) -> i64 = choose {
+  name == "" or name == "regular" => 0;
+  name == "cstring_literals" => 2;
+  name == "4byte_literals" => 3;
+  name == "8byte_literals" => 4;
+  name == "literal_pointers" => 5;
+  name == "mod_init_funcs" => 9;
+  name == "mod_term_funcs" => 10;
+  name == "coalesced" => 11;
+  name == "interposing" => 13;
+  name == "16byte_literals" => 14;
+  name == "thread_local_regular" => 17;
+  else => 0 - 1;
+};
+fn attribute-flags(name: String) -> i64 = choose {
+  name == "" or name == "none" => 0;
+  name == "pure_instructions" => 0x80000000;
+  name == "no_dead_strip" => 0x10000000;
+  name == "live_support" => 0x08000000;
+  else => 0 - 1;
+};
+# What goes there: code, or data that is written, or only before the program is, or
+# not at all, and each thread's own.
+record Goods { code: bool; written: bool; thread: bool; }
+construct Goods as goods(code: bool, written: bool, thread: bool);
+
+# `text` is as the program says it: on Macs `SEGMENT,section,type,attributes`, where a
+# section of initializers is that whether it says so or not, and in ELF a name, from
+# which some sections have their types.
+fn said(s: ref[held::State], g: ref[llvm::LLVMOpaqueValue], text: String, what: Goods) -> i64 {
+  if(to::elf?(s.h), section(s, "", text, elf-flags(text, what)), bind {
+    kind = type-flags(llvm::part-of(text, 2)); more = attribute-flags(llvm::part-of(text, 3)); name = llvm::part-of(text, 1); } {
+    if(kind < 0 or more < 0 or len(name) == 0 or len(name) > 16 or len(llvm::part-of(text, 0)) > 16,
+       do { held::fault!(s, "section", g); 0; },
+       section(s, llvm::part-of(text, 0), name,
+               if(kind != 0, kind, choose { name == "__mod_init_func" => 9; name == "__mod_term_func" => 10; else => 0; }) | more | if(what.code, 0x80000400, 0)));
+  });
+}
+fn called?(text: String, name: String) -> bool = text == name or (llvm::starts?(text, name) and len(llvm::dotted-after(text, name)) > 0);
+fn elf-flags(text: String, what: Goods) -> i64 = objects::LOADED | if(what.code, objects::CODE, 0) | if(what.written or what.thread, objects::WRITABLE, 0) | if(what.thread, objects::EACH-THREADS, 0)
+  | choose {
+    called?(text, ".init_array") => objects::FIRST-CALLS;
+    called?(text, ".fini_array") => objects::LAST-CALLS;
+    called?(text, ".bss") or called?(text, ".tbss") => objects::ZEROS;
+    llvm::starts?(text, ".note") => objects::NOTE;
+    else => 0;
+  };

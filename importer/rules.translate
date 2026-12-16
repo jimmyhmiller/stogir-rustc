@@ -54,7 +54,10 @@ form order(p: number): number => cases(p - 32, 0, 1, 8, 9, 6, 7, 4, 5, 2, 3)
 form signed-order(p: number): test => p >= sgt
 
 with integers.translate
+with lanes.translate
+with neon-lanes.translate on a64
+with sse-lanes.translate on x64
 with vectors.translate
 with reals.translate
 with memory.translate
-with neon.translate
+with neon.translate on a64

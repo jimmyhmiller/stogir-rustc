@@ -7,6 +7,8 @@ rustc and by Stogir, and compare what they make.
 import argparse
 import os
 from pathlib import Path
+
+import host
 import re
 import subprocess
 import tempfile
@@ -328,8 +330,7 @@ def main():
     if opts.only:
         found = {n: f for n, f in found.items() if re.search(opts.only, n)}
     text, cases = program(features, found, source)
-    backend = Path(os.environ.get("SG_OUT", root.parent / "out/rustc")).resolve() / "night/libstogir.dylib"
-    sdk = subprocess.check_output([root / "tools/sdk.sh"], text=True).strip()
+    backend = host.plugin(host.build_folder())
     print(f"{len(found)} functions, {len(cases)} cases; {len(skipped)} left out", flush=True)
     for name, why in skipped.items():
         if not why.startswith("a feature"):
@@ -346,7 +347,7 @@ def main():
             path = folder / name
             # The code generation units are declined or not each by itself.
             p = subprocess.run(["rustc", TOOLCHAIN, "-Awarnings", "-Ctarget-cpu=native", f"-Copt-level={level}", "-Ccodegen-units=16", *flags, source, "-o", path],
-                               env=dict(os.environ, SDKROOT=sdk, **env), capture_output=True, text=True, check=False)
+                               env=host.settings(dict(os.environ, **env)), capture_output=True, text=True, check=False)
             if p.returncode:
                 raise SystemExit(f"{name} does not build\n{p.stderr[:6000]}")
             p = subprocess.run([path], capture_output=True, text=True, check=False)

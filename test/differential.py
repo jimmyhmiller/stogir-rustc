@@ -9,6 +9,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+import host
+
 root = Path(__file__).resolve().parents[1]
 env = {
     k: v
@@ -24,8 +26,8 @@ for name in (
     "CARGO_INCREMENTAL",
 ):
     env.pop(name, None)
-env["SDKROOT"] = subprocess.check_output([root / "tools/sdk.sh"], text=True).strip()
-target = "aarch64-apple-darwin"
+env = host.settings(env)
+target = host.TARGET
 channel = "+nightly-2026-08-20"
 
 

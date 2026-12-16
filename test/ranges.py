@@ -11,10 +11,12 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+import host
+
 root = Path(__file__).resolve().parents[1]
 build = Path(os.environ.get("SG_OUT", root.parent / "out/rustc"))
 env = {k: v for k, v in os.environ.items() if not k.startswith(("SG_", "DECLARATIVE_", "CARGO_PROFILE_"))}
-env["SDKROOT"] = subprocess.check_output([root / "tools/sdk.sh"], text=True).strip()
+env = host.settings(env)
 channel = "+nightly-2026-08-20"
 TYPES = {t: (t[0] == "i", int(t[1:])) for t in ("i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64")}
 
@@ -171,7 +173,7 @@ def main():
             want = run([f"{tmp}/stock"])
             for level in ("0", "1", "3"):
                 run(["rustc", channel, source, "-Coverflow-checks=off", f"-Copt-level={level}", "-Ccodegen-units=1",
-                     f"-Zcodegen-backend={build}/night/libstogir.dylib", "-o", f"{tmp}/ours"], {"SG_ONLY": "1"})
+                     f"-Zcodegen-backend={host.plugin(build)}", "-o", f"{tmp}/ours"], {"SG_ONLY": "1"})
                 got = run([f"{tmp}/ours"])
                 if got != want:
                     kept = build / f"ranges-{seed}.rs"

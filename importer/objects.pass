@@ -1,0 +1,65 @@
+# What both kinds of object file are made of once their parts are settled: where the
+# linker fills in an address, and what is said of a symbol.
+
+library
+
+# An address the linker puts at a place: `to` is a symbol, or a part if it is not
+# `named`; `kind` is the file format's own number.
+record Fix {
+  part: i64;
+  at: i64;
+  to: i64;
+  kind: i64;
+  plus: i64;
+  size: i64;        # in bytes, as a power of two
+  relative: bool;   # to the place itself
+  named: bool;
+}
+
+# Ways for a place to hold an address besides the assembler's own (native/asm.pass):
+# less that of something else; from the start of a section; and as far as the word
+# that has it. From the place itself is the assembler's R-PCREL32, where the machine
+# has that count from the end of the four bytes.
+const LESS-64 = 128;
+const IN-SECTION = 129;
+const TABLE-32 = 130;
+const LESS-32 = 131;
+const FROM-HERE = 132;
+
+# What an ELF section is, in the word that has a Mach-O section's flags: its type, if
+# not just bytes, above what the file says of it.
+const WRITABLE = 1;
+const LOADED = 2;
+const CODE = 4;
+const EACH-THREADS = 0x400;
+const ZEROS = 0x10000;
+const FIRST-CALLS = 0x20000;
+const LAST-CALLS = 0x30000;
+const FRAMES = 0x40000;
+const NOTE = 0x50000;
+const TYPE = 0xF0000;            # where that is in the word
+const KEPT-SECTION = 0x200000;   # the linker keeps it
+const LEFT-OUT = 0x80000000;     # or leaves it out, whoever refers to it
+
+# The fixes of each part together, in the order they came in; those of part k are
+# from `first[k]` to `first[k + 1]`.
+fn by-part(all: mut[list[Fix]], parts: i64, first: mut[list[i64]]) -> list[Fix] {
+  fill!(borrow(first), parts + 1, 0);
+  for x in all { put(borrow(first), x.part + 1, first[x.part + 1] + 1); };
+  for k in range(0, parts) { put(borrow(first), k + 1, first[k + 1] + first[k]); };
+  bind { var next = copy-list[i64](first); var out = list[Fix]; } {
+    extend-zeroed!(borrow(out), len(all));
+    for x in all { put(borrow(out), next[x.part], x); put(borrow(next), x.part, next[x.part] + 1); };
+    free!(borrow(next));
+    out;
+  };
+}
+
+# What is told of symbol `k` besides its place and how it is bound (module.pass).
+const PRIVATE = 3;       # these two bits: of this file alone, and
+const HIDDEN = 2;        # of this program or library
+const THREADS = 4;       # each thread has its own
+const PLAIN = 8;         # its name is as it is, nothing put before
+const RETAINED = 16;     # the linker keeps it
+const PROTECTED = 32;    # others see it, and no one's takes its place
+fn told(vis: list[u8], k: i64) -> i64 = if(k < len(vis), as[i64](vis[k]), 0);

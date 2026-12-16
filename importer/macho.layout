@@ -1,0 +1,53 @@
+# A Mach-O object file for arm64: one segment of all the sections, what the linker
+# does in each, the symbols and their names.
+use "rustc.macho" as macho;
+file f: macho::File
+
+block header {
+  u32 0xfeedfacf                      # 64-bit Mach-O
+  u32 0x0100000c  u32 0               # arm64
+  u32 1                               # a relocatable object
+  u32 4  u32 commands.size            # four load commands
+  u32 0x2000                          # symbols divide the sections
+  u32 0
+}
+
+block commands {
+  u32 0x19  u32 72 + 80 * len(f.parts)
+  text "" pad 16
+  u64 0  u64 f.end  u64 contents.at  u64 f.stored
+  u32 7  u32 7  u32 len(f.parts)  u32 0
+  each k in range(0, len(f.parts)) {
+    text f.parts[k].in.sectname pad 16  text f.parts[k].in.segname pad 16
+    u64 f.parts[k].address  u64 f.parts[k].size  u32 if(f.parts[k].zeros, 0, contents.at + f.parts[k].address)
+    u32 f.parts[k].in.align
+    u32 if(f.first[k + 1] > f.first[k], relocations.at + 8 * f.first[k], 0)  u32 f.first[k + 1] - f.first[k]
+    u32 as[i64](f.parts[k].in.flags)  u32 0  u32 0  u32 0
+  }
+  u32 0x32  u32 24  u32 1  u32 0x000b0000  u32 0  u32 0      # for macOS 11.0 and later
+  u32 2  u32 24  u32 symbols.at  u32 len(f.names)  u32 strings.at  u32 strings.size
+  # The symbols no other file knows, those that it may, and those that are elsewhere.
+  u32 0xb  u32 80  u32 0  u32 f.own  u32 f.own  u32 f.others  u32 f.own + f.others  u32 f.missing  zeros 48
+}
+
+block before-contents { align f.align }
+block contents { each p in f.parts { when (not(p.zeros)) { align 1 << p.in.align  bytes p.in.data.data, p.size } } }
+
+block before-relocations { align 8 }
+block relocations {
+  each x in f.fixes { u32 x.at  u32 x.to | if(x.relative, 1, 0) << 24 | x.size << 25 | if(x.named, 1, 0) << 27 | x.kind << 28 }
+}
+
+block symbols {
+  each k in range(0, len(f.names)) {
+    u32 place(strings, k) - strings.at
+    u8 macho::type-of(f.names[k])  u8 f.names[k].part  u16 macho::more-of(f.names[k])
+    u64 f.names[k].at
+  }
+}
+
+block strings {
+  u8 0
+  each n in f.names { mark  text macho::before(n)  text n.of.name  u8 0 }
+  align 8
+}

@@ -9,6 +9,9 @@ use "rustc.held" as held;
 use "rustc.llvm" as llvm;
 use "rustc.llvm-ops" as ops;
 use "rustc.memory" as memory;
+use "rustc.neon-shuffles" as neon;
+use "rustc.sse-shuffles" as sse;
+use "native-backend.target" as target;
 
 fn simd1(s: ref[held::State], a: u32, what: i64) -> u32 = held::emit(s, cop::OP-SIMD1, cop::T-V128, a, held::NO-WORD, held::NO-WORD, what, 0);
 fn simd2(s: ref[held::State], a: u32, b: u32, what: i64) -> u32 = held::emit(s, cop::OP-SIMD2, cop::T-V128, a, b, held::NO-WORD, what, 0);
@@ -27,6 +30,9 @@ fn powers-from(first: i64, n: i64, w: i64) -> u64 {
     x;
   };
 }
+# A register with `n` in both halves, and one of ones in its low `n` bytes and zeros.
+fn each-half(s: ref[held::State], n: i64) -> u32 { held::wide-word(s, cop::T-V128, as[u64](n), as[u64](n)); }
+fn low-bytes(s: ref[held::State], n: i64) -> u32 { held::wide-word(s, cop::T-V128, held::low-bits(held::sign-fill(0 - 1), min(n, 8) * 8), held::low-bits(held::sign-fill(0 - 1), max(0, n - 8) * 8)); }
 # Where a table gives the first byte eight times, and then the second.
 fn byte-repeats(s: ref[held::State]) -> u32 { held::wide-word(s, cop::T-V128, typed[u64](0), typed[u64](0x0101010101010101)); }
 
@@ -155,148 +161,10 @@ fn reinterpreted(s: ref[held::State], x: held::Held, t: u32) -> held::Held {
 
 # ---------------------------------------------------------------- shuffles
 
-# Where an instruction takes each byte of its result from: byte `k`, of 16, is byte
-# `at` of the first register, or of the second from 16 on. `n` is what the kind needs
-# said: the lane, the width turned round, or which of the six orders.
-const P-LANE = 0;       # lane `n` of `b` bytes, in every lane
-const P-TURNED = 1;     # lanes of `b` bytes the other way round in each `n`
-const P-ORDER = 2;      # zip1, zip2, uzp1, uzp2, trn1, trn2 of lanes of `b` bytes, of the low `size`
-const P-ACROSS = 3;     # the bytes from `n` on, of the low `size` of two
-const P-ONE-LANE = 4;   # all as it was, but lane `n` of `b` bytes, which is lane `size` of the other
-const P-SAME = 5;
-record Pattern { kind: i64; b: i64; n: i64; size: i64; }
-fn pattern(kind: i64, b: i64, n: i64, size: i64) -> Pattern = make Pattern { kind = kind; b = b; n = n; size = size; };
-
-fn byte-from(p: Pattern, k: i64) -> i64 = choose {
-  p.kind == P-LANE => p.n * p.b + k % p.b;
-  p.kind == P-TURNED => k / p.n * p.n + (p.n - p.b - k % p.n / p.b * p.b) + k % p.b;
-  # Above the bytes an instruction works on it leaves zeros: no byte of either.
-  (p.kind == P-ORDER or p.kind == P-ACROSS) and k >= p.size => 32;
-  p.kind == P-ORDER => let n = p.size / p.b, j = lane-from(p.n, k / p.b, p.size / p.b) in j % n * p.b + k % p.b + if(j < n, 0, 16);
-  p.kind == P-ACROSS => if(k + p.n < p.size, k + p.n, k + p.n - p.size + 16);
-  p.kind == P-ONE-LANE => if(k / p.b == p.n, p.size * p.b + k % p.b + 16, k);
-  else => k;
-};
-fn lane-from(order: i64, j: i64, n: i64) -> i64 = choose {
-  order < 2 => j / 2 + order * (n / 2) + j % 2 * n;
-  order < 4 => 2 * j + order - 2;
-  else => j / 2 * 2 + order - 4 + j % 2 * n;
-};
-# Whether `order`, 16 times a register and a byte of it for each byte, or less than
-# 0 for any, is what the pattern makes of registers `x` and `y`.
-fn makes?(order: mut[list[i64]], x: i64, y: i64, p: Pattern) -> bool =
-  (all k in range(0, 16) : order[k] < 0 or (byte-from(p, k) < 32 and order[k] == 16 * if(byte-from(p, k) < 16, x, y) + byte-from(p, k) % 16));
-fn code-of(p: Pattern) -> i64 = let size = choose { p.b == 1 => 0; p.b == 2 => 1; p.b == 4 => 2; else => 3; }, q = if(p.size == 8, 0, 0x40000000) in choose {
-  p.kind == P-LANE => 0x4E000400 | (((2 * p.n + 1) << size) << 16);
-  p.kind == P-TURNED => choose { p.n == 8 => 0x4E200800; p.n == 4 => 0x6E200800; else => 0x4E201800; } | (size << 22);
-  p.kind == P-ORDER => choose { p.n == 0 => 0x0E003800; p.n == 1 => 0x0E007800; p.n == 2 => 0x0E001800; p.n == 3 => 0x0E005800; p.n == 4 => 0x0E002800; else => 0x0E006800; }
-                         | q | (size << 22);
-  p.kind == P-ACROSS => 0x2E000000 | q | (p.n << 11);
-  else => 0;
-};
-
-# The bytes `order` names, as one register.
+# The bytes `order` names, as one register: for each 16 times a register of `from` and
+# a byte of it, or less than 0 for any.
 fn arranged(s: ref[held::State], from: mut[list[u32]], order: mut[list[i64]]) -> u32 {
-  bind { var x = 0 - 1; var y = 0 - 1; var more = false; } {
-    for k in range(0, 16) {
-      when(order[k] >= 0) {
-        bind { r = order[k] / 16; } {
-          choose { x < 0 => set x = r; r == x or r == y => do { }; y < 0 => set y = r; else => set more = true; };
-        };
-      };
-    };
-    choose {
-      x < 0 => held::wide-word(s, cop::T-V128, typed[u64](0), typed[u64](0));
-      makes?(borrow(order), x, x, pattern(P-SAME, 1, 0, 16)) => from[x];
-      more => from-tables(s, borrow(from), borrow(order));
-      else => bind { made = if(y < 0, of-one(s, from[x], borrow(order), x), held::NO-WORD); } { choose {
-        made != held::NO-WORD => made;
-        else => bind { first = of-two(s, borrow(from), borrow(order), x, if(y < 0, x, y)); } { choose {
-          first != held::NO-WORD => first;
-          else => bind { second = if(y < 0, held::NO-WORD, of-two(s, borrow(from), borrow(order), y, x)); } {
-            if(second != held::NO-WORD, second, from-tables(s, borrow(from), borrow(order)));
-          };
-        }; };
-      }; };
-    };
-  };
-}
-fn known-byte(order: mut[list[i64]], k: i64) -> i64 { if(order[k] >= 0, order[k], known-byte(borrow(order), k + 1)); }
-fn of-one(s: ref[held::State], x: u32, order: mut[list[i64]], r: i64) -> u32 {
-  bind { var made = held::NO-WORD; var b = 8; } {
-    while(b > 0 and made == held::NO-WORD) {
-      try-pattern!(s, borrow(made), x, x, borrow(order), r, r, pattern(P-LANE, b, known-byte(borrow(order), 0) % 16 / b, 16));
-      bind { var all = 2 * b; } {
-        while(all <= 8) { try-pattern!(s, borrow(made), x, x, borrow(order), r, r, pattern(P-TURNED, b, all, 16)); set all = all * 2; };
-      };
-      set b = b / 2;
-    };
-    made;
-  };
-}
-fn try-pattern!(s: ref[held::State], made: mut[u32], x: u32, y: u32, order: mut[list[i64]], a: i64, b: i64, p: Pattern) -> void {
-  when(made == held::NO-WORD and makes?(borrow(order), a, b, p)) {
-    set made = choose {
-      p.kind == P-LANE or p.kind == P-TURNED => simd1(s, x, code-of(p));
-      else => simd2(s, x, y, code-of(p));
-    };
-  };
-}
-fn of-two(s: ref[held::State], from: mut[list[u32]], order: mut[list[i64]], p: i64, q: i64) -> u32 {
-  bind { var made = held::NO-WORD; a = from[p]; c = from[q]; var size = 16; } {
-    while(size >= 8) {
-      bind { var b = 8; } {
-        while(b > 0) {
-          when(b < size) { for o in range(0, 6) { try-pattern!(s, borrow(made), a, c, borrow(order), p, q, pattern(P-ORDER, b, o, size)); }; };
-          set b = b / 2;
-        };
-      };
-      for by in range(1, size) { try-pattern!(s, borrow(made), a, c, borrow(order), p, q, pattern(P-ACROSS, 1, by, size)); };
-      set size = size / 2;
-    };
-    # All of one but for a lane of the other.
-    when(p != q) {
-      bind { var b = 8; } {
-        while(b > 0 and made == held::NO-WORD) {
-          for at in range(0, 16 / b) {
-            bind { byte = order[at * b]; } {
-              when(made == held::NO-WORD and byte >= 0 and byte / 16 == q and byte % b == 0) {
-                bind { only = pattern(P-ONE-LANE, b, at, byte % 16 / b); } {
-                  when(makes?(borrow(order), p, q, only)) {
-                    set made = held::emit(s, cop::OP-SIMD-ON1, cop::T-V128, a, simd1(s, c, code-of(pattern(P-LANE, b, only.size, 16))), held::NO-WORD,
-                                          0x6E000400 | (((2 * at + 1) * b) << 16), 0);
-                  };
-                };
-              };
-            };
-          };
-          set b = b / 2;
-        };
-      };
-    };
-    made;
-  };
-}
-# By a table of each register: a byte of none is zero there.
-fn from-tables(s: ref[held::State], from: mut[list[u32]], order: mut[list[i64]]) -> u32 {
-  bind { var r = held::NO-WORD; } {
-    for t in range(0, len(from)) {
-      when(any k in range(0, 16) : order[k] >= 0 and order[k] / 16 == t) {
-        bind { part = simd2(s, from[t], held::wide-word(s, cop::T-V128, table-half(borrow(order), t, 0), table-half(borrow(order), t, 8)), 0x4E000000); } {
-          set r = if(r == held::NO-WORD, part, held::emit(s, cop::OP-VOR, cop::T-V128, r, part, held::NO-WORD, 0, 0));
-        };
-      };
-    };
-    r;
-  };
-}
-fn table-half(order: mut[list[i64]], t: i64, first: i64) -> u64 {
-  bind { var x = typed[u64](0); } {
-    for k in range(0, 8) {
-      set x = x | (as[u64](if(order[first + k] >= 0 and order[first + k] / 16 == t, order[first + k] % 16, 0xFF)) << as[u64](k * 8));
-    };
-    x;
-  };
+  if(target::x64?(), sse::arranged(s, borrow(from), borrow(order)), neon::arranged(s, borrow(from), borrow(order)));
 }
 
 # A shuffle, whose lanes are bytes if it is of masks.
@@ -312,6 +180,7 @@ fn shuffled(s: ref[held::State], n: ref[held::Node]) -> held::Held {
   };
 }
 fn order-of(n: ref[held::Node], k: i64) -> i64 = as[i64](llvm::LLVMGetMaskValue(n.inst, as[u32](k)));
+fn of-first-lane(s: ref[held::State], n: ref[held::Node]) -> bool = (all k in range(0, held::lanes(s, n.type)) : order-of(n, k) <= 0);
 fn lanes-moved(s: ref[held::State], n: ref[held::Node], a: held::Held, b: held::Held) -> held::Held {
   bind { var all = list[held::Held]; per = held::lanes(s, a.type); } {
     for k in range(0, held::lanes(s, n.type)) {

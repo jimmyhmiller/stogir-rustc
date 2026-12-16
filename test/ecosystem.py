@@ -18,6 +18,8 @@ import subprocess
 import tomllib
 from pathlib import Path
 
+import host
+
 root = Path(__file__).resolve().parents[1]
 channel = "nightly-2026-08-20"
 parser = argparse.ArgumentParser(description=__doc__)
@@ -106,7 +108,7 @@ def run(folder, profile, native, only=None):
         env["CARGO_PROFILE_RELEASE_LTO"] = env["CARGO_PROFILE_DEV_LTO"] = args.lto
     if args.flags:
         env["RUSTFLAGS"] = args.flags
-        asked = [*asked, "--target=aarch64-apple-darwin"]
+        asked = [*asked, "--target=" + host.TARGET]
     log = folder / f"{profile}.units"
     log.unlink(missing_ok=True)
     cmd = ["cargo", "+" + channel]
