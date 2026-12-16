@@ -92,7 +92,30 @@ static KEPT: [u8; 17] = *b"kept-by-compiler!";
 #[used(linker)]
 static KEPT_TOO: [u8; 15] = *b"kept-by-linker!";
 
+/// A record of two words among unnamed arguments.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Two(u64, u64);
+unsafe extern "C" {
+    fn snprintf(to: *mut u8, n: usize, format: *const u8, ...) -> i32;
+}
+fn unnamed(x: Two) -> String {
+    let mut to = [0u8; 64];
+    let n = unsafe { snprintf(to.as_mut_ptr(), 64, b"%d %llu %llu %.1f\0".as_ptr(), 5i32, x, 2.5f64) };
+    String::from_utf8_lossy(&to[..n as usize]).into_owned()
+}
+
+/// More 128-bit parameters on the stack than there are registers for at once.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+extern "C" fn wide(a: u32, b: i128, c: u32, d: i128, e: i128, f: i128, g: i128, h: i128, i: i128, j: i128, k: u32, l: i128, m: i128, n: i128, o: i128) -> String {
+    format!("{a} {b} {c} {d} {e} {f} {g} {h} {i} {j} {k} {l} {m} {n} {o}")
+}
+
 fn main() {
+    let w = |x: i128| std::hint::black_box(x << 64 | (x + 1));
+    println!("{}", wide(1, w(2), 3, w(4), w(5), w(6), w(7), w(8), w(9), w(10), 11, w(12), w(13), w(14), w(15)));
+    println!("{}", unnamed(std::hint::black_box(Two(u64::MAX, 7))));
     println!("{:?}", seen([1u8, 2, 3]));
     println!("{:?}", seen((1u64, -2i16)));
     let byte = 9u8;

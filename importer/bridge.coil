@@ -264,13 +264,14 @@
 (export-c [strip-return-address :as "sg_strip_return_address"])
 (export-c [resume-frame :as "sg_resume_frame"])
 
-(defn retpair [(h u64) (lo u32) (hi u32)] (-> void)
+;;; A return of several values, each in the next register of its kind.
+(defn returns [(h u64) (n i64) (vals (ptr u32))] (-> void)
   (let [(mut vs) (ArrayList::new [u32] (malloc-allocator))]
-    (push! (mut vs) lo) (push! (mut vs) hi)
+    (for i (range 0 n) (push! (mut vs) (p/load (p/index vals i))))
     (cir/ret! (f h) (p/cast (ptr (ArrayList u32)) (mut vs)))
     (free! (mut vs)) (do)))
 (defn result [(h u64) (callv u32) (ordinal i64)] (-> u32) (cir/call-result (f h) callv ordinal))
-(export-c [retpair :as "sg_retpair"])
+(export-c [returns :as "sg_returns"])
 (export-c [result :as "sg_result"])
 
 (defn wide-literal [(h u64) (lo u64) (hi u64)] (-> u32)

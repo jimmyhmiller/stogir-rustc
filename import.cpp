@@ -13,6 +13,7 @@
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/StringMap.h>
 #include <llvm/Analysis/MemoryBuiltins.h>
+#include <llvm/Analysis/VectorUtils.h>
 #include <llvm/BinaryFormat/MachO.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DebugInfoMetadata.h>
@@ -104,6 +105,26 @@ bool resultPair(Type *t) {
   }
   return false;
 }
+// The elements of a type that goes to and from functions as that many floating
+// registers, all together: a vector, or up to four reals or vectors as C
+// passes a record of them. None of any other type.
+SmallVector<Type *, 4> grouped(Type *t) {
+  unsigned n = 1;
+  auto *e = t;
+  if (auto *array = dyn_cast<ArrayType>(t)) {
+    n = array->getNumElements();
+    e = array->getElementType();
+  } else if (!t->isVectorTy())
+    return {};
+  bool fits = e->isFloatTy() || e->isDoubleTy();
+  if (auto *v = dyn_cast<FixedVectorType>(e)) {
+    auto size = v->getPrimitiveSizeInBits().getFixedValue();
+    fits = size == 64 || size == 128;
+  }
+  if (!fits || n < 1 || n > 4)
+    return {};
+  return SmallVector<Type *, 4>(n, e);
+}
 unsigned abi(Type *t, bool sx) {
   if (t->isPointerTy() || t->isFloatingPointTy() || t->isVoidTy() ||
       t->isIntegerTy(128))
@@ -129,6 +150,27 @@ void checkABI(AttributeList attrs, unsigned n) {
         reject("special parameter ABI");
   if (attrs.hasFnAttr(Attribute::ReturnsTwice))
     reject("returns_twice");
+}
+// An AArch64 instruction among those that do an operation on vectors: its code
+// without registers, which operand or earlier result it changes, if any, which
+// it reads, and what a constant adds to the code (tools/neon.py).
+struct Step {
+  uint32_t code;
+  int8_t changed, n, m, a;
+  int32_t by;
+};
+struct Packed {
+  const char *name;
+  uint8_t args, low, high, count;
+  Step steps[4];
+};
+const Packed packs[] = {
+#include "neon.inc"
+};
+const Packed *pack(StringRef name) {
+  auto *at = llvm::lower_bound(
+      packs, name, [](auto &p, StringRef n) { return StringRef(p.name) < n; });
+  return at != std::end(packs) && at->name == name ? at : nullptr;
 }
 struct Fixup {
   size_t off;
@@ -157,6 +199,8 @@ struct Import {
   // including the bit patterns of NaNs, subnormals and negative zero.
   using Lanes = SmallVector<Id, 16>;
   const DataLayout &dl;
+  // Whether this is for AArch64, whose vector instructions are in `packs`.
+  bool arm;
   uint64_t h;
   int level;
   std::deque<std::string> names;
@@ -182,7 +226,8 @@ struct Import {
   uint64_t nfun = 0, ninst = 0;
   double gen = 0;
   Import(Module &m, int l, int size)
-      : dl(m.getDataLayout()), h(sg_create(l, size)), level(l) {}
+      : dl(m.getDataLayout()), arm(m.getTargetTriple().isAArch64()),
+        h(sg_create(l, size)), level(l) {}
   ~Import() { sg_release(h); }
 
   // Rust often attaches a personality even to a leaf with no exception
@@ -403,7 +448,8 @@ struct Import {
       if (at >= 64)
         break;
       uint64_t bit = uint64_t(1) << at;
-      at += pairTy(a.getType()) ? 2 : 1;
+      auto parts = grouped(a.getType()).size();
+      at += pairTy(a.getType()) ? 2 : parts ? parts : 1;
       if (!a.getType()->isPointerTy())
         continue;
       if (a.hasNoAliasAttr()) {
@@ -669,6 +715,9 @@ struct Import {
     if (it == high.end())
       unsupported("pair missing second half", v);
     return it->second;
+  }
+  void returns(SmallVector<Id, 4> parts) {
+    sg_returns(h, parts.size(), parts.data());
   }
   Id signedVal(Value *v) { return asSigned(val(v), bits(v->getType())); }
   Id integer(BinaryOperator &b) {
@@ -1025,7 +1074,7 @@ struct Import {
     }
     Id first = made.front().front();
     if (i.getType()->isVectorTy())
-      vectors[&i] = std::move(made.front());
+      keep(i, std::move(made.front()));
     return first;
   }
   // Accept only the operand constraints and instruction forms we can
@@ -1161,21 +1210,6 @@ struct Import {
                 : 3;
         return emit(OP_CRC32, T_I64, arg(0), arg(1), none,
                     width + (castagnoli ? 4 : 0));
-      }
-      case Intrinsic::aarch64_neon_st1x2: {
-        auto *vec = c.getArgOperand(0)->getType();
-        auto [n, w] = shape(vec);
-        if (vec != c.getArgOperand(1)->getType() || w < 8 ||
-            (n * w != 64 && n * w != 128) ||
-            c.getArgOperand(2)->getType()->getPointerAddressSpace())
-          unsupported("two-vector store", &c);
-        Id base = arg(2);
-        for (unsigned part = 0; part < 2; ++part) {
-          auto elements = lanes(c.getArgOperand(part));
-          for (unsigned k = 0; k < n; ++k)
-            simpleStore(base, (part * n + k) * (w / 8), elements[k], w / 8);
-        }
-        return none;
       }
       case Intrinsic::ptrmask:
         if (c.getType()->getPointerAddressSpace() ||
@@ -1503,12 +1537,17 @@ struct Import {
       bool sx = c.paramHasAttr(i, Attribute::SExt);
       unsigned variadic = i >= nr ? 0x200 : 0;
       if (pairTy(t)) {
+        values.push_back(val(v));
+        flags.push_back(variadic ? variadic : 1u << 16);
+        values.push_back(upper(v));
+        flags.push_back(variadic);
+      } else if (auto parts = grouped(t); !parts.empty()) {
         if (variadic)
           unsupported("variadic aggregate", &c);
-        values.push_back(val(v));
-        flags.push_back(1u << 16);
-        values.push_back(upper(v));
-        flags.push_back(0);
+        for (auto [k, x] : enumerate(groupOf(v))) {
+          values.push_back(x);
+          flags.push_back(k ? 0 : (parts.size() - 1) << 16);
+        }
       } else {
         ty(t);
         values.push_back(sx ? signedVal(v) : val(v));
@@ -1540,7 +1579,12 @@ struct Import {
       return results.size() - 1;
     };
     unsigned lo = 0, hi = 0;
-    if (pair) {
+    auto group = grouped(rt);
+    if (!group.empty()) {
+      lo = results.size();
+      for (auto *t : group)
+        results.push_back(groupKind(t));
+    } else if (pair) {
       lo = addResult(pairElement(rt, 0));
       hi = addResult(pairElement(rt, 1));
     } else if (pad && rt->isIntegerTy(128)) {
@@ -1557,7 +1601,12 @@ struct Import {
                 values.data(), flags.data());
     auto get = [&](unsigned i) { return sg_result(h, raw, i); };
     Id result = raw;
-    if (pair) {
+    if (!group.empty()) {
+      SmallVector<Id, 4> parts;
+      for (unsigned k = 0; k < group.size(); k++)
+        parts.push_back(get(lo + k));
+      bindGroup(&c, parts);
+    } else if (pair) {
       auto word = [&](unsigned n, unsigned index) {
         auto *t = pairElement(rt, n);
         return t->isIntegerTy() ? norm(get(index), bits(t)) : get(index);
@@ -1610,24 +1659,7 @@ struct Import {
       at += size;
     }
   }
-  DenseMap<const Value *, Lanes> vectors;
-  // Of a value with several fields, what each is made of.
-  DenseMap<const Value *, SmallVector<Lanes>> fields;
-  std::pair<unsigned, unsigned> shape(Type *t) {
-    auto *v = dyn_cast<FixedVectorType>(t);
-    if (!v ||
-        (!v->getElementType()->isIntegerTy() &&
-         !v->getElementType()->isPointerTy() &&
-         !v->getElementType()->isFloatTy() &&
-         !v->getElementType()->isDoubleTy()) ||
-        v->getNumElements() > 64)
-      reject("unsupported vector shape");
-    unsigned w = bits(v->getElementType());
-    if (w != 1 && w % 8 != 0)
-      reject("unsupported vector width");
-    return {v->getNumElements(), w};
-  }
-  // A vector of integers kept whole: up to 64 bits as one word, the lowest
+  // A vector of numbers kept whole: up to 64 bits as one word, the lowest
   // lane lowest and nothing above the highest; more as V128 values. Every lane
   // of one that stands for booleans is all ones or zero, `lane` bits wide as
   // in what was compared.
@@ -1643,6 +1675,24 @@ struct Import {
       return r;
     }
   };
+  DenseMap<const Value *, Lanes> vectors;
+  // Of a value with several fields, what each is made of.
+  DenseMap<const Value *, SmallVector<Lanes>> fields;
+  DenseMap<const Value *, SmallVector<Whole, 4>> wholeFields;
+  std::pair<unsigned, unsigned> shape(Type *t) {
+    auto *v = dyn_cast<FixedVectorType>(t);
+    if (!v ||
+        (!v->getElementType()->isIntegerTy() &&
+         !v->getElementType()->isPointerTy() &&
+         !v->getElementType()->isFloatTy() &&
+         !v->getElementType()->isDoubleTy()) ||
+        v->getNumElements() > 64)
+      reject("unsupported vector shape");
+    unsigned w = bits(v->getElementType());
+    if (w != 1 && w % 8 != 0)
+      reject("unsupported vector width");
+    return {v->getNumElements(), w};
+  }
   DenseMap<const Value *, Whole> wholes;
   static uint64_t ones(unsigned w) { return w >= 64 ? ~0ull : (1ull << w) - 1; }
   // `x` in each lane of `w` bits of a word's low `size`.
@@ -1674,6 +1724,44 @@ struct Import {
   Id narrow(Id v, unsigned size) {
     return norm(emit(OP_VLOW64, T_I64, v), size);
   }
+  // Two words as one vector, and one from two that are known.
+  Id paired(Id low, Id high) {
+    return packed(OP_VPACK64, asDouble(low), asDouble(high));
+  }
+  Id paired(uint64_t low, uint64_t high) {
+    return low == high ? both(low)
+                       : packed(OP_VPACK64, sg_literal(h, T_F64, low),
+                                sg_literal(h, T_F64, high));
+  }
+  // The result of `p`, its constant `n`, on what is in vector registers.
+  Id run(const Packed &p, ArrayRef<Id> args, int64_t n = 0) {
+    SmallVector<Id, 8> at(args);
+    for (auto &s : ArrayRef(p.steps, p.count)) {
+      Id read[3] = {none, none, none};
+      unsigned count = 0;
+      for (int k : {s.changed, s.n, s.m, s.a})
+        if (k >= 0)
+          read[count++] = at[k];
+      static const int fresh[] = {OP_SIMD0, OP_SIMD1, OP_SIMD2, OP_SIMD3},
+                       onto[] = {0, 0, OP_SIMD_ON1, OP_SIMD_ON2};
+      at.push_back(emit((s.changed >= 0 ? onto : fresh)[count], T_V128, read[0],
+                        read[1], read[2], uint32_t(s.code + s.by * n)));
+    }
+    return at.back();
+  }
+  // How `packs` names the type of as many lanes of `w` bits as a register,
+  // or the low half of one, has.
+  static std::string laneName(unsigned size, unsigned w, bool real = false) {
+    return (Twine(".v") + Twine((size <= 64 ? 64 : 128) / w) +
+            (real ? "f" : "i") + Twine(w))
+        .str();
+  }
+  static const Packed &wanted(const Twine &name) {
+    auto *p = pack(name.str());
+    if (!p)
+      reject("no vector instruction for " + name);
+    return *p;
+  }
   Whole constantWhole(uint64_t x, unsigned n, unsigned w, bool mask = false) {
     Whole r{{}, n, w, mask};
     uint64_t word = repeat(x, w, r.size());
@@ -1686,7 +1774,7 @@ struct Import {
   // A constant, whose booleans are as wide as `lane` says.
   std::optional<Whole> constantWhole(Constant *c, unsigned lane) {
     auto *t = dyn_cast<FixedVectorType>(c->getType());
-    if (!t || !t->getElementType()->isIntegerTy())
+    if (!t || t->getElementType()->isPointerTy())
       return std::nullopt;
     unsigned n = t->getNumElements(), w = bits(t->getElementType());
     bool mask = w == 1;
@@ -1700,6 +1788,8 @@ struct Import {
       uint64_t x = 0;
       if (auto *i = dyn_cast_or_null<ConstantInt>(e))
         x = i->getZExtValue();
+      else if (auto *f = dyn_cast_or_null<ConstantFP>(e))
+        x = f->getValueAPF().bitcastToAPInt().getZExtValue();
       else if (!e || !isa<UndefValue>(e))
         return std::nullopt;
       words[k * w / 64] |= (mask && x ? ones(w) : x) << (k * w % 64);
@@ -1709,11 +1799,7 @@ struct Import {
       r.parts.push_back(icon(words[0]));
     else
       for (unsigned k = 0; k < words.size(); k += 2)
-        r.parts.push_back(words[k] == words[k + 1]
-                              ? both(words[k])
-                              : packed(OP_VPACK64,
-                                       sg_literal(h, T_F64, words[k]),
-                                       sg_literal(h, T_F64, words[k + 1])));
+        r.parts.push_back(paired(words[k], words[k + 1]));
     return r;
   }
   std::optional<Whole> whole(Value *v, unsigned lane = 8) {
@@ -1723,25 +1809,310 @@ struct Import {
       return constantWhole(c, lane);
     return std::nullopt;
   }
-  // The lanes of `v`, here.
-  Lanes split(const Whole &v) {
-    Lanes r;
-    SmallVector<Id, 8> words;
+  // All the words of `v`, the lowest first.
+  SmallVector<Id, 8> words(const Whole &v) {
+    if (v.word())
+      return {v.parts[0]};
+    SmallVector<Id, 8> r;
     for (Id part : v.parts)
-      if (v.word())
-        words.push_back(part);
-      else
-        words.append(
-            {emit(OP_VLOW64, T_I64, part), emit(OP_VHIGH64, T_I64, part)});
+      r.append({emit(OP_VLOW64, T_I64, part), emit(OP_VHIGH64, T_I64, part)});
+    return r;
+  }
+  // The bits of a lane of type `t` as that, and back.
+  Id typed(Id x, Type *t) {
+    return t->isFloatingPointTy() ? emit(OP_BITCAST, ty(t), x) : x;
+  }
+  Id untyped(Id x, Type *t) {
+    return t->isFloatingPointTy() ? emit(OP_BITCAST, T_I64, x) : x;
+  }
+  // The lanes of `v`, here, each a `t`.
+  Lanes split(const Whole &v, Type *t) {
+    Lanes r;
+    auto from = words(v);
     for (unsigned k = 0; k < v.n; k++) {
       unsigned at = k * v.lane % 64;
-      Id x = words[k * v.lane / 64];
+      Id x = from[k * v.lane / 64];
       if (at)
         x = emit(OP_LSHR, T_I64, x, icon(at));
-      r.push_back(norm(x, v.mask ? 1 : v.lane));
+      r.push_back(typed(norm(x, v.mask ? 1 : v.lane), t));
     }
     return r;
   }
+  // The same value in all `n` lanes of `w` bits.
+  Whole spread(Id x, unsigned n, unsigned w) {
+    Whole r{{}, n, w};
+    uint64_t times = repeat(1, w, r.size());
+    Id word = times == 1 ? x : emit(OP_MUL, T_I64, x, icon(times));
+    if (r.word())
+      r.parts.push_back(word);
+    else
+      r.parts.assign(r.size() / 128, twice(word));
+    return r;
+  }
+  // Lanes of type `t` put together, booleans as `lane` bits each.
+  Whole join(ArrayRef<Id> from, Type *t, unsigned lane) {
+    unsigned n = from.size(), w = bits(t);
+    bool mask = w == 1;
+    if (mask)
+      w = lane;
+    auto bitsOf = [&](Id x) {
+      x = untyped(x, t);
+      return mask ? norm(emit(OP_SUB, T_I64, icon(0), x), w) : x;
+    };
+    if (n > 1 && all_equal(from))
+      return spread(bitsOf(from[0]), n, w).withMask(mask);
+    Whole r{{}, n, w, mask};
+    SmallVector<Id, 8> made;
+    for (unsigned k = 0; k < n; k++) {
+      unsigned at = k * w % 64;
+      Id x = bitsOf(from[k]);
+      if (!at)
+        made.push_back(x);
+      else
+        made.back() =
+            emit(OP_OR, T_I64, made.back(), emit(OP_SHL, T_I64, x, icon(at)));
+    }
+    if (r.word())
+      r.parts.push_back(made[0]);
+    else
+      for (unsigned k = 0; k < made.size(); k += 2)
+        r.parts.push_back(paired(made[k], made[k + 1]));
+    return r;
+  }
+  // `v` whole, put together here if it is in lanes, and booleans as `lane`
+  // bits each; none if it can't be.
+  std::optional<Whole> gather(Value *v, unsigned lane = 8) {
+    auto *t = dyn_cast<FixedVectorType>(v->getType());
+    if (!t)
+      return std::nullopt;
+    unsigned w = bits(t->getElementType());
+    if (!fits(t->getNumElements(), w == 1 ? lane : w))
+      return std::nullopt;
+    auto r = whole(v, lane);
+    if (!r)
+      r = join(lanes(v), t->getElementType(), lane);
+    return w == 1 && r->lane != lane ? resized(*r, lane, true) : r;
+  }
+  // Part `k` of `v` in a vector register.
+  Id wide(const Whole &v, unsigned k) {
+    return v.word() ? widen(v.parts[0]) : v.parts[k];
+  }
+  // `name` done on each part of `xs`, if there is an instruction for it.
+  std::optional<Whole> machine(const Twine &name, ArrayRef<Whole> xs, bool real,
+                               int64_t n = 0) {
+    auto &x = xs.front();
+    auto *p =
+        arm ? pack((name + laneName(x.size(), x.lane, real)).str()) : nullptr;
+    if (!p)
+      return std::nullopt;
+    Whole r{{}, x.n, x.lane};
+    for (unsigned k = 0; k < x.parts.size(); k++) {
+      SmallVector<Id, 3> args;
+      for (auto &y : xs)
+        args.push_back(wide(y, k));
+      Id v = run(*p, args, n);
+      r.parts.push_back(x.word() ? narrow(v, x.size()) : v);
+    }
+    return r;
+  }
+  // The lanes of `x` as `w` bits each: extended with zeros or the sign, or
+  // only the low bits.
+  std::optional<Whole> resized(Whole x, unsigned w, bool sign) {
+    if (!arm || !fits(x.n, w))
+      return std::nullopt;
+    while (x.lane < w) {
+      auto &p = wanted((sign ? "sext" : "zext") + laneName(64, x.lane));
+      Whole r{{}, x.n, 2 * x.lane, x.mask};
+      for (unsigned k = 0; k < x.parts.size(); k++) {
+        Id from = wide(x, k), low = run(p, {from});
+        if (r.word())
+          r.parts.push_back(narrow(low, r.size()));
+        else
+          r.parts.push_back(low);
+        if (!x.word())
+          r.parts.push_back(run(p, {upperHalf(from)}));
+      }
+      x = std::move(r);
+    }
+    while (x.lane > w) {
+      Whole r{{}, x.n, x.lane / 2, x.mask};
+      auto &p = wanted("uzp1" + laneName(128, x.lane / 2));
+      for (unsigned k = 0; k < x.parts.size(); k += 2) {
+        Id from = wide(x, k);
+        Id v = run(p, {from, k + 1 < x.parts.size() ? x.parts[k + 1] : from});
+        r.parts.push_back(r.word() ? narrow(v, r.size()) : v);
+      }
+      x = std::move(r);
+    }
+    return x;
+  }
+  // Real lanes as wider ones, or narrower.
+  std::optional<Whole> resizedReal(const Whole &x, unsigned w) {
+    if (x.lane == w)
+      return x;
+    // Through the width between, a narrower one would be rounded twice.
+    if (!arm || !fits(x.n, w) || x.lane > 2 * w)
+      return std::nullopt;
+    if (x.lane < w) {
+      auto &p = wanted("fpext" + laneName(64, x.lane, true));
+      Whole r{{}, x.n, 2 * x.lane};
+      for (unsigned k = 0; k < x.parts.size(); k++) {
+        Id from = wide(x, k), low = run(p, {from});
+        r.parts.push_back(r.word() ? narrow(low, r.size()) : low);
+        if (!x.word())
+          r.parts.push_back(run(p, {upperHalf(from)}));
+      }
+      return resizedReal(r, w);
+    }
+    auto &p = wanted("fptrunc" + laneName(128, x.lane, true));
+    Whole r{{}, x.n, w};
+    for (unsigned k = 0; k < x.parts.size(); k += 2) {
+      Id low = run(p, {wide(x, k)});
+      r.parts.push_back(r.word() ? narrow(low, r.size())
+                                 : run(wanted("zip1.v2i64"),
+                                       {low, run(p, {x.parts[k + 1]})}));
+    }
+    return r;
+  }
+  // Where the two-vector orders of lanes take lane `j` of `n` from: the first
+  // vector's are below n.
+  static unsigned laneFrom(unsigned order, unsigned j, unsigned n) {
+    switch (order) {
+    case 0:
+    case 1: // zip1, zip2
+      return j / 2 + (order ? n / 2 : 0) + j % 2 * n;
+    case 2:
+    case 3: // uzp1, uzp2
+      return 2 * j + order - 2;
+    default: // trn1, trn2
+      return j / 2 * 2 + order - 4 + j % 2 * n;
+    }
+  }
+  // The bytes `order` names, in one vector: 16 times a vector of `from` and
+  // which byte of it, or below zero for any at all.
+  Id arrange(ArrayRef<Id> from, ArrayRef<int> order) {
+    unsigned size = order.size();
+    SmallVector<unsigned, 4> used;
+    for (int k : order)
+      if (k >= 0 && !is_contained(used, unsigned(k / 16)))
+        used.push_back(k / 16);
+    if (used.empty())
+      return both(0);
+    // Whether byte k of a result whose byte k is byte f(k) of x, then y, is it.
+    auto is = [&](unsigned x, unsigned y, auto f) {
+      for (unsigned k = 0; k < size; k++) {
+        if (order[k] < 0)
+          continue;
+        unsigned at = f(k);
+        if (order[k] != int(16 * (at < 16 ? x : y) + at % 16))
+          return false;
+      }
+      return true;
+    };
+    unsigned x = used[0], y = used.back();
+    if (used.size() == 1) {
+      if (is(x, x, [](unsigned k) { return k; }))
+        return from[x];
+      for (unsigned b : {8, 4, 2, 1}) {
+        auto known = llvm::find_if(order, [](int k) { return k >= 0; });
+        unsigned lane = (*known % 16) / b;
+        if (is(x, x, [&](unsigned k) { return lane * b + k % b; }))
+          return run(wanted("dup" + laneName(128, 8 * b)), {from[x]}, lane);
+        for (unsigned all : {2, 4, 8})
+          if (b < all && is(
+                             x, x,
+                             [&](unsigned k) {
+                               return k / all * all +
+                                      (all - b - k % all / b * b) + k % b;
+                             }))
+            return run(wanted("rev" + Twine(8 * all) + laneName(128, 8 * b)),
+                       {from[x]});
+      }
+    }
+    if (used.size() <= 2)
+      for (auto [p, q] : {std::pair(x, y), std::pair(y, x), std::pair(x, x)}) {
+        static const char *const names[] = {"zip1", "zip2", "uzp1",
+                                            "uzp2", "trn1", "trn2"};
+        for (unsigned bytes = size; bytes <= 16; bytes += 8)
+          for (unsigned b : {8, 4, 2, 1})
+            for (unsigned o = 0; b < bytes && o < 6; o++)
+              if (is(p, q, [&](unsigned k) {
+                    unsigned n = bytes / b, j = laneFrom(o, k / b, n);
+                    return j % n * b + k % b + (j < n ? 0 : 16);
+                  }))
+                return run(wanted(names[o] + laneName(8 * bytes, 8 * b)),
+                           {from[p], from[q]});
+        for (unsigned bytes = size; bytes <= 16; bytes += 8)
+          for (unsigned by = 1; by < bytes; by++)
+            if (is(p, q, [&](unsigned k) {
+                  return k + by < bytes ? k + by : k + by - bytes + 16;
+                }))
+              return run(wanted("ext" + laneName(8 * bytes, 8)),
+                         {from[p], from[q]}, by);
+        // All of one but for a lane of the other.
+        for (unsigned b : {8, 4, 2, 1})
+          for (unsigned at = 0; p != q && at < size; at += b) {
+            int lane = order[at];
+            if (lane < 0 || lane / 16 != int(q) || lane % b ||
+                !is(
+                    p, q,
+                    [&](unsigned k) {
+                      return k / b * b == at ? lane % 16 + k - at + 16 : k;
+                    }))
+              continue;
+            Id only = run(wanted("dup" + laneName(128, 8 * b)), {from[q]},
+                          lane % 16 / b);
+            return put(from[p], only, b, at / b);
+          }
+      }
+    // From tables, where a byte past the end is zero.
+    Id r = none;
+    for (unsigned t : used) {
+      uint64_t at[2] = {~0ull, ~0ull};
+      for (unsigned k = 0; k < size; k++)
+        if (order[k] >= 0 && order[k] / 16 == int(t))
+          at[k / 8] ^= (0xffull ^ (order[k] % 16)) << (k % 8 * 8);
+      Id bytes = run(wanted("llvm.aarch64.neon.tbl1.v16i8"),
+                     {from[t], paired(at[0], at[1])});
+      r = r == none ? bytes : packed(OP_VOR, r, bytes);
+    }
+    return r;
+  }
+  // `v` with its lane `at`, of `b` bytes, the first of `x`.
+  Id put(Id v, Id x, unsigned b, unsigned at) {
+    if (b == 8)
+      return at ? run(wanted("zip1.v2i64"), {v, x})
+                : run(wanted("trn1.v2i64"), {x, upperHalf(v)});
+    return run(wanted("ins" + laneName(128, 8 * b)), {v, x}, at);
+  }
+  // The lanes `order` names of all those of `from` in a row, which are alike;
+  // any at all for one below zero.
+  std::optional<Whole> ordered(ArrayRef<Whole> from, ArrayRef<int> order) {
+    unsigned w = from[0].lane, b = w / 8, per = from[0].n, n = order.size();
+    if (!arm || !fits(n, w))
+      return std::nullopt;
+    SmallVector<Id, 8> parts;
+    for (auto &x : from)
+      for (unsigned k = 0; k < x.parts.size(); k++)
+        parts.push_back(wide(x, k));
+    Whole r{{}, n, w, from[0].mask};
+    unsigned each = from[0].parts.size(), size = r.word() ? 8 : 16;
+    for (unsigned first = 0; first < n * b; first += size) {
+      SmallVector<int, 16> bytes(size, -1);
+      for (unsigned k = 0; k < size && first + k < n * b; k++) {
+        int lane = order[(first + k) / b];
+        if (lane < 0)
+          continue;
+        unsigned at = lane % per * b + k % b;
+        bytes[k] = 16 * (lane / per * each + at / 16) + at % 16;
+      }
+      Id v = arrange(parts, bytes);
+      r.parts.push_back(r.word() ? narrow(v, r.size()) : v);
+    }
+    return r;
+  }
+  // The high half of a vector in both.
+  Id upperHalf(Id v) { return run(wanted("dup.v2i64"), {v}, 1); }
   // What `f` gives for each part of x, and of y.
   template <class F> Whole each(const Whole &x, const Whole &y, F f) {
     Whole r{{}, x.n, x.lane, x.mask && y.mask};
@@ -1829,6 +2200,89 @@ struct Import {
                 p == CmpInst::ICMP_SGE;
     return not_ ? flipped(r) : r;
   }
+  std::optional<Whole> verdict(CmpInst &c, const Twine &kind, const Whole &x,
+                               const Whole &y, bool real) {
+    auto name = (kind + CmpInst::getPredicateName(c.getPredicate())).str();
+    auto *with = dyn_cast<Constant>(c.getOperand(1));
+    auto r = !real && with && with->isNullValue()
+                 ? machine(name + ".zero", {x}, real)
+                 : machine(name, {x, y}, real);
+    if (r)
+      r->mask = true;
+    return r;
+  }
+  // A product of two that were made wider for it.
+  std::optional<Whole> longProduct(Instruction &i, unsigned n, unsigned w) {
+    auto *a = dyn_cast<CastInst>(i.getOperand(0)),
+         *b = dyn_cast<CastInst>(i.getOperand(1));
+    if (!arm || !a || !b || a->getOpcode() != b->getOpcode() ||
+        (a->getOpcode() != Instruction::SExt &&
+         a->getOpcode() != Instruction::ZExt) ||
+        a->getSrcTy() != b->getSrcTy() ||
+        bits(a->getSrcTy()->getScalarType()) != w / 2)
+      return std::nullopt;
+    auto x = whole(a->getOperand(0)), y = whole(b->getOperand(0));
+    auto *p =
+        pack(("mul." + Twine(a->getOpcodeName()) + laneName(64, w / 2)).str());
+    if (!x || !y || !p)
+      return std::nullopt;
+    Whole r{{}, n, w};
+    for (unsigned k = 0; k < x->parts.size(); k++) {
+      Id u = wide(*x, k), v = wide(*y, k), low = run(*p, {u, v});
+      r.parts.push_back(r.word() ? narrow(low, r.size()) : low);
+      if (!x->word())
+        r.parts.push_back(run(*p, {upperHalf(u), upperHalf(v)}));
+    }
+    return r;
+  }
+  // An intrinsic that is the same on every lane.
+  std::optional<Whole> wholeCall(CallInst &c, unsigned w) {
+    auto id = c.getIntrinsicID();
+    if (id == Intrinsic::not_intrinsic || c.hasOperandBundles())
+      return std::nullopt;
+    SmallVector<Whole, 3> args;
+    for (Value *v : c.args()) {
+      if (!v->getType()->isVectorTy()) {
+        // Whether zero, or the least number, need give no certain result.
+        if (!v->getType()->isIntegerTy(1))
+          return std::nullopt;
+        continue;
+      }
+      auto x = gather(v);
+      if (!x || x->mask)
+        return std::nullopt;
+      args.push_back(*x);
+    }
+    if (id == Intrinsic::vector_partial_reduce_add) {
+      auto r = args[0];
+      if (r.word() || args[1].lane != r.lane)
+        return std::nullopt;
+      for (unsigned k = 0; k < args[1].parts.size(); k++) {
+        Id &part = r.parts[k % r.parts.size()];
+        part = run(wanted("add" + laneName(128, r.lane)),
+                   {part, args[1].parts[k]});
+      }
+      return r;
+    }
+    if (id == Intrinsic::fshl || id == Intrinsic::fshr) {
+      auto by = sameConstant(c.getArgOperand(2));
+      if (!by || c.getArgOperand(0) != c.getArgOperand(1))
+        return std::nullopt;
+      unsigned up = id == Intrinsic::fshl ? *by % w : (w - *by % w) % w;
+      if (!up)
+        return args[0];
+      auto high = machine("shl.n", {args[0]}, false, up),
+           low = machine("lshr.n", {args[0]}, false, w - up);
+      return high && low ? std::optional(bitwise(*high, *low, OP_OR, OP_VOR))
+                         : std::nullopt;
+    }
+    if (!isTriviallyVectorizable(id))
+      return std::nullopt;
+    bool real =
+        c.getArgOperand(0)->getType()->getScalarType()->isFloatingPointTy();
+    auto r = machine(Intrinsic::getBaseName(id).drop_front(5), args, real);
+    return r && r->lane == w ? r : std::nullopt;
+  }
   // The value every lane of shuffle `s` has, if it is made to spread one.
   static Value *spread(ShuffleVectorInst &s) {
     auto *one = dyn_cast<InsertElementInst>(s.getOperand(0));
@@ -1846,16 +2300,29 @@ struct Import {
     return one->getZExtValue();
   }
   // Vector instruction `i` done on whole vectors, or none where there is no
-  // way but lane by lane.
+  // way but lane by lane. With one operand whole, others are put together.
   std::optional<Whole> wholeOp(Instruction &i) {
     auto *t = dyn_cast<FixedVectorType>(i.getType());
-    if (!t || !t->getElementType()->isIntegerTy())
+    if (!t || t->getElementType()->isPointerTy())
       return std::nullopt;
     unsigned n = t->getNumElements(), w = bits(t->getElementType());
     bool mask = w == 1;
     if (!mask && !fits(n, w))
       return std::nullopt;
     auto op = i.getOpcode();
+    // Booleans are as wide as those that are whole already.
+    unsigned lane = mask ? 8 : w;
+    bool some = false;
+    for (Value *v : i.operands())
+      if (auto it = wholes.find(v); it != wholes.end() && !some) {
+        some = true;
+        if (mask)
+          lane = it->second.lane;
+      }
+    auto take = [&](unsigned k) {
+      Value *v = i.getOperand(k);
+      return some ? gather(v, lane) : whole(v, lane);
+    };
     switch (op) {
     case Instruction::Load: {
       auto &ld = cast<LoadInst>(i);
@@ -1883,36 +2350,66 @@ struct Import {
       auto *from = i.getOperand(0);
       if (mask)
         return std::nullopt;
-      if (from->getType()->isIntegerTy() && n * w <= 64)
-        return Whole{{val(from)}, n, w};
+      if (!from->getType()->isVectorTy()) {
+        if (from->getType()->isIntegerTy(128)) {
+          Id x = val(from);
+          return Whole{
+              {paired(emit(OP_LO, T_I64, x), emit(OP_HI, T_I64, x))}, n, w};
+        }
+        if (n * w <= 64)
+          return Whole{{untyped(val(from), from->getType())}, n, w};
+        return std::nullopt;
+      }
       auto x = whole(from);
       if (!x || x->mask)
         return std::nullopt;
       return Whole{x->parts, n, w};
     }
     case Instruction::ShuffleVector: {
-      auto *x = spread(cast<ShuffleVectorInst>(i));
-      if (!x || mask)
+      auto &s = cast<ShuffleVectorInst>(i);
+      if (auto *x = spread(s); x && !mask)
+        return spread(untyped(val(x), x->getType()), n, w);
+      auto x = take(0);
+      if (!some || !x)
         return std::nullopt;
-      Whole r{{}, n, w};
-      uint64_t times = repeat(1, w, r.size());
-      Id word = times == 1 ? val(x) : emit(OP_MUL, T_I64, val(x), icon(times));
-      if (r.word())
-        r.parts.push_back(word);
-      else
-        r.parts.assign(r.size() / 128, twice(word));
+      if (isa<UndefValue>(i.getOperand(1)))
+        return ordered({*x}, s.getShuffleMask());
+      auto y = take(1);
+      return y && x->lane == y->lane ? ordered({*x, *y}, s.getShuffleMask())
+                                     : std::nullopt;
+    }
+    case Instruction::InsertElement: {
+      auto *at = dyn_cast<ConstantInt>(i.getOperand(2));
+      if (!arm || mask || n * w < 128 || !at || at->getValue().uge(n) ||
+          !wholes.contains(i.getOperand(0)))
+        return std::nullopt;
+      auto r = *whole(i.getOperand(0));
+      unsigned per = 128 / w, k = at->getZExtValue();
+      auto *x = i.getOperand(1);
+      Id &part = r.parts[k / per];
+      part = put(part, widen(untyped(val(x), x->getType())), w / 8, k % per);
       return r;
     }
     case Instruction::ICmp: {
       auto &cmp = cast<ICmpInst>(i);
-      auto x = whole(cmp.getOperand(0)), y = whole(cmp.getOperand(1));
+      auto x = take(0), y = take(1);
       if (!x || !y)
         return std::nullopt;
-      return compared(cmp.getPredicate(), *x, *y, cmp.getOperand(1));
+      if (auto r = compared(cmp.getPredicate(), *x, *y, cmp.getOperand(1)))
+        return r;
+      return x->mask ? std::nullopt : verdict(cmp, "icmp.", *x, *y, false);
+    }
+    case Instruction::FCmp: {
+      auto x = take(0), y = take(1);
+      if (!x || !y)
+        return std::nullopt;
+      return verdict(cast<FCmpInst>(i), "fcmp.", *x, *y, true);
     }
     case Instruction::Trunc: {
-      if (!mask)
-        return std::nullopt;
+      if (!mask) {
+        auto x = some ? gather(i.getOperand(0)) : std::nullopt;
+        return x ? resized(*x, w, false) : std::nullopt;
+      }
       // Each lane's lowest bit: its top one, if that was just brought down.
       if (auto *down = dyn_cast<BinaryOperator>(i.getOperand(0));
           down && down->getOpcode() == Instruction::LShr)
@@ -1928,7 +2425,9 @@ struct Import {
     }
     case Instruction::SExt:
     case Instruction::ZExt: {
-      auto x = whole(i.getOperand(0), w);
+      auto x = take(0);
+      if (some && x && !x->mask)
+        return resized(*x, w, op == Instruction::SExt);
       if (!x || !x->mask || x->lane != w)
         return std::nullopt;
       x->mask = false;
@@ -1937,13 +2436,13 @@ struct Import {
                  : bitwise(*x, constantWhole(1, n, w), OP_AND, OP_VAND);
     }
     case Instruction::Select: {
-      auto x = whole(i.getOperand(1)), y = whole(i.getOperand(2));
+      auto x = take(1), y = take(2);
       auto *test = i.getOperand(0);
       if (!x || !y || x->lane != y->lane || x->mask != y->mask)
         return std::nullopt;
       std::optional<Whole> m;
       if (test->getType()->isVectorTy())
-        m = whole(test, x->lane);
+        m = take(0);
       else {
         Id all = emit(OP_SUB, T_I64, icon(0), val(test));
         m = Whole{{}, n, x->lane, true};
@@ -1968,9 +2467,7 @@ struct Import {
     case Instruction::And:
     case Instruction::Or:
     case Instruction::Xor: {
-      auto x = whole(i.getOperand(0)), y = whole(i.getOperand(1));
-      if (mask && x && isa<Constant>(i.getOperand(1)))
-        y = whole(i.getOperand(1), x->lane);
+      auto x = take(0), y = take(1);
       if (!x || !y || x->lane != y->lane)
         return std::nullopt;
       return op == Instruction::And  ? bitwise(*x, *y, OP_AND, OP_VAND)
@@ -1978,16 +2475,74 @@ struct Import {
                                      : bitwise(*x, *y, OP_XOR, OP_VXOR);
     }
     case Instruction::LShr:
-    case Instruction::Shl: {
-      auto x = whole(i.getOperand(0));
+    case Instruction::Shl:
+    case Instruction::AShr: {
+      auto x = take(0);
       auto by = sameConstant(i.getOperand(1));
-      if (!x || !by || mask || *by >= w)
+      if (!x || mask)
         return std::nullopt;
-      return shifted(*x, op == Instruction::Shl, *by);
+      if (by && !*by)
+        return x;
+      if (by && *by < w) {
+        auto r = op == Instruction::AShr
+                     ? std::nullopt
+                     : shifted(*x, op == Instruction::Shl, *by);
+        return r ? r
+                 : machine(Twine(i.getOpcodeName()) + ".n", {*x}, false, *by);
+      }
+      auto y = take(1);
+      return y ? machine(i.getOpcodeName(), {*x, *y}, false) : std::nullopt;
     }
+    case Instruction::Mul: {
+      if (mask)
+        return std::nullopt;
+      if (auto r = longProduct(i, n, w))
+        return r;
+      auto x = take(0), y = take(1);
+      return x && y ? machine("mul", {*x, *y}, false) : std::nullopt;
+    }
+    case Instruction::FNeg: {
+      auto x = take(0);
+      return x ? machine("fneg", {*x}, true) : std::nullopt;
+    }
+    case Instruction::FAdd:
+    case Instruction::FSub:
+    case Instruction::FMul:
+    case Instruction::FDiv: {
+      auto x = take(0), y = take(1);
+      return x && y ? machine(i.getOpcodeName(), {*x, *y}, true) : std::nullopt;
+    }
+    case Instruction::FPExt:
+    case Instruction::FPTrunc: {
+      auto x = some ? gather(i.getOperand(0)) : std::nullopt;
+      return x ? resizedReal(*x, w) : std::nullopt;
+    }
+    case Instruction::SIToFP:
+    case Instruction::UIToFP: {
+      // A narrower integer is exactly one as wide as the result.
+      bool sign = op == Instruction::SIToFP;
+      auto x = take(0);
+      if (x && x->mask && !sign)
+        x = bitwise(*x, constantWhole(1, n, w), OP_AND, OP_VAND);
+      if (x && x->lane < w)
+        x = resized(*x, w, sign);
+      return x && x->lane == w ? machine(i.getOpcodeName(), {*x}, true)
+                               : std::nullopt;
+    }
+    case Instruction::FPToSI:
+    case Instruction::FPToUI: {
+      auto x = some && !mask ? gather(i.getOperand(0)) : std::nullopt;
+      if (x && x->lane < w)
+        x = resizedReal(*x, w);
+      if (x)
+        x = machine(i.getOpcodeName(), {*x}, true);
+      return x ? resized(*x, w, false) : std::nullopt;
+    }
+    case Instruction::Call:
+      return some && !mask ? wholeCall(cast<CallInst>(i), w) : std::nullopt;
     case Instruction::Add:
     case Instruction::Sub: {
-      auto x = whole(i.getOperand(0)), y = whole(i.getOperand(1));
+      auto x = take(0), y = take(1);
       if (!x || !y || mask)
         return std::nullopt;
       static const int add[] = {OP_VADD8, OP_VADD16, OP_VADD32, OP_VADD64},
@@ -2007,7 +2562,7 @@ struct Import {
     if (it != vectors.end())
       return it->second;
     if (auto kept = wholes.find(v); kept != wholes.end())
-      return split(kept->second);
+      return split(kept->second, v->getType()->getScalarType());
     auto *c = dyn_cast<Constant>(v);
     auto [n, w] = shape(v->getType());
     if (!c && faults)
@@ -2026,6 +2581,14 @@ struct Import {
   static bool reduction(Intrinsic::ID op) {
     switch (op) {
     case Intrinsic::vector_reduce_add:
+    case Intrinsic::vector_reduce_mul:
+    case Intrinsic::vector_reduce_xor:
+    case Intrinsic::vector_reduce_fadd:
+    case Intrinsic::vector_reduce_fmul:
+    case Intrinsic::vector_reduce_fmax:
+    case Intrinsic::vector_reduce_fmin:
+    case Intrinsic::vector_reduce_fmaximum:
+    case Intrinsic::vector_reduce_fminimum:
     case Intrinsic::vector_reduce_and:
     case Intrinsic::vector_reduce_or:
     case Intrinsic::vector_reduce_smax:
@@ -2042,17 +2605,503 @@ struct Import {
                     sign ? asSigned(y, w) : y, none, sign ? 2 : 6);
     return emit(OP_SELECT, T_I64, cmp, minimum ? x : y, minimum ? y : x);
   }
+  // Vectors that are whole wherever a PHI brings them from.
+  static bool wholePhi(Type *t) {
+    auto *v = dyn_cast<FixedVectorType>(t);
+    if (!v || v->getElementType()->isPointerTy())
+      return false;
+    unsigned w = bits(v->getElementType());
+    return w > 1 && fits(v->getNumElements(), w);
+  }
+  // Vector `i`, made. A PHI reads its operands at the end of each way in, when
+  // nothing more can be computed there.
+  Id keep(const Instruction &i, Whole v) {
+    auto *t = i.getType();
+    if (!wholePhi(t) &&
+        any_of(i.users(), [](auto *u) { return isa<PHINode>(u); }))
+      vectors[&i] = split(v, t->getScalarType());
+    wholes.insert({&i, std::move(v)});
+    return none;
+  }
+  Id keep(const Instruction &i, Lanes v) {
+    auto *t = i.getType();
+    if (wholePhi(t) &&
+        any_of(i.users(), [](auto *u) { return isa<PHINode>(u); }))
+      wholes.insert({&i, join(v, t->getScalarType(), 8)});
+    vectors[&i] = std::move(v);
+    return none;
+  }
+  // Of an array that `grouped` knows, what its elements are in registers.
+  DenseMap<const Value *, SmallVector<Id, 4>> groups;
+  static unsigned groupKind(Type *t) {
+    return !t->isVectorTy()                                    ? ty(t)
+           : t->getPrimitiveSizeInBits().getFixedValue() == 64 ? T_F64
+                                                               : T_V128;
+  }
+  SmallVector<Id, 4> groupOf(Value *v) {
+    auto *t = v->getType();
+    if (t->isVectorTy()) {
+      auto x = gather(v);
+      if (!x)
+        unsupported("vector in a call", v);
+      return {x->word() ? asDouble(x->parts[0]) : x->parts[0]};
+    }
+    if (auto it = groups.find(v); it != groups.end())
+      return it->second;
+    auto *c = dyn_cast<Constant>(v);
+    if (!c)
+      unsupported("unmapped group", v);
+    SmallVector<Id, 4> r;
+    for (unsigned k = 0; k < t->getArrayNumElements(); k++) {
+      auto *e = c->getAggregateElement(k);
+      r.push_back(e->getType()->isVectorTy() ? groupOf(e)[0] : val(e));
+    }
+    return r;
+  }
+  void bindGroup(const Value *v, ArrayRef<Id> parts) {
+    auto *t = v->getType();
+    if (!t->isVectorTy()) {
+      groups[v].assign(parts.begin(), parts.end());
+      return;
+    }
+    auto [n, w] = shape(t);
+    Whole x{{}, n, w};
+    x.parts.push_back(x.word() ? emit(OP_BITCAST, T_I64, parts[0]) : parts[0]);
+    if (auto *i = dyn_cast<Instruction>(v))
+      keep(*i, std::move(x));
+    else
+      wholes.insert({v, std::move(x)});
+  }
+  // What moves such an array to or from memory, or takes it apart.
+  bool groupOp(Instruction &i) {
+    auto array = [](Type *t) { return t->isArrayTy() && !grouped(t).empty(); };
+    auto each = [&](Type *t, auto does) {
+      auto types = grouped(t);
+      for (auto [k, e] : enumerate(types))
+        does(k, groupKind(e),
+             unsigned(k * dl.getTypeAllocSize(e).getFixedValue()),
+             unsigned(dl.getTypeStoreSize(e).getFixedValue()));
+    };
+    if (auto *l = dyn_cast<LoadInst>(&i);
+        l && l->isSimple() && array(l->getType())) {
+      Id p = val(l->getPointerOperand());
+      SmallVector<Id, 4> r;
+      each(l->getType(), [&](unsigned, unsigned kind, unsigned at, unsigned n) {
+        r.push_back(sg_loadmem(h, kind, p, at, n, 0));
+      });
+      bindGroup(l, r);
+      return true;
+    }
+    if (auto *s = dyn_cast<StoreInst>(&i);
+        s && s->isSimple() && array(s->getValueOperand()->getType())) {
+      Id p = val(s->getPointerOperand());
+      auto x = groupOf(s->getValueOperand());
+      each(s->getValueOperand()->getType(),
+           [&](unsigned k, unsigned, unsigned at, unsigned n) {
+             sg_storemem(h, p, x[k], at, n, 0);
+           });
+      return true;
+    }
+    if (auto *get = dyn_cast<ExtractValueInst>(&i);
+        get && get->getNumIndices() == 1 &&
+        array(get->getAggregateOperand()->getType())) {
+      Id x = groupOf(get->getAggregateOperand())[get->getIndices()[0]];
+      if (i.getType()->isVectorTy())
+        bindGroup(&i, x);
+      else
+        vals[&i] = x;
+      return true;
+    }
+    if (auto *put = dyn_cast<InsertValueInst>(&i);
+        put && put->getNumIndices() == 1 && array(i.getType())) {
+      auto x = groupOf(put->getAggregateOperand());
+      auto *e = put->getInsertedValueOperand();
+      x[put->getIndices()[0]] =
+          e->getType()->isVectorTy() ? groupOf(e)[0] : val(e);
+      bindGroup(&i, x);
+      return true;
+    }
+    return false;
+  }
+  // A value between general registers and the low bits of a vector one.
+  Id inVector(Value *v) { return widen(untyped(val(v), v->getType())); }
+  Id fromVector(Id v, Type *t) { return typed(narrow(v, bits(t)), t); }
+  // Instruction `i` a lane at a time: what the same does to scalars.
+  std::unique_ptr<Module> alone;
+  Lanes scalarized(Instruction &i) {
+    auto [n, w] = shape(i.getType());
+    auto *call = dyn_cast<CallInst>(&i);
+    if (!alone) {
+      alone = std::make_unique<Module>("lanes", i.getContext());
+      alone->setDataLayout(dl);
+      alone->setTargetTriple(i.getModule()->getTargetTriple());
+    }
+    Function *scalar = nullptr;
+    if (call) {
+      auto id = call->getIntrinsicID();
+      SmallVector<Type *, 4> types;
+      if (id == Intrinsic::not_intrinsic || !isTriviallyVectorizable(id) ||
+          call->hasOperandBundles() ||
+          !Intrinsic::isSignatureValid(id, call->getFunctionType(), types))
+        unsupported("vector call", &i);
+      for (auto &t : types)
+        t = t->getScalarType();
+      scalar = Intrinsic::getOrInsertDeclaration(alone.get(), id, types);
+    } else if (!isa<BinaryOperator, UnaryOperator, CastInst, CmpInst,
+                    SelectInst, FreezeInst>(i))
+      unsupported("vector operation", &i);
+    SmallVector<Value *, 4> operands;
+    if (call)
+      operands.append(call->arg_begin(), call->arg_end());
+    else
+      operands.append(i.op_begin(), i.op_end());
+    SmallVector<Lanes, 4> from;
+    for (Value *v : operands) {
+      bool varies = v->getType()->isVectorTy() && !isa<Constant>(v);
+      from.push_back(varies ? lanes(v) : Lanes());
+      if (varies && from.back().size() != n)
+        unsupported("vector operand shape", &i);
+    }
+    auto *block = BasicBlock::Create(
+        i.getContext(), "",
+        Function::Create(FunctionType::get(Type::getVoidTy(i.getContext()), {}),
+                         Function::InternalLinkage, "", *alone));
+    Lanes r;
+    for (unsigned k = 0; k < n; k++) {
+      SmallVector<std::unique_ptr<Argument>, 4> standing;
+      SmallVector<Value *, 4> with;
+      for (auto [v, lanes] : zip(operands, from))
+        if (!lanes.empty()) {
+          standing.push_back(
+              std::make_unique<Argument>(v->getType()->getScalarType()));
+          with.push_back(standing.back().get());
+          vals[with.back()] = lanes[k];
+        } else if (auto *c = dyn_cast<Constant>(v);
+                   c && v->getType()->isVectorTy()) {
+          with.push_back(c->getAggregateElement(k));
+          if (!with.back())
+            unsupported("constant vector", v);
+        } else
+          with.push_back(v);
+      Instruction *one;
+      if (call)
+        one = CallInst::Create(scalar, with, "", block);
+      else {
+        one = i.clone();
+        one->mutateType(i.getType()->getScalarType());
+        for (auto [at, v] : enumerate(with))
+          one->setOperand(at, v);
+        one->insertInto(block, block->end());
+      }
+      r.push_back(inst(*one));
+      high.erase(one);
+      one->eraseFromParent();
+      for (auto &v : standing)
+        vals.erase(v.get());
+    }
+    block->getParent()->eraseFromParent();
+    return r;
+  }
+  // Memory at p as vectors of `n` lanes of `w` bits, one after another.
+  SmallVector<Whole, 4> readWhole(Id p, unsigned count, unsigned n,
+                                  unsigned w) {
+    SmallVector<Whole, 4> r;
+    unsigned size = n * w / 8;
+    for (unsigned k = 0; k < count; k++)
+      r.push_back({{size == 16 ? sg_loadmem(h, T_V128, p, k * size, 16, 0)
+                               : simpleLoad(p, k * size, T_I64, size)},
+                   n,
+                   w});
+    return r;
+  }
+  void writeWhole(Id p, unsigned offset, const Whole &v) {
+    if (v.word())
+      simpleStore(p, offset, v.parts[0], v.size() / 8);
+    else
+      for (unsigned k = 0; k < v.parts.size(); k++)
+        sg_storemem(h, p, v.parts[k], offset + 16 * k, 16, 0);
+  }
+  Whole reordered(ArrayRef<Whole> from, ArrayRef<int> order) {
+    auto r = ordered(from, order);
+    if (!r)
+      reject("order of vector lanes");
+    return *r;
+  }
+  // A read or write of several vectors by AArch64's ld2 to ld4, st2 to st4 and
+  // their like: lanes of each in turn (`op` as "ld3"), the same in all lanes
+  // ("ld3r"), only lane `at` of each ("ld3lane"), or one vector after another
+  // ("st1x3").
+  Id structured(CallInst &c, StringRef op) {
+    bool load = op.consume_front("ld");
+    if (!load)
+      op = op.drop_front(2);
+    unsigned count = op[0] - '0';
+    StringRef how = op.drop_front();
+    if (how.consume_front("x")) {
+      count = how[0] - '0';
+      how = "x";
+    }
+    Value *where = c.getArgOperand(c.arg_size() - 1);
+    Type *t = load ? c.getType()->getStructElementType(0)
+                   : c.getArgOperand(0)->getType();
+    auto [n, w] = shape(t);
+    if (!fits(n, w) || where->getType()->getPointerAddressSpace())
+      unsupported("several vectors in memory", &c);
+    Id p = val(where);
+    SmallVector<Whole, 4> r;
+    auto given = [&](unsigned k) {
+      auto v = gather(c.getArgOperand(k));
+      if (!v)
+        unsupported("several vectors in memory", &c);
+      return *v;
+    };
+    auto lane = [&] {
+      auto *at = dyn_cast<ConstantInt>(c.getArgOperand(count));
+      if (!at || at->getValue().uge(n))
+        unsupported("lane in memory", &c);
+      return unsigned(at->getZExtValue());
+    };
+    SmallVector<int, 64> order;
+    if (how == "x")
+      for (unsigned k = 0; k < count; k++)
+        if (load)
+          r.push_back(readWhole(p, count, n, w)[k]);
+        else
+          writeWhole(p, k * n * w / 8, given(k));
+    else if (how == "r")
+      for (unsigned k = 0; k < count; k++)
+        r.push_back(spread(simpleLoad(p, k * w / 8, T_I64, w / 8), n, w));
+    else if (how == "lane" && load) {
+      unsigned at = lane();
+      for (unsigned j = 0; j < n; j++)
+        order.push_back(j == at ? n : j);
+      for (unsigned k = 0; k < count; k++) {
+        Whole one = spread(simpleLoad(p, k * w / 8, T_I64, w / 8), n, w);
+        r.push_back(reordered({given(k), one}, order));
+      }
+    } else if (how == "lane") {
+      unsigned at = lane();
+      for (unsigned k = 0; k < count; k++) {
+        auto v = given(k);
+        Id x = words(v)[at * w / 64];
+        if (at * w % 64)
+          x = emit(OP_LSHR, T_I64, x, icon(at * w % 64));
+        simpleStore(p, k * w / 8, x, w / 8);
+      }
+    } else if (load) {
+      auto from = readWhole(p, count, n, w);
+      for (unsigned k = 0; k < count; k++) {
+        order.clear();
+        for (unsigned j = 0; j < n; j++)
+          order.push_back(j * count + k);
+        r.push_back(reordered(from, order));
+      }
+    } else {
+      SmallVector<Whole, 4> from;
+      for (unsigned k = 0; k < count; k++)
+        from.push_back(given(k));
+      for (unsigned k = 0; k < count; k++) {
+        order.clear();
+        for (unsigned j = k * n; j < (k + 1) * n; j++)
+          order.push_back(j % count * n + j / count);
+        writeWhole(p, k * n * w / 8, reordered(from, order));
+      }
+    }
+    if (load)
+      wholeFields[&c] = std::move(r);
+    return none;
+  }
+  // An intrinsic that is an instruction on AArch64's vector registers.
+  Id neon(CallInst &c) {
+    StringRef name = c.getCalledFunction()->getName(), op = name;
+    op.consume_front("llvm.aarch64.neon.");
+    op = op.split('.').first;
+    if (c.hasOperandBundles())
+      unsupported("vector call bundle", &c);
+    if (op.starts_with("ld") || op.starts_with("st"))
+      return structured(c, op);
+    auto *t = c.getType();
+    auto operand = [&](unsigned k) {
+      Value *v = c.getArgOperand(k);
+      if (!v->getType()->isVectorTy())
+        return inVector(v);
+      auto x = gather(v);
+      if (!x || x->parts.size() != 1)
+        unsupported("vector operand", &c);
+      return wide(*x, 0);
+    };
+    Id v;
+    if (bool onto = op.starts_with("tbx");
+        (onto || op.starts_with("tbl")) && op[3] > '1') {
+      // A table in several registers is a table in each, with indexes less by
+      // what is in those before: one past the end gives zero, or for tbx
+      // changes nothing.
+      unsigned tables = op[3] - '0', size = shape(t).first;
+      Id index = operand(onto + tables);
+      auto &p = wanted("llvm.aarch64.neon.tb" + Twine(onto ? "x1" : "l1") +
+                       laneName(8 * size, 8));
+      v = onto ? operand(0) : none;
+      for (unsigned k = 0; k < tables; k++) {
+        Id at =
+            k ? packed(OP_VSUB8, index, both(repeat(16 * k, 8, 64))) : index;
+        Id table = operand(onto + k);
+        if (onto)
+          v = run(p, {v, table, at});
+        else {
+          Id found = run(p, {table, at});
+          v = v == none ? found : packed(OP_VOR, v, found);
+        }
+      }
+    } else {
+      auto *p = arm ? pack(name) : nullptr;
+      if (!p || (c.arg_size() != p->args && c.arg_size() != p->args + 1u))
+        unsupported("vector call", &c);
+      SmallVector<Id, 4> args;
+      for (unsigned k = 0; k < p->args; k++)
+        args.push_back(operand(k));
+      int64_t n = 0;
+      if (c.arg_size() > p->args) {
+        Value *last = c.getArgOperand(p->args);
+        auto *one = dyn_cast<ConstantInt>(last);
+        auto same =
+            one ? std::optional(one->getZExtValue()) : sameConstant(last);
+        if (!same || *same < p->low || *same > p->high)
+          unsupported("vector constant", &c);
+        n = *same;
+      }
+      v = run(*p, args, n);
+    }
+    if (!t->isVectorTy())
+      return fromVector(v, t);
+    auto [n, w] = shape(t);
+    Whole r{{}, n, w};
+    r.parts.push_back(r.word() ? narrow(v, r.size()) : v);
+    return keep(c, std::move(r));
+  }
+  // What of memory a mask lets through, a lane at a time. Where it lets
+  // nothing, a place of our own is read or written.
+  Id masked(CallInst &c) {
+    auto id = c.getIntrinsicID();
+    bool load = id == Intrinsic::masked_load || id == Intrinsic::masked_gather;
+    Type *t = load ? c.getType() : c.getArgOperand(0)->getType();
+    auto [n, w] = shape(t);
+    if (w < 8)
+      unsupported("masked memory", &c);
+    auto *e = t->getScalarType();
+    Value *where = c.getArgOperand(load ? 0 : 1);
+    auto which = lanes(c.getArgOperand(load ? 1 : 2));
+    auto with = lanes(c.getArgOperand(load ? 2 : 0));
+    auto at = lanes(where);
+    Id nowhere = sg_slot(h, 8, 8);
+    Lanes r;
+    for (unsigned k = 0; k < n; k++) {
+      Id p = where->getType()->isVectorTy()
+                 ? at[k]
+                 : emit(OP_ADD, T_I64, at[0], icon(k * w / 8));
+      p = emit(OP_SELECT, T_I64, which[k], p, nowhere);
+      if (load)
+        r.push_back(emit(OP_SELECT, ty(e), which[k],
+                         simpleLoad(p, 0, ty(e), w / 8), with[k]));
+      else
+        simpleStore(p, 0, with[k], w / 8);
+    }
+    return load ? keep(c, std::move(r)) : none;
+  }
+  // All the lanes of a vector put together as one.
+  Id reduced(CallInst &c) {
+    if (c.hasOperandBundles())
+      unsupported("reduction bundle", &c);
+    auto kind = c.getIntrinsicID();
+    auto *t = c.getType();
+    unsigned w = bits(t);
+    // Those of real numbers in order start from a number.
+    bool starts = kind == Intrinsic::vector_reduce_fadd ||
+                  kind == Intrinsic::vector_reduce_fmul;
+    Value *v = c.getArgOperand(starts);
+    // Whether all of the lanes are true, or any.
+    if (auto x = whole(v); x && x->mask &&
+                           (kind == Intrinsic::vector_reduce_and ||
+                            kind == Intrinsic::vector_reduce_or)) {
+      bool every = kind == Intrinsic::vector_reduce_and;
+      Id all = x->parts[0];
+      for (unsigned k = 1; k < x->parts.size(); k++)
+        all = packed(every ? OP_VAND : OP_VOR, all, x->parts[k]);
+      if (!x->word())
+        all = emit(every ? OP_AND : OP_OR, T_I64, emit(OP_VLOW64, T_I64, all),
+                   emit(OP_VHIGH64, T_I64, all));
+      return emit(OP_ICMP, T_I64, all, icon(every ? ones(x->size()) : 0), none,
+                  every ? 0 : 1);
+    }
+    static const std::pair<unsigned, const char *> names[] = {
+        {Intrinsic::vector_reduce_add, "add"},
+        {Intrinsic::vector_reduce_mul, "mul"},
+        {Intrinsic::vector_reduce_and, "and"},
+        {Intrinsic::vector_reduce_or, "or"},
+        {Intrinsic::vector_reduce_xor, "xor"},
+        {Intrinsic::vector_reduce_umax, "umax"},
+        {Intrinsic::vector_reduce_smax, "smax"},
+        {Intrinsic::vector_reduce_umin, "umin"},
+        {Intrinsic::vector_reduce_smin, "smin"},
+        {Intrinsic::vector_reduce_fmax, "fmax"},
+        {Intrinsic::vector_reduce_fmin, "fmin"},
+        {Intrinsic::vector_reduce_fmaximum, "fmaximum"},
+        {Intrinsic::vector_reduce_fminimum, "fminimum"}};
+    auto *name = llvm::find_if(names, [&](auto &n) { return n.first == kind; });
+    if (wholes.contains(v) && name != std::end(names)) {
+      auto x = *whole(v);
+      bool real = t->isFloatingPointTy();
+      auto suffix = laneName(x.size(), x.lane, real);
+      // LLVM's names for the same on two.
+      StringRef two = name->second;
+      if (real)
+        two = two == "fmax"   ? "maxnum"
+              : two == "fmin" ? "minnum"
+                              : two.drop_front();
+      auto *last = pack(("reduce." + Twine(name->second) + suffix).str()),
+           *step = pack((two + suffix).str());
+      if (arm && !x.mask && last && step && x.size() >= 64) {
+        Id all = wide(x, 0);
+        for (unsigned k = 1; k < x.parts.size(); k++)
+          all = run(*step, {all, x.parts[k]});
+        return fromVector(run(*last, {all}), t);
+      }
+    }
+    auto l = lanes(v);
+    Id x = starts ? val(c.getArgOperand(0)) : l.front();
+    for (Id y : ArrayRef(l).drop_front(starts ? 0 : 1))
+      switch (kind) {
+      case Intrinsic::vector_reduce_umax:
+      case Intrinsic::vector_reduce_smax:
+      case Intrinsic::vector_reduce_umin:
+      case Intrinsic::vector_reduce_smin:
+        x = minmax(x, y, w,
+                   kind == Intrinsic::vector_reduce_smin ||
+                       kind == Intrinsic::vector_reduce_smax,
+                   kind == Intrinsic::vector_reduce_umin ||
+                       kind == Intrinsic::vector_reduce_smin);
+        break;
+      default: {
+        int code = kind == Intrinsic::vector_reduce_and        ? OP_AND
+                   : kind == Intrinsic::vector_reduce_or       ? OP_OR
+                   : kind == Intrinsic::vector_reduce_xor      ? OP_XOR
+                   : kind == Intrinsic::vector_reduce_add      ? OP_ADD
+                   : kind == Intrinsic::vector_reduce_mul      ? OP_MUL
+                   : kind == Intrinsic::vector_reduce_fadd     ? OP_FADD
+                   : kind == Intrinsic::vector_reduce_fmul     ? OP_FMUL
+                   : kind == Intrinsic::vector_reduce_fmax     ? OP_FMAXNM
+                   : kind == Intrinsic::vector_reduce_fmin     ? OP_FMINNM
+                   : kind == Intrinsic::vector_reduce_fmaximum ? OP_FMAX
+                                                               : OP_FMIN;
+        x = emit(code, ty(t), x, y);
+      }
+      }
+    return t->isFloatingPointTy() ? x : norm(x, w);
+  }
   Id vectorOp(Instruction &i) {
     auto op = i.getOpcode();
     auto *t = i.getType();
-    if (auto r = wholeOp(i)) {
-      // PHIs read lanes at the end of each way in, when nothing more can be
-      // computed there.
-      if (any_of(i.users(), [](User *u) { return isa<PHINode>(u); }))
-        vectors[&i] = split(*r);
-      wholes.insert({&i, std::move(*r)});
-      return none;
-    }
+    if (auto r = wholeOp(i))
+      return keep(i, std::move(*r));
     if (op == Instruction::Store) {
       auto &st = cast<StoreInst>(i);
       auto [n, w] = shape(st.getValueOperand()->getType());
@@ -2060,11 +3109,9 @@ struct Import {
         unsupported("vector store", &i);
       if (auto v = whole(st.getValueOperand())) {
         Id p = val(st.getPointerOperand());
-        if (v->word())
-          simpleStore(p, 0, v->parts[0], v->size() / 8);
-        else
-          for (unsigned k = 0; k < v->parts.size(); k++)
-            sg_storemem(h, p, v->parts[k], 16 * k, 16, 0);
+        if (v->mask)
+          unsupported("vector store", &i);
+        writeWhole(p, 0, *v);
         return none;
       }
       auto l = lanes(st.getValueOperand());
@@ -2075,78 +3122,67 @@ struct Import {
     }
     if (op == Instruction::ExtractElement) {
       auto idx = dyn_cast<ConstantInt>(i.getOperand(1));
-      if (auto it = wholes.find(i.getOperand(0));
-          it != wholes.end() && !vectors.contains(i.getOperand(0)) && idx &&
-          idx->getValue().ult(it->second.n)) {
+      auto it = wholes.find(i.getOperand(0));
+      if (it != wholes.end() && (!idx || !vectors.contains(i.getOperand(0))) &&
+          (!idx || idx->getValue().ult(it->second.n))) {
         auto &v = it->second;
-        unsigned at = idx->getZExtValue() * v.lane;
-        Id x = v.word() ? v.parts[0]
-                        : emit(at % 128 < 64 ? OP_VLOW64 : OP_VHIGH64, T_I64,
-                               v.parts[at / 128]);
-        if (at % 64)
-          x = emit(OP_LSHR, T_I64, x, icon(at % 64));
-        return norm(x, v.mask ? 1 : v.lane);
+        Id x, at;
+        if (idx) {
+          unsigned bit = idx->getZExtValue() * v.lane;
+          x = v.word() ? v.parts[0]
+                       : emit(bit % 128 < 64 ? OP_VLOW64 : OP_VHIGH64, T_I64,
+                              v.parts[bit / 128]);
+          at = bit % 64 ? icon(bit % 64) : none;
+        } else {
+          // Which word, and from which of its bits.
+          Id bit = emit(OP_MUL, T_I64, val(i.getOperand(1)), icon(v.lane));
+          Id word = emit(OP_LSHR, T_I64, bit, icon(6));
+          auto all = words(v);
+          x = all[0];
+          for (unsigned k = 1; k < all.size(); k++)
+            x = emit(OP_SELECT, T_I64,
+                     emit(OP_ICMP, T_I64, word, icon(k), none, 0), all[k], x);
+          at = emit(OP_AND, T_I64, bit, icon(63));
+        }
+        if (at != none)
+          x = emit(OP_LSHR, T_I64, x, at);
+        return typed(norm(x, v.mask ? 1 : v.lane), t);
       }
       auto l = lanes(i.getOperand(0));
-      if (!idx || idx->getValue().uge(l.size()))
+      if (idx && idx->getValue().uge(l.size()))
         unsupported("vector index", &i);
-      return l[idx->getZExtValue()];
+      if (idx)
+        return l[idx->getZExtValue()];
+      Id x = l[0];
+      for (unsigned k = 1; k < l.size(); k++)
+        x = emit(OP_SELECT, ty(t),
+                 emit(OP_ICMP, T_I64, val(i.getOperand(1)), icon(k), none, 0),
+                 l[k], x);
+      return x;
     }
     if (op == Instruction::BitCast && !t->isVectorTy()) {
-      auto [n, w] = shape(i.getOperand(0)->getType());
+      auto *from = i.getOperand(0);
+      auto [n, w] = shape(from->getType());
+      if (n * w == 128 && t->isIntegerTy(128))
+        if (auto v = gather(from); v && !v->mask) {
+          auto all = words(*v);
+          return emit(OP_PAIR, T_I128, all[0], all[1]);
+        }
+      if (n * w <= 64 && w > 1 && n * w == bits(t))
+        if (auto v = gather(from))
+          return typed(v->parts[0], t);
       if (!t->isIntegerTy() ||
           !i.getOperand(0)->getType()->getScalarType()->isIntegerTy() ||
           n * w != bits(t))
         unsupported("vector bitcast", &i);
-      if (auto v = whole(i.getOperand(0)); v && !v->mask && v->word())
-        return v->parts[0];
       auto l = lanes(i.getOperand(0));
       Id x = l.front();
       for (unsigned k = 1; k < n; k++)
         x = emit(OP_OR, T_I64, x, emit(OP_SHL, T_I64, l[k], icon(k * w)));
       return x;
     }
-    if (auto *c = dyn_cast<CallInst>(&i); c && reduction(c->getIntrinsicID())) {
-      if (c->hasOperandBundles())
-        unsupported("reduction bundle", &i);
-      // Whether all of the lanes are true, or any.
-      if (auto v = whole(c->getArgOperand(0));
-          v && v->mask &&
-          (c->getIntrinsicID() == Intrinsic::vector_reduce_and ||
-           c->getIntrinsicID() == Intrinsic::vector_reduce_or)) {
-        bool every = c->getIntrinsicID() == Intrinsic::vector_reduce_and;
-        Id x = v->parts[0];
-        for (unsigned k = 1; k < v->parts.size(); k++)
-          x = packed(every ? OP_VAND : OP_VOR, x, v->parts[k]);
-        if (!v->word())
-          x = emit(every ? OP_AND : OP_OR, T_I64, emit(OP_VLOW64, T_I64, x),
-                   emit(OP_VHIGH64, T_I64, x));
-        return emit(OP_ICMP, T_I64, x, icon(every ? ones(v->size()) : 0), none,
-                    every ? 0 : 1);
-      }
-      auto l = lanes(c->getArgOperand(0));
-      Id x = l.front();
-      auto kind = c->getIntrinsicID();
-      unsigned w = bits(t);
-      for (unsigned k = 1; k < l.size(); k++) {
-        if (kind == Intrinsic::vector_reduce_umax ||
-            kind == Intrinsic::vector_reduce_smax ||
-            kind == Intrinsic::vector_reduce_umin ||
-            kind == Intrinsic::vector_reduce_smin)
-          x = minmax(x, l[k], w,
-                     kind == Intrinsic::vector_reduce_smin ||
-                         kind == Intrinsic::vector_reduce_smax,
-                     kind == Intrinsic::vector_reduce_umin ||
-                         kind == Intrinsic::vector_reduce_smin);
-        else {
-          int code = kind == Intrinsic::vector_reduce_and  ? OP_AND
-                     : kind == Intrinsic::vector_reduce_or ? OP_OR
-                                                           : OP_ADD;
-          x = emit(code, T_I64, x, l[k]);
-        }
-      }
-      return norm(x, w);
-    }
+    if (auto *c = dyn_cast<CallInst>(&i); c && reduction(c->getIntrinsicID()))
+      return reduced(*c);
     auto [n, w] = shape(t);
     auto laneTy = ty(t->getScalarType());
     Lanes r;
@@ -2157,9 +3193,6 @@ struct Import {
       // full-width integer lanes. shape() validates both vector types.
       if (w != 64 || shape(i.getOperand(0)->getType()).second != 64)
         unsupported("narrow vector pointer conversion", &i);
-      r = lanes(i.getOperand(0));
-      break;
-    case Instruction::Freeze:
       r = lanes(i.getOperand(0));
       break;
     case Instruction::GetElementPtr: {
@@ -2205,15 +3238,6 @@ struct Import {
       }
       break;
     }
-    case Instruction::Select: {
-      auto *test = i.getOperand(0);
-      auto cond =
-          test->getType()->isVectorTy() ? lanes(test) : Lanes(n, val(test));
-      auto a = lanes(i.getOperand(1)), b = lanes(i.getOperand(2));
-      for (unsigned k = 0; k < n; k++)
-        r.push_back(emit(OP_SELECT, laneTy, cond[k], a[k], b[k]));
-      break;
-    }
     case Instruction::Load: {
       auto &ld = cast<LoadInst>(i);
       if (!ld.isSimple() || ld.getPointerAddressSpace() || w < 8)
@@ -2225,10 +3249,18 @@ struct Import {
     }
     case Instruction::InsertElement: {
       auto idx = dyn_cast<ConstantInt>(i.getOperand(2));
-      if (!idx || idx->getValue().uge(n))
+      if (idx && idx->getValue().uge(n))
         unsupported("vector index", &i);
       r = lanes(i.getOperand(0));
-      r[idx->getZExtValue()] = val(i.getOperand(1));
+      Id x = val(i.getOperand(1));
+      if (idx)
+        r[idx->getZExtValue()] = x;
+      else
+        for (unsigned k = 0; k < n; k++)
+          r[k] =
+              emit(OP_SELECT, laneTy,
+                   emit(OP_ICMP, T_I64, val(i.getOperand(2)), icon(k), none, 0),
+                   x, r[k]);
       break;
     }
     case Instruction::ShuffleVector: {
@@ -2238,180 +3270,11 @@ struct Import {
         r.push_back(k < 0 ? sg_literal(h, laneTy, 0) : a[k]);
       break;
     }
-    case Instruction::FNeg:
-    case Instruction::FPExt:
-    case Instruction::FPTrunc: {
-      int code = op == Instruction::FNeg    ? OP_FNEG
-                 : op == Instruction::FPExt ? OP_FPEXT
-                                            : OP_FPTRUNC;
-      for (Id a : lanes(i.getOperand(0)))
-        r.push_back(emit(code, laneTy, a));
-      break;
-    }
-    case Instruction::FAdd:
-    case Instruction::FSub:
-    case Instruction::FMul:
-    case Instruction::FDiv: {
-      int code = op == Instruction::FAdd   ? OP_FADD
-                 : op == Instruction::FSub ? OP_FSUB
-                 : op == Instruction::FMul ? OP_FMUL
-                                           : OP_FDIV;
-      auto a = lanes(i.getOperand(0)), b = lanes(i.getOperand(1));
-      for (unsigned k = 0; k < n; k++)
-        r.push_back(emit(code, laneTy, a[k], b[k]));
-      break;
-    }
-    case Instruction::Trunc:
-    case Instruction::SExt:
-    case Instruction::ZExt: {
-      auto [m, sw] = shape(i.getOperand(0)->getType());
-      auto a = lanes(i.getOperand(0));
-      for (auto x : a)
-        r.push_back(norm(op == Instruction::SExt ? asSigned(x, sw) : x, w));
-      break;
-    }
-    case Instruction::ICmp: {
-      auto &cmp = cast<ICmpInst>(i);
-      static const unsigned pred[] = {0, 1, 8, 9, 6, 7, 4, 5, 2, 3};
-      auto a = lanes(i.getOperand(0)), b = lanes(i.getOperand(1));
-      unsigned sw = bits(i.getOperand(0)->getType()->getScalarType());
-      for (unsigned k = 0; k < n; k++) {
-        Id x = a[k], y = b[k];
-        if (cmp.isSigned()) {
-          x = asSigned(x, sw);
-          y = asSigned(y, sw);
-        }
-        r.push_back(emit(OP_ICMP, T_I64, x, y, none,
-                         pred[cmp.getPredicate() - CmpInst::ICMP_EQ]));
-      }
-      break;
-    }
-    case Instruction::UDiv:
-    case Instruction::URem:
-    case Instruction::SDiv:
-    case Instruction::SRem: {
-      auto a = lanes(i.getOperand(0)), b = lanes(i.getOperand(1));
-      bool sign = op == Instruction::SDiv || op == Instruction::SRem;
-      int code = op == Instruction::UDiv   ? OP_UDIV
-                 : op == Instruction::URem ? OP_UREM
-                 : op == Instruction::SDiv ? OP_SDIV
-                                           : OP_SREM;
-      for (unsigned k = 0; k < n; k++) {
-        Id x = sign ? asSigned(a[k], w) : a[k],
-           y = sign ? asSigned(b[k], w) : b[k];
-        r.push_back(norm(emit(code, T_I64, x, y), w));
-      }
-      break;
-    }
-    case Instruction::Add:
-    case Instruction::Sub:
-    case Instruction::Mul:
-    case Instruction::And:
-    case Instruction::Or:
-    case Instruction::Xor:
-    case Instruction::LShr:
-    case Instruction::Shl:
-    case Instruction::AShr: {
-      auto a = lanes(i.getOperand(0)), b = lanes(i.getOperand(1));
-      int code = op == Instruction::And    ? OP_AND
-                 : op == Instruction::Or   ? OP_OR
-                 : op == Instruction::Xor  ? OP_XOR
-                 : op == Instruction::Add  ? OP_ADD
-                 : op == Instruction::Sub  ? OP_SUB
-                 : op == Instruction::Mul  ? OP_MUL
-                 : op == Instruction::Shl  ? OP_SHL
-                 : op == Instruction::AShr ? OP_ASHR
-                                           : OP_LSHR;
-      for (unsigned k = 0; k < n; k++) {
-        Id x = op == Instruction::AShr ? asSigned(a[k], w) : a[k];
-        Id y = emit(code, T_I64, x, b[k]);
-        r.push_back(op == Instruction::And || op == Instruction::Or ||
-                            op == Instruction::LShr || op == Instruction::Xor
-                        ? y
-                        : norm(y, w));
-      }
-      break;
-    }
     case Instruction::Call: {
       auto &call = cast<CallInst>(i);
-      if (call.hasOperandBundles())
-        unsupported("vector call bundle", &i);
       auto id = call.getIntrinsicID();
-      if (id == Intrinsic::ctpop || id == Intrinsic::bswap) {
-        if ((w != 16 && w != 32 && w != 64) &&
-            !(w == 8 && id == Intrinsic::ctpop))
-          unsupported("vector bit operation width", &i);
-        for (Id x : lanes(call.getArgOperand(0)))
-          r.push_back(emit(id == Intrinsic::ctpop ? OP_POPCNT : OP_BSWAP, T_I64,
-                           x, none, none, w));
-        break;
-      }
-      if (id == Intrinsic::aarch64_neon_urhadd) {
-        if (w != 8 && w != 16 && w != 32)
-          unsupported("rounded halving add width", &i);
-        auto a = lanes(call.getArgOperand(0)), b = lanes(call.getArgOperand(1));
-        for (unsigned k = 0; k < n; ++k) {
-          // The widened sum and rounding bit fit without truncation.
-          Id sum = emit(OP_ADD, T_I64, a[k], b[k]);
-          r.push_back(
-              emit(OP_LSHR, T_I64, emit(OP_ADD, T_I64, sum, icon(1)), icon(1)));
-        }
-        break;
-      }
-      if (id == Intrinsic::uadd_sat || id == Intrinsic::usub_sat ||
-          id == Intrinsic::sadd_sat || id == Intrinsic::ssub_sat) {
-        auto a = lanes(call.getArgOperand(0)), b = lanes(call.getArgOperand(1));
-        bool sub = id == Intrinsic::usub_sat || id == Intrinsic::ssub_sat;
-        bool sign = id == Intrinsic::sadd_sat || id == Intrinsic::ssub_sat;
-        for (unsigned k = 0; k < n; ++k)
-          r.push_back(
-              checkedScalar(call, a[k], b[k], w, false, sub, sign, true));
-        break;
-      }
-      if (id == Intrinsic::aarch64_neon_sqdmulh) {
-        if (w != 16 && w != 32)
-          unsupported("saturating doubled multiply width", &i);
-        auto lhs = lanes(call.getArgOperand(0)),
-             rhs = lanes(call.getArgOperand(1));
-        // Shift by width - 1 instead of doubling the signed product first.
-        // Only MIN * MIN can overflow the signed destination.
-        Id sign = icon(uint64_t(1) << (w - 1));
-        Id max = icon((uint64_t(1) << (w - 1)) - 1);
-        for (unsigned k = 0; k < n; k++) {
-          Id product =
-              emit(OP_MUL, T_I64, asSigned(lhs[k], w), asSigned(rhs[k], w));
-          Id top = emit(OP_ASHR, T_I64, product, icon(w - 1));
-          Id saturated = emit(OP_ICMP, T_I64, top, sign, none, 0);
-          r.push_back(norm(emit(OP_SELECT, T_I64, saturated, max, top), w));
-        }
-        break;
-      }
-      if (id == Intrinsic::aarch64_neon_tbl1) {
-        auto table = lanes(call.getArgOperand(0)),
-             indexes = lanes(call.getArgOperand(1));
-        if (w != 8 || table.size() != 16 || (n != 8 && n != 16))
-          unsupported("one-register byte table", &i);
-        // Two little-endian words hold the 16 entries. A lane outside
-        // that range produces zero, including all negative signed bytes.
-        auto pack = [&](unsigned offset) {
-          Id word = table[offset];
-          for (unsigned k = 1; k < 8; k++)
-            word = emit(OP_OR, T_I64, word,
-                        emit(OP_SHL, T_I64, table[offset + k], icon(8 * k)));
-          return word;
-        };
-        Id lower = pack(0), upper = pack(8);
-        for (Id index : indexes) {
-          Id valid = emit(OP_ICMP, T_I64, index, icon(16), none, 6);
-          Id first = emit(OP_ICMP, T_I64, index, icon(8), none, 6);
-          Id word = emit(OP_SELECT, T_I64, first, lower, upper);
-          Id shift =
-              emit(OP_SHL, T_I64, emit(OP_AND, T_I64, index, icon(7)), icon(3));
-          Id byte = norm(emit(OP_LSHR, T_I64, word, shift), 8);
-          r.push_back(emit(OP_SELECT, T_I64, valid, byte, icon(0)));
-        }
-        break;
-      }
+      if (id == Intrinsic::masked_load || id == Intrinsic::masked_gather)
+        return masked(call);
       if (id == Intrinsic::vector_partial_reduce_add) {
         auto a = lanes(call.getArgOperand(0)), b = lanes(call.getArgOperand(1));
         if (b.size() % n)
@@ -2424,34 +3287,15 @@ struct Import {
         }
         break;
       }
-      if (id == Intrinsic::umax || id == Intrinsic::umin ||
-          id == Intrinsic::smax || id == Intrinsic::smin) {
-        auto a = lanes(call.getArgOperand(0)), b = lanes(call.getArgOperand(1));
-        for (unsigned k = 0; k < n; k++)
-          r.push_back(minmax(a[k], b[k], w,
-                             id == Intrinsic::smax || id == Intrinsic::smin,
-                             id == Intrinsic::smin || id == Intrinsic::umin));
-        break;
-      }
-      if (call.getIntrinsicID() != Intrinsic::aarch64_neon_umaxp ||
-          call.hasOperandBundles() || n % 2)
-        unsupported("vector call", &i);
-      for (unsigned half = 0; half < 2; half++) {
-        auto a = lanes(call.getArgOperand(half));
-        for (unsigned k = 0; k < n; k += 2) {
-          Id cmp = emit(OP_ICMP, T_I64, a[k], a[k + 1], none, 6);
-          r.push_back(emit(OP_SELECT, T_I64, cmp, a[k + 1], a[k]));
-        }
-      }
+      r = scalarized(i);
       break;
     }
     default:
-      unsupported("vector operation", &i);
+      r = scalarized(i);
     }
     if (r.size() != n)
       unsupported("vector result shape", &i);
-    vectors[&i] = std::move(r);
-    return none;
+    return keep(i, std::move(r));
   }
 
   // Both Arm64 selectors use acquire/release LSE updates, including for
@@ -2484,16 +3328,47 @@ struct Import {
     if (auto *call = dyn_cast<CallInst>(&i); call && call->isInlineAsm())
       return this->call(*call);
     if (auto *get = dyn_cast<ExtractValueInst>(&i);
-        get && get->getNumIndices() == 1)
+        get && get->getNumIndices() == 1) {
       if (auto it = fields.find(i.getOperand(0)); it != fields.end()) {
         auto &field = it->second[get->getIndices()[0]];
-        if (t->isVectorTy())
-          vectors[&i] = field;
-        return field.front();
+        return t->isVectorTy() ? keep(i, field) : field.front();
+      } else if (auto it = wholeFields.find(i.getOperand(0));
+                 it != wholeFields.end())
+        return keep(i, it->second[get->getIndices()[0]]);
+    }
+    if (auto *st = dyn_cast<StoreInst>(&i); st && st->isSimple())
+      if (auto it = wholeFields.find(st->getValueOperand());
+          it != wholeFields.end()) {
+        auto *layout = dl.getStructLayout(
+            cast<StructType>(st->getValueOperand()->getType()));
+        Id p = val(st->getPointerOperand());
+        for (auto [k, v] : enumerate(it->second))
+          writeWhole(p, layout->getElementOffset(k), v);
+        return none;
       }
-    if (t->isVectorTy() ||
-        (i.getNumOperands() && source()->isVectorTy() && !isa<CallInst>(i)) ||
-        (isa<CallInst>(i) && reduction(cast<CallInst>(i).getIntrinsicID())))
+    if (auto *call = dyn_cast<CallInst>(&i);
+        call && call->getCalledFunction()) {
+      auto name = call->getCalledFunction()->getName();
+      if (name.starts_with("llvm.aarch64.") &&
+          (name.contains(".neon.") || pack(name)))
+        return neon(*call);
+      auto id = call->getIntrinsicID();
+      if (id == Intrinsic::masked_store || id == Intrinsic::masked_scatter)
+        return masked(*call);
+    }
+    if (groupOp(i))
+      return t->isVoidTy() || t->isVectorTy() || t->isArrayTy() ? none
+                                                                : vals.at(&i);
+    // Vectors cross a call, and leave this function, in registers.
+    bool crosses = isa<ReturnInst, InvokeInst>(i) ||
+                   (isa<CallInst>(i) && !isa<IntrinsicInst>(i));
+    if (crosses)
+      ;
+    else if (t->isVectorTy() ||
+             (i.getNumOperands() && source()->isVectorTy() &&
+              !isa<CallInst>(i)) ||
+             (isa<CallInst>(i) &&
+              reduction(cast<CallInst>(i).getIntrinsicID())))
       return vectorOp(i);
     switch (i.getOpcode()) {
     case Instruction::Freeze: {
@@ -2847,7 +3722,9 @@ struct Import {
       if (i.getNumOperands() == 0)
         sg_ret(h, none);
       else if (resultPair(source()))
-        sg_retpair(h, a(), upper(i.getOperand(0)));
+        returns({a(), upper(i.getOperand(0))});
+      else if (!grouped(source()).empty())
+        returns(groupOf(i.getOperand(0)));
       else
         sg_ret(h, i.getFunction()->hasRetAttribute(Attribute::SExt)
                       ? signedVal(i.getOperand(0))
@@ -2930,12 +3807,17 @@ struct Import {
     // The blocks that go on to their successors, as PHIs know them.
     DenseMap<const BasicBlock *, Id> exits;
     SmallVector<std::pair<PHINode *, Lanes>> phis;
+    // Constant vectors that come by PHIs.
+    DenseMap<const Value *, Whole> known;
     for (auto *b : order) {
       position(blocks.at(b));
       if (b == &fn.getEntryBlock()) {
         for (auto &a : fn.args())
           if (a.getType()->isIntegerTy() && !a.getType()->isIntegerTy(128))
             vals[&a] = norm(vals.at(&a), bits(a.getType()));
+          else if (a.getType()->isVectorTy())
+            if (auto it = groups.find(&a); it != groups.end())
+              bindGroup(&a, SmallVector<Id, 4>(it->second));
         // PHI inputs are attached after all blocks have terminated. A
         // difference of addresses can require a real instruction, so
         // materialize such inputs here, where they dominate every edge.
@@ -2945,6 +3827,14 @@ struct Import {
               if (auto *e = dyn_cast<ConstantExpr>(input.get());
                   e && e->getType()->isIntegerTy(64))
                 vals[e] = val(e);
+              else if (auto *c = dyn_cast<Constant>(input.get());
+                       c && wholePhi(c->getType()))
+                attempt([&] {
+                  auto v = constantWhole(c, 8);
+                  if (!v)
+                    unsupported("constant vector", c);
+                  known.insert({c, std::move(*v)});
+                });
       }
       for (auto &i : *b) {
         ++ninst;
@@ -2967,7 +3857,13 @@ struct Import {
               vars.push_back(var);
               return sg_varread(h, var);
             };
-            if (t->isVectorTy()) {
+            if (wholePhi(t)) {
+              auto [n, w] = shape(t);
+              Whole v{{}, n, w};
+              for (unsigned j = 0; j < (v.size() + 127) / 128; j++)
+                v.parts.push_back(readVar(v.word() ? T_I64 : T_V128));
+              wholes.insert({p, std::move(v)});
+            } else if (t->isVectorTy()) {
               auto [count, width] = shape(t);
               auto &v = vectors[p];
               for (unsigned j = 0; j < count; j++)
@@ -2983,7 +3879,8 @@ struct Import {
           attempt([&] {
             try {
               auto result = inst(i);
-              if (!i.getType()->isVoidTy() && !i.getType()->isVectorTy())
+              if (!i.getType()->isVoidTy() && !i.getType()->isVectorTy() &&
+                  !groups.contains(&i))
                 vals[&i] = result;
             } catch (const UnsupportedType &e) {
               unsupported(e.what(), &i);
@@ -3001,7 +3898,16 @@ struct Import {
           continue;
         auto *value = p->getIncomingValue(k);
         attempt([&] {
-          if (p->getType()->isVectorTy()) {
+          if (wholePhi(p->getType())) {
+            auto it = known.find(value), end = known.end();
+            if (it == end)
+              it = wholes.find(value), end = wholes.end();
+            if (it == end)
+              unsupported("vector source", value);
+            auto &v = it->second;
+            for (unsigned j = 0; j < var.size(); j++)
+              sg_varwrite(h, var[j], found->second, v.parts[j]);
+          } else if (p->getType()->isVectorTy()) {
             auto a = lanes(value);
             for (unsigned j = 0; j < var.size(); j++)
               sg_varwrite(h, var[j], found->second, a[j]);
@@ -3082,7 +3988,7 @@ struct Import {
       if (!understood(attribute))
         reject(Twine("function attribute ") + attribute.getAsString());
     checkABI(fn.getAttributes(), fn.arg_size());
-    if (!resultPair(fn.getReturnType()))
+    if (!resultPair(fn.getReturnType()) && grouped(fn.getReturnType()).empty())
       ty(fn.getReturnType());
     return personalityId;
   }
@@ -3100,6 +4006,8 @@ struct Import {
     high.clear();
     vectors.clear();
     fields.clear();
+    wholeFields.clear();
+    groups.clear();
     wholes.clear();
     blocks.clear();
     va = none;
@@ -3109,6 +4017,12 @@ struct Import {
         if (pairTy(t)) {
           vals[&a] = sg_arg(h, T_I64, 1 << 16);
           high[&a] = sg_arg(h, T_I64, 0);
+        } else if (auto parts = grouped(t); !parts.empty()) {
+          SmallVector<Id, 4> from;
+          for (auto [k, e] : enumerate(parts))
+            from.push_back(
+                sg_arg(h, groupKind(e), k ? 0 : (parts.size() - 1) << 16));
+          groups[&a] = std::move(from);
         } else {
           bool sx = a.hasAttribute(Attribute::SExt);
           unsigned flags = abi(t, sx) | (a.hasStructRetAttr() ? 256 : 0);

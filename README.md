@@ -184,6 +184,8 @@ python3 rustc/test/rustc.py --strict --out out/rustc-tests.json
 python3 rustc/test/debug.py
 python3 rustc/test/differential.py
 python3 rustc/test/launcher.py
+python3 rustc/test/simd.py --no-half
+python3 rustc/test/abi.py
 python3 rustc/bench/breakdown.py --out out/breakdown.json
 python3 rustc/bench/stages.py --pairs 5 --out out/stages.json
 python3 rustc/bench/cargo.py brotli --strict --out out/brotli.json
@@ -214,7 +216,12 @@ thread isolation and destruction, linker registrations, wide switches,
 checked arithmetic and floating-point conversions. The
 [Arm64 checks](test/arm64.rs) cover startup functions, CRC instructions,
 vector arithmetic, volatile 128-bit memory accesses, and specific inline
-assembly forms. The suite verifies the DWARF at all six levels and runs
+assembly forms. [simd.py](test/simd.py) calls every NEON function of
+`std::arch` and the operations of `std::simd` on random operands, and
+[abi.py](test/abi.py) calls C functions both ways between stock code and
+Stogir's with random lists of arguments; each compares all six levels
+with stock. [neon.py](tools/neon.py) makes the table of vector instructions
+from what LLVM selects, with `--check` to see that it is up to date. The suite verifies the DWARF at all six levels and runs
 the full-featured Tokio example with strict host and target coverage.
 
 Benchmarks run both profiles by default. Use `--level 2` on the Cargo or
