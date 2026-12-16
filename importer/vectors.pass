@@ -112,7 +112,7 @@ fn bits!(s: ref[held::State], x: held::Held, out: mut[list[u32]]) -> void {
       held::packed(s, t) => for k in range(0, (held::held-bits(s, t) + 63) / 64) {
         push!(borrow(out), word1(s, if(k % 2 == 0, cop::OP-VLOW64, cop::OP-VHIGH64), cop::T-I64, held::word-at(s, x, k / 2)));
       };
-      held::vector(s, t) and w % 64 == 0 => for k in range(0, held::lanes(s, t)) { bits!(s, held::lane-of(s, x, k), borrow(out)); };
+      held::vector(s, t) and (w % 64 == 0 or held::lanes(s, t) == 1) => for k in range(0, held::lanes(s, t)) { bits!(s, held::lane-of(s, x, k), borrow(out)); };
       held::vector(s, t) => held::fault!(s, "bits of lanes no byte is of", llvm::nothing());
       held::word-type(s, t, 0) == cop::T-I128 => do {
         push!(borrow(out), word1(s, cop::OP-LO, cop::T-I64, held::word(s, x)));
@@ -129,6 +129,7 @@ fn from-bits(s: ref[held::State], t: u32, from: mut[list[u32]], first: i64, out:
       held::packed(s, t) => for k in range(0, held::words(s, t)) {
         push!(borrow(out), memory::register-of(s, from[first + 2 * k], if(first + 2 * k + 1 < len(from), from[first + 2 * k + 1], held::NO-WORD)));
       };
+      held::vector(s, t) and w % 64 != 0 and held::lanes(s, t) > 1 => held::fault!(s, "lanes no byte is of, from bits", llvm::nothing());
       held::vector(s, t) => for k in range(0, held::lanes(s, t)) { from-bits(s, held::lane-type(s, t), borrow(from), first + k * w / 64, borrow(out)); };
       kind == cop::T-I128 => push!(borrow(out), held::emit(s, cop::OP-PAIR, cop::T-I128, from[first], from[first + 1], held::NO-WORD, 0, 0));
       w > 128 => for k in range(0, held::words(s, t)) { push!(borrow(out), from[first + k]); };

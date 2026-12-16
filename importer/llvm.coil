@@ -1,13 +1,15 @@
 ;;; LLVM's C interface, as far as the importer calls it: rustc's own LLVM
 ;;; exports it. Names here are short for a value, a type and a block.
 (module rustc.llvm)
-(import "coil.alloc" :use [malloc-allocator])
+(import "coil.alloc" :as alloc :use [malloc-allocator])
 (import "coil.primitive" :as primitive)
 (import "coil.arraylist" :use [ArrayList])
 (import "coil.string" :as str)
-(cimport "llvm-c/Core.h" :use [
-  LLVMContextCreate LLVMCreateMemoryBufferWithContentsOfFile LLVMDisposeModule LLVMDisposeMessage
-  LLVMGetModuleContext LLVMGetTarget LLVMGetModuleInlineAsm
+(import "coil.atomic" :as atomic)
+(import "coil.var" :use [var-static])
+(cimport "llvm-c/Core.h" :use [LLVMGetModuleFlag 
+  LLVMContextCreate LLVMModuleCreateWithNameInContext LLVMCreateMemoryBufferWithContentsOfFile LLVMDisposeModule LLVMDisposeMessage
+  LLVMGetModuleContext LLVMGetGlobalParent LLVMGetTarget LLVMGetModuleInlineAsm
   LLVMGetFirstFunction LLVMGetNextFunction LLVMGetFirstGlobal LLVMGetNextGlobal
   LLVMGetFirstGlobalAlias LLVMGetNextGlobalAlias LLVMGetFirstGlobalIFunc LLVMAliasGetAliasee
   LLVMGetNamedGlobal LLVMGetNamedFunction
@@ -43,12 +45,15 @@
   LLVMAtomicOrderingAcquireRelease LLVMAtomicOrderingSequentiallyConsistent
   LLVMGetAttributeCountAtIndex LLVMGetAttributesAtIndex LLVMIsStringAttribute LLVMGetEnumAttributeKind LLVMGetEnumAttributeValue
   LLVMGetStringAttributeKind LLVMGetStringAttributeValue LLVMTailCallKindMustTail LLVMHasPrefixData LLVMHasPrologueData LLVMGetGC
-  LLVMAppendingLinkage LLVMCommonLinkage LLVMAvailableExternallyLinkage LLVMGetNamedMetadata LLVMInlineAsmValueKind LLVMInstructionValueKind LLVMNoUnnamedAddr
+  LLVMAppendingLinkage LLVMCommonLinkage LLVMAvailableExternallyLinkage LLVMGetNamedMetadata LLVMInlineAsmValueKind LLVMInstructionValueKind LLVMNoUnnamedAddr LLVMGlobalUnnamedAddr
   LLVMGetMaskValue LLVMGetNumMaskElements
   LLVMGetInstructionParent LLVMGetEntryBasicBlock LLVMGetBasicBlockParent
   LLVMGetNumIndices LLVMGetIndices LLVMGetSwitchCaseValue LLVMGetSwitchDefaultDest
   LLVMGetCalledValue LLVMGetNumArgOperands LLVMGetCalledFunctionType LLVMCountParamTypes LLVMGetInstructionCallConv
   LLVMGetEnumAttributeKindForName LLVMGetEnumAttributeAtIndex LLVMGetCallSiteEnumAttribute LLVMGetStringAttributeAtIndex
+  LLVMOpaqueBuilder LLVMAddFunction LLVMSetLinkage LLVMAppendBasicBlockInContext LLVMCreateBuilderInContext LLVMPositionBuilderAtEnd
+  LLVMBuildCall2 LLVMBuildStore LLVMBuildExtractValue LLVMBuildStructGEP2 LLVMBuildRetVoid LLVMDisposeBuilder LLVMFunctionType LLVMVoidTypeInContext LLVMPointerTypeInContext LLVMAddTargetDependentFunctionAttr
+  LLVMCreateEnumAttribute LLVMAddAttributeAtIndex
   LLVMGetFirstUse LLVMGetNextUse LLVMGetUser LLVMIsAInlineAsm LLVMHasPersonalityFn LLVMGetNumOperandBundles LLVMGetTailCallKind
   LLVMLookupIntrinsicID LLVMGetRawDataValues LLVMConstantDataArrayValueKind LLVMConstantDataVectorValueKind
   LLVMGetFunctionCallConv LLVMConstantAggregateZeroValueKind
@@ -57,9 +62,11 @@
 (cimport "llvm-c/Target.h" :use [LLVMGetModuleDataLayout LLVMABISizeOfType LLVMStoreSizeOfType LLVMOffsetOfElement LLVMABIAlignmentOfType])
 (cimport "llvm-c/DebugInfo.h" :use [LLVMGetMetadataKind LLVMGetDINodeTag LLVMGetSubprogram LLVMInstructionGetDebugLoc
   LLVMDILocationGetLine LLVMDILocationGetColumn LLVMDILocationGetScope LLVMDILocationGetInlinedAt LLVMDIScopeGetFile
-  LLVMDITypeGetSizeInBits LLVMDITypeGetOffsetInBits LLVMDITypeGetLine LLVMDITypeGetFlags
+  LLVMDITypeGetName LLVMDITypeGetSizeInBits LLVMDITypeGetOffsetInBits LLVMDITypeGetLine LLVMDITypeGetFlags
   LLVMDIVariableGetFile LLVMDIVariableGetLine LLVMDISubprogramGetLine
   LLVMDIFlagFwdDecl LLVMDIFlagArtificial
+  LLVMCreateDIBuilder LLVMDisposeDIBuilder LLVMDIBuilderCreateFunction LLVMDIBuilderCreateAutoVariable LLVMDIBuilderCreateParameterVariable
+  LLVMDIBuilderCreateGlobalVariableExpression LLVMDIBuilderCreateBasicType
   LLVMDIFileMetadataKind LLVMDICompileUnitMetadataKind LLVMDINamespaceMetadataKind LLVMDISubprogramMetadataKind
   LLVMDILexicalBlockMetadataKind LLVMDILexicalBlockFileMetadataKind
   LLVMDIBasicTypeMetadataKind LLVMDIDerivedTypeMetadataKind LLVMDICompositeTypeMetadataKind LLVMDISubroutineTypeMetadataKind
@@ -126,6 +133,7 @@
 (defn index-at [(all (ptr u32)) (k i64)] (-> u32) (primitive/load (primitive/index all k)))
 ;;; `name` as C has it, for as long as the process runs.
 (defn kept-name [(name String)] (-> (ptr i8)) (str/to-cstr (malloc-allocator) name))
+(defn no-name [] (-> (ptr i8)) c"")
 ;;; C's copy of text, which nothing reads any more.
 (defn forget [(text (ptr i8))] (-> void)
   (String::free! (malloc-allocator) (str/from-cstr text)))
@@ -164,6 +172,16 @@
         :else (or (= name "target-cpu") (= name "tune-cpu") (= name "target-features") (= name "no-builtins") (= name "alloc-family")
                   (= name "alloc-variant-zeroed") (= name "no-trapping-math"))))
 ;;; Attribute `k` of the function `f` itself.
+;;; Say of the function `f` what `from` says by the same name, if it does.
+(defn same-text! [(f (ptr LLVMOpaqueValue)) (from (ptr LLVMOpaqueValue)) (name String)] (-> void)
+  (let [value (text-of from name)]
+    (when (> (len value) 0)
+      (let [a (kept-name name) b (kept-name value)]
+        (LLVMAddTargetDependentFunctionAttr f a b)
+        (forget a)
+        (forget b)))))
+(defn say! [(f (ptr LLVMOpaqueValue)) (name String)] (-> void)
+  (LLVMAddAttributeAtIndex f (: 0xFFFFFFFF u32) (LLVMCreateEnumAttribute (LLVMGetModuleContext (LLVMGetGlobalParent f)) (attribute name) (: 0 u64))))
 (defn attribute-count [(f (ptr LLVMOpaqueValue))] (-> i64) (cast i64 (LLVMGetAttributeCountAtIndex f (: 0xFFFFFFFF u32))))
 (defn attributes-of [(f (ptr LLVMOpaqueValue))] (-> (ArrayList (ptr LLVMOpaqueAttributeRef)))
   (let [n (attribute-count f)
@@ -199,4 +217,24 @@
 ;;; C's text from its `n`-th byte on.
 (defn after [(text (ptr i8)) (n i64)] (-> (ptr i8)) (primitive/index text n))
 ;;; A name that is the importer's own, for what the module gives none.
-(defn numbered [(n i64)] (-> (ptr i8)) (let [name (str/format (malloc-allocator) ".sg.local.{}" n)] (kept-name name)))
+;;; (Written by hand: a module may have one of these for every constant in it.)
+(const OWN ".sg.local.")
+(defn numbered [(n i64)] (-> (ptr i8))
+  (let [(mut size) (+ (len OWN) 1) (mut rest) n]
+    (while (> rest 9) (set! size (+ size 1)) (set! rest (/ rest 10)))
+    (let [text (match (alloc/alloc [u8] (malloc-allocator) (+ size 1)) (Some [room] room) (None [] (panic "out of memory"))) (mut left) n]
+      (for k (range 0 (len OWN)) (set! text k (byte-at OWN k)))
+      (for k (range 0 (- size (len OWN)))
+        (set! text (- size k 1) (cast u8 (+ 48 (% left 10))))
+        (set! left (/ left 10)))
+      (set! text size (: 0 u8))
+      (cast (ptr i8) (data text)))))
+
+;;; What is worked out once and then read by every thread for as long as the process
+;;; runs: where it is, or 0; and to put it there, unless another thread has.
+(def shared-cell (var-static i64 0))
+(defn shared [] (-> u64) (primitive/cast u64 (atomic/read (.cell shared-cell))))
+(defn share! [T] [(x T)] (-> u64)
+  (let [p (alloc/box! (malloc-allocator) T x)
+        before (atomic/cas (.cell shared-cell) 0 (primitive/cast i64 p))]
+    (if (= before 0) (primitive/cast u64 p) (primitive/cast u64 before))))

@@ -90,6 +90,8 @@ op ucmp "llvm.ucmp" (x, y) lanewise
 op bitreverse "llvm.bitreverse" (x) : x lanewise
 op bswap "llvm.bswap" (x) : x lanewise
 op ctpop "llvm.ctpop" (x) : x lanewise
+# A product without carries.
+op clmul "llvm.clmul" (x, y) : x lanewise
 op ctlz "llvm.ctlz" (x, poison) : x lanewise
 op cttz "llvm.cttz" (x, poison) : x lanewise
 op fshl "llvm.fshl" (x, y, n) : x lanewise

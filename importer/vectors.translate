@@ -23,6 +23,7 @@ given vector-of(lane: type, n: number): type
 given lane-bits(t: type): number
 given packed(t: type): test
 given mask-lane(t: type): number
+given apart?(t: type): test
 
 # The size of a lane as instructions say it: 0 to 3 for 8 to 64 bits.
 form lane-size(w: number): number                                           => if w == 8 then 0 else if w == 16 then 1 else if w == 32 then 2 else 3
@@ -37,6 +38,8 @@ form real1(w: number, u: number, a: number, op: number): number        => 0x4E20
 form copied(w: number, k: number): number                              => 0x4E000400 | (((2 * k + 1) << lane-size(w)) << 16)
 form put-at(w: number, k: number): number                              => 0x6E000400 | (((2 * k + 1) << lane-size(w)) << 16)
 
+# Lanes of a width no register has, each in a word of its own.
+form loose(t: type): test          => apart?(t) and lanes(t) > 1 and width(t) % 64 != 0
 form whole-int(t: type): test      => packed(t) and integer(t)
 # Not all of them work on halves, which are made wider and narrower again as alone.
 form whole-real(t: type): test     => packed(t) and real(t) and width(t) != 16
@@ -232,18 +235,26 @@ rule bitcast(x) when mask(x) and mask                     => x as out
 rule bitcast(x) when mask(x) and lanes(x) > 16            =>
   all = lanes(x) ; n = power-above(all) / 2 ;
   bitcast:out(or(zext:int(all)(bitcast:int(n)(first-lanes(x, n))), shl(zext:int(all)(bitcast:int(all - n)(last-lanes(x, all - n))), n)))
-rule bitcast(x) when mask(x) and lanes(x) == 16           => b = VAND(x, lane-powers(16, 8)) ;
-  bitcast:out(trunc:int(16)(VLOW64(summed-up(b, 8, 8)) as int(64)))
+# From 9 lanes on each has a byte, which eight powers fit: the two halves apart.
+rule bitcast(x) when mask(x) and mask-lane(x) == 8        => b = VAND(x, lane-powers(16, 8)) ;
+  bitcast:out(trunc:int(lanes(x))(VLOW64(summed-up(b, 8, 8)) as int(64)))
 rule bitcast(x) when mask(x)                              => b = VAND(x, lane-powers(lanes(x), mask-lane(x))) ;
   bitcast:out(trunc:int(lanes(x))(VLOW64(summed-up(b, power-above(lanes(x)), mask-lane(x))) as int(64)))
 rule bitcast(x) when mask and (vector(x) or real(x))      => bitcast:out(bitcast:int(lanes)(x))
 rule bitcast(x) when mask and lanes > 16                  =>
   n = power-above(lanes) / 2 ;
   joined(out, bitcast:vector-of(int(1), n)(trunc:int(n)(x)), bitcast:vector-of(int(1), lanes - n)(trunc:int(lanes - n)(lshr(x, n))))
-rule bitcast(x) when mask and lanes == 16                 =>
+rule bitcast(x) when mask and mask-lane == 8              =>
   b = lane-powers(16, 8) ; all = SIMD2(VSPLAT64(BITCAST:F64(x)), byte-repeats, 0x4E000000) ; equal(VAND(all, b), b, 8)
 rule bitcast(x) when mask                                 =>
   b = lane-powers(lanes, mask-lane) ; all = SIMD1(VSPLAT64(BITCAST:F64(x)), copied(mask-lane, 0)) ; equal(VAND(all, b), b, mask-lane)
+rule bitcast(x) when loose(x)                             =>
+  w = width(x) ; all = lanes(x) ; n = power-above(all) / 2 ;
+  bitcast:out(or(zext:int(all * w)(bitcast:int(n * w)(first-lanes(x, n))), shl(zext:int(all * w)(bitcast:int((all - n) * w)(last-lanes(x, all - n))), n * w)))
+rule bitcast(x) when loose and (vector(x) or real(x))     => bitcast:out(bitcast:int(lanes * width)(x))
+rule bitcast(x) when loose                                =>
+  n = power-above(lanes) / 2 ;
+  joined(out, bitcast:vector-of(int(width), n)(trunc:int(n * width)(x)), bitcast:vector-of(int(width), lanes - n)(trunc:int((lanes - n) * width)(lshr(x, n * width))))
 rule bitcast(x)                                           => reinterpreted(x, out)
 
 # All lanes as one: whole registers first, then the one that is left.

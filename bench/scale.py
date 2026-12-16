@@ -373,31 +373,12 @@ def coverage(out, name, bin_dir, log, env, work):
         )
         if units[p]["level"] != "0" or "___rust_no_alloc_shim_is_unstable" not in symbols:
             raise RuntimeError(f"No pre-optimization bitcode for {p}")
-    helper = work / "count-ir"
-    include = subprocess.check_output(["llvm-config", "--includedir"], env=env, text=True).strip()
-    lib = Path(env["RUSTC"]).parents[1] / "lib"
-    subprocess.run(
-        [
-            "clang++",
-            "-O2",
-            "-std=c++20",
-            f"-I{include}",
-            BENCH / "count-ir.cpp",
-            f"-L{lib}",
-            "-lLLVM",
-            f"-Wl,-rpath,{lib}",
-            "-o",
-            helper,
-        ],
-        env=env,
-        check=True,
-    )
-    raw = subprocess.check_output(
-        [helper],
-        env=env,
-        text=True,
-        input="".join(str(p.with_suffix(".no-opt.bc")) + "\n" for p in earlier),
-    )
+    replay = work / "replay"
+    subprocess.run([BENCH / "tools.sh", "replay", replay], env=env, check=True)
+    raw = ""
+    for k in range(0, len(earlier), 500):
+        files = [p.with_suffix(".no-opt.bc") for p in earlier[k : k + 500]]
+        raw += subprocess.check_output([replay, "count", *files], env=env, text=True)
     for obj, count in zip(earlier, map(int, raw.splitlines()), strict=True):
         data = units[obj]
         if count != data["ir"]:
@@ -481,11 +462,7 @@ def main():
         work = Path(tmp)
         files = prepare_app(work / "app", args.next)
         if args.phases:
-            subprocess.run(
-                ["clang", "-O2", BENCH / "compiler.c", "-o", work / "trace"],
-                check=True,
-                env=env,
-            )
+            subprocess.run([BENCH / "tools.sh", "trace", work / "trace"], env=env, check=True)
         package = "turbopack-cli" if args.next else "check-tokio"
         packages = tree(cargo, work / "app", env, package)
         (args.out / "tree.txt").write_text("\n".join(packages) + "\n")

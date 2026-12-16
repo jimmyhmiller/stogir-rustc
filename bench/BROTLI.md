@@ -168,7 +168,7 @@ decoder example produced 26 in debug and seven in each release profile.
    preserves Rust cleanup edges. On the Brotli app, Stogir emitted 142
    of 331 imported function bodies in release. The debug path emitted
    all 523.
-3. The [importer](../import.cpp) now handles fixed-size copies and
+3. The [importer](../../adapter/rustc/) now handles fixed-size copies and
    recognizes a complete, read-only copy of an immutable table into a
    private stack slot. The original code for `ReadCommandInternal`
    copied all 704 entries of `prefix::kCmdLut`, 5,632 bytes, before
@@ -184,7 +184,7 @@ decoder example produced 26 in debug and seven in each release profile.
    lets the optimizer see ordinary iterator and rotation operations
    inside the application loop without disabling panic unwinding.
 
-Debug uses Stogir's direct compiler with [DWARF](../dwarf.cpp) for source
+Debug uses Stogir's direct compiler with [DWARF](../../adapter/rustc/debug.pass) for source
 lines, scopes and variable locations. Release uses the [optimizing plan](../../backend/plans.pipeline),
 including stack promotion, simplification, memory forwarding, range facts,
 loop transforms, instruction selection and register allocation. It can

@@ -81,23 +81,60 @@ fn declare!(s: ref[held::State], g: ref[llvm::LLVMOpaqueValue]) -> void {
   };
 }
 
+# Constants that say the same are one, unless the address of each means something:
+# LLVM has one constant for equal ones, so they are found by it. What a constant is
+# joined to has an address that means something, or is the first of them, and lies at
+# as many bytes as it wants.
+const JOINED = typed[u32](4);
+fn joins?(s: ref[held::State], g: ref[llvm::LLVMOpaqueValue]) -> bool =
+  true?(llvm::LLVMIsGlobalConstant(g)) and not(llvm::nothing?(llvm::LLVMGetInitializer(g))) and not(true?(llvm::LLVMIsExternallyInitialized(g)))
+    and not(true?(llvm::LLVMIsThreadLocal(g))) and len(llvm::section-text(g)) == 0 and not(weak?(g))
+    and llvm::LLVMGetLinkage(g) != llvm::LLVMAvailableExternallyLinkage and keeping(s, g) == held::NO-WORD;
+fn nameless?(g: ref[llvm::LLVMOpaqueValue]) -> bool = walk::local?(g) and llvm::LLVMGetUnnamedAddress(g) == llvm::LLVMGlobalUnnamedAddr;
+fn alignment(s: ref[held::State], g: ref[llvm::LLVMOpaqueValue]) -> i64 =
+  max(as[i64](llvm::LLVMGetAlignment(g)), held::type-of-number(s, held::llvm-type(s, llvm::LLVMGlobalGetValueType(g))).align);
+
+fn wide-enough?(known: u32, align: u32) -> bool = known != held::NO-WORD and known >= align;
+
+fn declare-variables!(s: ref[held::State], nameless: bool) -> void {
+  bind { var g = llvm::LLVMGetFirstGlobal(s.module); } {
+    while(not(llvm::nothing?(g))) {
+      when(nameless?(g) == nameless) {
+        if(s.level == 0 or not(joins?(s, g)), declare!(s, g), bind { c = llvm::address-of(llvm::LLVMGetInitializer(g)); align = as[u32](alignment(s, g)); } {
+          # One that lies at fewer bytes is left as it is, and what comes later is joined to this.
+          if(nameless and wide-enough?(held::facts-known-get(s, walk::fact(c, walk::FACT-ALIGN)), align), do {
+            held::symbols-set!(s, llvm::address-of(g), held::facts-known-get(s, walk::fact(c, walk::FACT-SYMBOL)));
+            held::facts-known-set!(s, llvm::address-of(g), JOINED);
+          }, do {
+            declare!(s, g);
+            held::facts-known-set!(s, walk::fact(c, walk::FACT-ALIGN), align);
+            held::facts-known-set!(s, walk::fact(c, walk::FACT-SYMBOL), held::symbols-get(s, llvm::address-of(g)));
+          });
+        });
+      };
+      set g = llvm::LLVMGetNextGlobal(g);
+    };
+  };
+}
+
 # What rustc promises of a function's pointers. A reference is the only way to its
 # memory while the function runs, if anything changes that; a shared one to what has
 # no cell in it is not written through either; and a function may be known to keep
 # nothing that can be written through once it has returned.
 fn promise!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {
-  bind { var sole = typed[u64](0); var unwritten = typed[u64](0); var lets-go = typed[u64](0); var at = 0; } {
+  bind { var sole = typed[u64](0); var unwritten = typed[u64](0); var lets-go = typed[u64](0); var forgets = typed[u64](0); var at = 0; } {
     for i in range(0, as[i64](llvm::LLVMCountParams(f))) {
       bind { t = held::llvm-type(s, llvm::LLVMTypeOf(llvm::LLVMGetParam(f, as[u32](i)))); } {
         when(held::kind(s, t) == held::K-POINTER and at < 64) {
           bind { bit = typed[u64](1) << as[u64](at); } {
-            when(walk::attribute?(f, s.attributes.noalias, i + 1)) {
+            when(walk::attribute?(f, s.numbers.attributes.noalias, i + 1)) {
               set sole = sole | bit;
-              when(walk::attribute?(f, s.attributes.readonly, i + 1) or walk::attribute?(f, s.attributes.readnone, i + 1)) { set unwritten = unwritten | bit; };
+              when(walk::attribute?(f, s.numbers.attributes.readonly, i + 1) or walk::attribute?(f, s.numbers.attributes.readnone, i + 1)) { set unwritten = unwritten | bit; };
             };
-            when(walk::attribute?(f, s.attributes.captures, i + 1)) {
-              unless(keeps-provenance?(llvm::LLVMGetEnumAttributeValue(llvm::LLVMGetEnumAttributeAtIndex(f, as[u32](i + 1), s.attributes.captures)))) {
-                set lets-go = lets-go | bit;
+            when(walk::attribute?(f, s.numbers.attributes.captures, i + 1)) {
+              bind { kept = llvm::LLVMGetEnumAttributeValue(llvm::LLVMGetEnumAttributeAtIndex(f, as[u32](i + 1), s.numbers.attributes.captures)); } {
+                unless(keeps-provenance?(kept)) { set lets-go = lets-go | bit; };
+                when(kept == typed[u64](0)) { set forgets = forgets | bit; };
               };
             };
           };
@@ -105,7 +142,7 @@ fn promise!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {
         set at = at + held::words(s, t);
       };
     };
-    when((sole | lets-go) != typed[u64](0)) { to::promises(s.h, held::symbols-get(s, llvm::address-of(f)), sole, unwritten, lets-go); };
+    when((sole | lets-go) != typed[u64](0)) { to::promises(s.h, held::symbols-get(s, llvm::address-of(f)), sole, unwritten, lets-go, forgets); };
   };
 }
 # LLVM says in four bits each what a result keeps of a pointer, and what anything
@@ -153,13 +190,14 @@ fn attribute-flags(name: String) -> i64 = choose {
 };
 # `SEGMENT,section,type,attributes`, as the program says where something goes. A
 # section of initializers is that whether it says so or not.
-fn said-section(s: ref[held::State], g: ref[llvm::LLVMOpaqueValue]) -> i64 {
-  bind { text = llvm::section-text(g); } {
+fn said-section(s: ref[held::State], g: ref[llvm::LLVMOpaqueValue]) -> i64 = section-said(s, g, llvm::section-text(g));
+fn section-said(s: ref[held::State], g: ref[llvm::LLVMOpaqueValue], text: String) -> i64 {
+  do {
     bind { kind = type-flags(llvm::part-of(text, 2)); more = attribute-flags(llvm::part-of(text, 3)); name = llvm::part-of(text, 1); } {
       if(kind < 0 or more < 0 or len(name) == 0 or len(name) > 16 or len(llvm::part-of(text, 0)) > 16,
          do { held::fault!(s, "section", g); 0; },
          section(s, llvm::part-of(text, 0), name,
-                 as[u32](if(kind != 0, kind, choose { name == "__mod_init_func" => 9; name == "__mod_term_func" => 10; else => 0; }) | more | if(function?(g), 0x80000400, 0))));
+                 as[u32](if(kind != 0, kind, choose { name == "__mod_init_func" => 9; name == "__mod_term_func" => 10; else => 0; }) | more | if(not(llvm::nothing?(g)) and function?(g), 0x80000400, 0))));
     };
   };
 }
@@ -176,16 +214,16 @@ fn in-order!(all: mut[list[constants::Address]]) -> void {
 }
 fn define!(s: ref[held::State], g: ref[llvm::LLVMOpaqueValue]) -> void {
   bind { c = llvm::LLVMGetInitializer(g); } {
-    unless(llvm::nothing?(c) or keeping(s, g) == A-LIST or llvm::LLVMGetLinkage(g) == llvm::LLVMAvailableExternallyLinkage) {
-      when(true?(llvm::LLVMIsExternallyInitialized(g))) { held::fault!(s, "variable set from outside", g); };
+    unless(llvm::nothing?(c) or keeping(s, g) == A-LIST or keeping(s, g) == JOINED or llvm::LLVMGetLinkage(g) == llvm::LLVMAvailableExternallyLinkage) {
       bind {
         t = held::llvm-type(s, llvm::LLVMGlobalGetValueType(g));
-        fixed = true?(llvm::LLVMIsGlobalConstant(g));
+        # What is set before the program runs is no constant to it.
+        fixed = true?(llvm::LLVMIsGlobalConstant(g)) and not(true?(llvm::LLVMIsExternallyInitialized(g)));
         own = true?(llvm::LLVMIsThreadLocal(g));
         said = len(llvm::section-text(g)) > 0;
       } {
         # Even one of no size has an address of its own.
-        bind { size = max(1, held::type-of-number(s, t).bytes); align = max(as[i64](llvm::LLVMGetAlignment(g)), held::type-of-number(s, t).align); } {
+        bind { size = max(1, held::type-of-number(s, t).bytes); align = alignment(s, g); } {
           if(not(said) and not(own) and not(fixed) and true?(llvm::LLVMIsNull(c)),
              do { to::data(s.h, held::symbols-get(s, llvm::address-of(g)), asm::SEC-BSS, zero[ref[u8]], size, align); },
              contents!(s, g, c, size, align, fixed, own, said));
@@ -198,8 +236,7 @@ const READ-ONLY = 1;
 const WRITTEN = 3;
 const READ-ONLY-ADDRESSES = 4;
 fn contents!(s: ref[held::State], g: ref[llvm::LLVMOpaqueValue], c: ref[llvm::LLVMOpaqueValue], size: i64, align: i64, fixed: bool, own: bool, said: bool) -> void {
-  bind { var bytes = list[u8]; var addresses = list[constants::Address]; symbol = held::symbols-get(s, llvm::address-of(g)); } {
-    for _k in range(0, size) { push!(borrow(bytes), typed[u8](0)); };
+  bind { var bytes = repeat[u8](size, typed[u8](0)); var addresses = list[constants::Address]; symbol = held::symbols-get(s, llvm::address-of(g)); } {
     constants::lay!(s, c, 0, borrow(bytes), borrow(addresses));
     in-order!(borrow(addresses));
     bind {
@@ -252,20 +289,30 @@ fn describe-thread-variables!(s: ref[held::State]) -> void {
   };
 }
 
+# What Objective-C's runtime is told of the file: a version, and bits each of which
+# is said by a name of its own.
+fn tell-objective-c!(s: ref[held::State]) -> void {
+  bind { version = md::flag-number(s.context, s.module, "Objective-C Image Info Version"); } {
+    when(version >= 0) {
+      bind { var bits = typed[u64](0); } {
+        for k in range(0, len(md::OBJECTIVE-C-BITS)) {
+          bind { x = md::flag-number(s.context, s.module, md::OBJECTIVE-C-BITS[k]); } { when(x > 0) { set bits = bits | as[u64](x); }; };
+        };
+        bind { var bytes = list[u8]; both = as[u64](version) | (bits << typed[u64](32)); } {
+          for k in range(0, 8) { push!(borrow(bytes), as[u8]((both >> as[u64](8 * k)) & typed[u64](0xFF))); };
+          to::data(s.h, to::sym(s.h, new-name!(s), BINDS-LOCALLY, typed[u8](3)),
+                   section-said(s, llvm::nothing(), md::flag-text(s.context, s.module, "Objective-C Image Info Section")), element(borrow(bytes), 0), 8, 4);
+          free!(borrow(bytes));
+        };
+      };
+    };
+  };
+}
+
 # ---------------------------------------------------------------- the whole
 
 fn begin!(s: ref[held::State]) -> void {
   push!(borrow(s.types), held::type-row(held::K-VOID, 0, 0, held::VOID));
-  for k in range(0, len(llvm::UNDERSTOOD)) { push!(borrow(s.understood), llvm::attribute(llvm::UNDERSTOOD[k])); };
-  for op in range(0, ops::OPS) {
-    when(len(ops::KNOWN[op]) > 0) {
-      bind { n = as[i64](llvm::intrinsic-number(ops::KNOWN[op])); } {
-        when(n == 0) { panic("LLVM has no intrinsic {}", ops::KNOWN[op]); };
-        while(len(s.intrinsics) <= n) { push!(borrow(s.intrinsics), 0 - 1); };
-        put(borrow(s.intrinsics), n, op);
-      };
-    };
-  };
 }
 
 # Blocks with a trap within them end there.
@@ -315,7 +362,7 @@ fn import!(s: ref[held::State], d: ref[debug::Debug]) -> void {
   when(md::units(s.module) > 0) {
     set s.described = true;
     debug::begin!(d, s, any-apart?(s));
-    set s.variables = len(s.faults) == 0 and debug::full?(d, s);
+    set s.variables = len(s.faults) == 0 and d.whole;
   };
   unless(llvm::nothing?(llvm::LLVMGetFirstGlobalIFunc(s.module))) { held::fault!(s, "indirect function", llvm::LLVMGetFirstGlobalIFunc(s.module)); };
   keep-listed!(s, "llvm.compiler.used", KEPT);
@@ -331,9 +378,11 @@ fn import!(s: ref[held::State], d: ref[debug::Debug]) -> void {
       set f = llvm::LLVMGetNextFunction(f);
     };
   };
-  bind { var g = llvm::LLVMGetFirstGlobal(s.module); } { while(not(llvm::nothing?(g))) { declare!(s, g); set g = llvm::LLVMGetNextGlobal(g); }; };
+  declare-variables!(s, false);
+  declare-variables!(s, true);
   bind { var a = llvm::LLVMGetFirstGlobalAlias(s.module); } { while(not(llvm::nothing?(a))) { declare!(s, a); set a = llvm::LLVMGetNextGlobalAlias(a); }; };
   bind { var g = llvm::LLVMGetFirstGlobal(s.module); } { while(not(llvm::nothing?(g))) { define!(s, g); set g = llvm::LLVMGetNextGlobal(g); }; };
+  tell-objective-c!(s);
   bind { var f = llvm::LLVMGetFirstFunction(s.module); } {
     while(not(llvm::nothing?(f))) {
       unless(true?(llvm::LLVMIsDeclaration(f)) or llvm::LLVMGetLinkage(f) == llvm::LLVMAvailableExternallyLinkage) {

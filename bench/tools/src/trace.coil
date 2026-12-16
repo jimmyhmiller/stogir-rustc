@@ -1,0 +1,65 @@
+;;; Cargo's RUSTC_WRAPPER for the phase benchmarks. The jobserver's descriptors
+;;; stay open, and each rustc's CPU time is taken by a wait4 of its own. Writes a
+;;; line to a file of its own in SG_PHASE_DIR, where the plugin adds its phases:
+;;;   compiler|failed, process, crate, begin, end, CPU; times in nanoseconds
+(module rustc-bench.trace)
+(import "coil.cc" :as cc)
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.string" :as str :use [format])
+(import "coil.libc" :as libc)
+(import "coil.os" :as os)
+(extern fopen :cc (cc/NativeCc::C) [(ptr i8) (ptr i8)] (-> (ptr i8)))
+(extern fputs :cc (cc/NativeCc::C) [(ptr i8) (ptr i8)] (-> i32))
+(extern fclose :cc (cc/NativeCc::C) [(ptr i8)] (-> i32))
+(cimport "sys/resource.h" :use [rusage])
+(cimport "sys/wait.h" :use [wait4])
+
+(defn set? [(name (ptr i8))] (-> bool) (!= (primitive/cast u64 (libc/getenv name)) 0))
+
+(defn wall [] (-> i64)
+  (let [(mut t) (libc/Timespec :sec 0 :nsec 0)]
+    (when (!= (libc/clock_gettime (os/os-pick 1 6 1) (mut t)) 0) (panic "clock_gettime failed"))
+    (+ (* (.sec t) 1000000000) (.nsec t))))
+
+;;; In this process's place: what is no compile to be timed.
+(defn become [(argv (ptr (ptr i8)))] (-> never)
+  (libc/execvp (primitive/load argv) argv)
+  (panic "cannot run {}" (str/from-cstr (primitive/load argv))))
+
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (let [a (malloc-allocator)
+        command (primitive/index argv 1)
+        (mut name) ""
+        (mut target) false
+        (mut probe) false]
+    (when (or (< argc 2) (not (set? c"SG_PHASE_DIR")))
+      (println "trace is a RUSTC_WRAPPER, and wants SG_PHASE_DIR")
+      (os/exit 2))
+    (for k (range 2 (cast i64 argc))
+      (let [arg (str/from-cstr (primitive/load (primitive/index argv k)))]
+        (when (and (= arg "--crate-name") (< (+ k 1) (cast i64 argc)))
+          (set! name (str/from-cstr (primitive/load (primitive/index argv (+ k 1))))))
+        (when (= arg "--target") (set! target true))
+        (when (starts-with? arg "--print") (set! probe true))))
+    (when (or (= (len name) 0) (and (not target) (not (set? c"SG_TRACE_HOST"))) probe) (become command))
+    (let [path (str/to-cstr a (format a "{}/{}{}.tsv" (str/from-cstr (libc/getenv c"SG_PHASE_DIR")) (if target "" "host-") (libc/getpid)))]
+      (when (!= (libc/setenv c"SG_PHASES" path 1) 0) (panic "setenv failed"))
+      (let [begin (wall)
+            pid (os/spawn (primitive/load command) command (os/environment))
+            (mut status) (: 0 i32)
+            (mut r) (primitive/zeroed rusage)]
+        (when (= pid os/SPAWN-FAILED) (panic "cannot run {}" (str/from-cstr (primitive/load command))))
+        (while (< (wait4 (cast i32 pid) (mut status) 0 (mut r)) 0)
+          (when (!= (os/errno) 4) (panic "wait4 failed")))
+        ; Some build scripts test a compiler feature by a compile that may fail:
+        ; its time and how it ended are in the trace all the same.
+        (let [end (wall)
+              result (if (= (& status 127) 0) (& (>> status 8) 255) 1)
+              cpu (* 1000 (+ (* 1000000 (+ (.. r ru_utime tv_sec) (.. r ru_stime tv_sec)))
+                             (+ (cast i64 (.. r ru_utime tv_usec)) (cast i64 (.. r ru_stime tv_usec)))))
+              line (format a "{}\t{}\t{}\t{}\t{}\t{}\n" (if (= result 0) "compiler" "failed") pid name begin end cpu)
+              out (fopen path c"a")]
+          (when (or (= (primitive/cast u64 out) 0) (< (fputs (str/to-cstr a line) out) 0) (!= (fclose out) 0))
+            (panic "cannot write {}" (str/from-cstr path)))
+          (cast i64 result))))))

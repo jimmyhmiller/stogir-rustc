@@ -188,5 +188,5 @@ rule sshl-sat(x, n) when not vector =>
 rule [o in expect] : o(x, _)          => x as out
 rule expect-probability(x, _, _)      => x as out
 rule arithmetic-fence(x)              => x as out
-rule [o in assume, lifetime-start, lifetime-end, noalias-scope, va-end] : o(_) => nothing
+rule [o in assume, lifetime-start, noalias-scope, va-end] : o(_) => nothing
 rule [o in sideeffect, donothing] : o() => nothing

@@ -57,6 +57,10 @@ rule atomicrmw(_, x) when word-sized(x) or pair-sized(x)   => updated(node)
 rule alloca(_)                                             => room(node)
 rule getelementptr(_)                                      => indexed(node)
 rule ptrmask(p, mask)                                      => AND(p, mask)
+# What has ended may be no slot: poison, or room of a size not known.
+given ends-slot(n: node): test in rustc.memory
+rule lifetime-end(p) when ends-slot(node)                        => ENDED(p)
+rule lifetime-end(_)                                       => nothing
 rule stacksave()                                           => STACKSAVE:I64()
 rule stackrestore(p)                                       => STACKRESTORE(p)
 rule threadlocal(_)                                        => thread-address(node)

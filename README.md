@@ -45,10 +45,8 @@ SG_ONLY=1 SG_HOST=1 ./rustc/cargo-stogir build --manifest-path /path/to/Cargo.to
 SG_ONLY=1 SG_HOST=1 ./rustc/cargo-stogir build --release --manifest-path /path/to/Cargo.toml
 ```
 
-For a workspace that requests LLVM LTO explicitly, set
-`CARGO_PROFILE_RELEASE_LTO=off` on the release command to run a non-LTO
-experiment. Strict mode rejects explicit LLVM LTO. Leave package-level
-`opt-level = "s"` and `opt-level = "z"` settings in place.
+Profiles can ask for `lto = "fat"` or `"thin"`, `debug = true` at any level,
+and `opt-level = "s"` or `"z"` for a package.
 
 You can also select the [codegen backend](https://doc.rust-lang.org/unstable-book/compiler-flags/codegen-backend.html)
 for a single compiler invocation.
@@ -72,30 +70,52 @@ unchanged. Run `./rustc/build.sh` again after changing the backend.
 Rustc handles expansion, type and borrow checking, MIR optimization,
 monomorphization and ABI lowering. The nightly's LLVM builder constructs
 the IR in memory. [The backend](night/pipeline.rs) hands that original
-module to [the importer](import.cpp) before rustc's LLVM optimizer would
-run. It disables implicit local ThinLTO for native sessions. There is no
-textual IR, bitcode round trip or additional compiler process on this path.
-The object goes directly to the path rustc expects. Cargo still controls
-caching and rustc invokes the usual linker.
+module to [the importer](../adapter/rustc/) before rustc's LLVM optimizer
+would run. There is no textual IR, bitcode round trip or additional
+compiler process on this path. The object goes directly to the path rustc
+expects. Cargo still controls caching and rustc invokes the usual linker.
+
+The importer is written in Stogir's own languages. [llvm.ops](../adapter/rustc/llvm.ops)
+says what operations LLVM's IR has, with its intrinsics, and the `.translate`
+files what each is in CIR, by the types it is of. The `.pass` files walk
+functions, constants and debugging metadata, and what is written in Coil
+binds LLVM's C interface.
 
 * At levels 0 and 1 the direct backend compiles one function at a time.
-  The [DWARF writer](dwarf.cpp) uses Rust's source metadata and Stogir's
-  instruction offsets, frame layout and variable locations. It emits
-  source lines, types, lexical and inlined scopes, globals and locals.
-* At levels 2, 3, `s` and `z` the [adapter](../adapter/rustc/bridge.coil) passes a
-  whole codegen unit to Stogir's module inliner. After inlining, it follows
-  references to compile the reachable private functions. The [optimizing
+* At levels 2, 3, `s` and `z` the adapter passes a whole codegen unit to
+  Stogir's module inliner. After inlining, it follows references to compile
+  the reachable private functions. The [optimizing
   graph pipeline](../backend/plans.pipeline) handles simplification,
   promotion, memory forwarding, loop and branch transforms, instruction
-  selection and register allocation. It cannot inline across codegen units.
+  selection and register allocation.
   The importer also handles a Rust-specific case where a helper's calls
   need to unwind to the caller's cleanup. A callee with its own live
   landing pads keeps its frame. At `s`, ordinary inlining is limited to
   tiny functions. At `z`, only explicit inline requests and eligible
   single-use functions can exceed a zero instruction budget. Both use
-  the optimizing graph pipeline. Optimized builds support
-  `-Cdebuginfo=line-tables-only` and record the addresses of surviving
-  functions after inlining.
+  the optimizing graph pipeline.
+* LLVM optimizes the units of a crate apart and then, by default, together
+  by a ThinLTO of its own. Stogir makes one unit of an optimized crate, unless
+  the build is incremental or asks for a number of units, and compiles its
+  functions on several [threads](../adapter/crew.coil), as many as Cargo's
+  jobserver allows. The object is the same for any number of them.
+* With LTO, fat or thin, the crates' unoptimized bitcode is linked into one
+  module, what is not exported is made private, and Stogir compiles that. The
+  shipped `std` takes part. Crates carry that bitcode where LLVM puts its own.
+* Frame objects that are never wanted at once share their room, and one copied
+  whole into another that is wanted only after is made there to begin with
+  ([objects.pass](../backend/objects.pass)): Rust moves large values often.
+* A guaranteed tail call (`become`) always reuses the caller's frame. The
+  calling conventions `preserve-most`, `preserve-none` and `tail`, whose
+  registers only LLVM's code agrees on, are C's between functions Stogir
+  compiles. A unit that has them is an error if it also has something Stogir
+  does not compile, for LLVM's code would not agree with the other units'.
+* The [DWARF writer](../adapter/rustc/debug.pass) uses Rust's source metadata
+  and Stogir's instruction offsets, frame layout and variable locations. It
+  emits source lines, types, lexical and inlined scopes, globals and locals.
+  Above level 1 it does not say yet where variables are.
+* Inline assembly, naked functions and `global_asm!` are assembled by LLVM's
+  assembler, which rustc has with it, and placed as Stogir's own code is.
 
 The [adapter](../adapter/rustc/) emits compact unwind entries for frameless
 functions, DWARF frame records for stack frames, and exception tables for
@@ -119,15 +139,13 @@ route build scripts, procedural macros and their Rust dependencies through
 the selected backend. This uses Cargo's separate host flag configuration.
 Prebuilt libraries such as `std` stay as supplied by rustup. Native C and
 assembly build steps still use their own tools. Standalone bitcode and IR
-outputs contain rustc's original IR. This is an experimental subset of
-LLVM IR. An unsupported unit can still use the per-module LLVM optimizer
-and writer on its original IR. A declined unit does not enable ThinLTO
-for the other units. Explicit LLVM LTO, assembly output, profiling, and
-optimized debug modes beyond line tables require LLVM for the session.
-Embedded bitcode, some debug expressions, direct
-TLS references outside `llvm.threadlocal.address`, unsupported section types,
-non-Rust exception personalities, and some calling conventions, vector
-instructions, intrinsics and inline assembly also require fallback.
+outputs contain rustc's original IR. A unit that has something Stogir does
+not compile uses LLVM's optimizer and writer on its original IR. Assembly
+output, coverage, profiling, sanitizers, split debugging information and LLVM's
+plugins require LLVM for the session, which is said. `-C llvm-args` has no
+effect on Stogir's code, which is said too. `-C linker-plugin-lto` is accepted
+for an rlib, which then holds bitcode and takes part in Stogir's LTO; a linker
+that runs LTO itself needs LLVM.
 
 | Environment variable | Effect |
 | --- | --- |
@@ -186,6 +204,10 @@ python3 rustc/test/differential.py
 python3 rustc/test/launcher.py
 python3 rustc/test/simd.py --no-half
 python3 rustc/test/abi.py
+python3 rustc/test/ranges.py
+python3 rustc/test/ecosystem.py --strict
+python3 rustc/test/ecosystem.py --strict --profile release --lto fat
+python3 rustc/test/ui.py /path/to/rust/tests/ui
 python3 rustc/bench/breakdown.py --out out/breakdown.json
 python3 rustc/bench/stages.py --pairs 5 --out out/stages.json
 python3 rustc/bench/cargo.py brotli --strict --out out/brotli.json
@@ -206,8 +228,9 @@ frames, a 40 KiB stack frame, drops during panic, typed payloads, a
 resumed panic and packed values passed across the compiler boundary.
 They compare stock and strict dev and release results at levels
 0, 2 and 3. The debug test checks the objects and linked dSYM with
-`llvm-dwarfdump`, then uses LLDB to stop at a source line and inspect
-the function argument, a structure, a scalar and the caller. Separate tests compare
+`llvm-dwarfdump` at levels 0 to 3 and with both kinds of LTO, then uses LLDB
+to stop at a source line and inspect the caller and, at levels 0 and 1, the
+function argument, a structure and a scalar. Separate tests compare
 28 Brotli streams, short buffers, truncated input, 50,006 floating-point
 serialization cases, 3,077 regex cases, caller flags and Cargo cache isolation.
 The [scale regression test](test/scale.rs) compares levels 0, 1, 2, 3,
@@ -215,13 +238,15 @@ The [scale regression test](test/scale.rs) compares levels 0, 1, 2, 3,
 thread isolation and destruction, linker registrations, wide switches,
 checked arithmetic and floating-point conversions. The
 [Arm64 checks](test/arm64.rs) cover startup functions, CRC instructions,
-vector arithmetic, volatile 128-bit memory accesses, and specific inline
-assembly forms. [simd.py](test/simd.py) calls every NEON function of
+vector arithmetic and volatile 128-bit memory accesses. [Inline
+assembly](test/assembly.rs) is tried with operands of every kind, with every
+register at once, and throwing through it. [simd.py](test/simd.py) calls every NEON function of
 `std::arch` and the operations of `std::simd` on random operands, and
 [abi.py](test/abi.py) calls C functions both ways between stock code and
 Stogir's with random lists of arguments; each compares all six levels
-with stock. [neon.py](tools/neon.py) makes the table of vector instructions
-from what LLVM selects, with `--check` to see that it is up to date. The suite verifies the DWARF at all six levels and runs
+with stock. [ui.py](test/ui.py) runs rustc's own tests that run a program, from
+a checkout of its sources at the nightly's commit, and [ecosystem.py](test/ecosystem.py)
+the tests of published crates. The suite verifies the DWARF at all six levels and runs
 the full-featured Tokio example with strict host and target coverage.
 
 Benchmarks run both profiles by default. Use `--level 2` on the Cargo or

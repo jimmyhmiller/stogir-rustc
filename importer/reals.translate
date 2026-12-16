@@ -1,6 +1,8 @@
 # Reals. CIR does arithmetic on those of 32 and 64 bits. One of 16 is done as one
 # of 32, whose result, rounded again, is the right one; those of 128 are done by
-# the compiler's runtime.
+# the compiler's runtime. That has the simple functions of them too; the others are
+# C's on a `long double`, as LLVM has them, though on macOS that is a double and
+# what they give is of no use.
 
 # The runtime's routine `n` for what is given, as a C function of those types.
 given routine1(n: name, t: type, x: value): value in rustc.calls
@@ -22,8 +24,8 @@ form single-bits(x)             => BITCAST:F32(x)
 
 rule [o O in fadd FADD, fsub FSUB, fmul FMUL, fdiv FDIV, minimum FMIN, maximum FMAX] : o(x, y) when native-real(out) => O(x, y)
 rule [o in fadd, fsub, fmul, fdiv, frem, minimum, maximum, minnum, maxnum, minimumnum, maximumnum, pow] : o(x, y) when half(out) => down(o(up(x), up(y)), out)
-rule [o N in fadd "__addtf3", fsub "__subtf3", fmul "__multf3", fdiv "__divtf3", frem "fmodl",
-      minnum "fminl", maxnum "fmaxl", pow "powl"] : o(x, y) when quad(out) => routine2(N, out, x, y)
+rule [o N in fadd "__addtf3", fsub "__subtf3", fmul "__multf3", fdiv "__divtf3", frem "fmodf128",
+      minnum "fminf128", maxnum "fmaxf128", pow "powl"] : o(x, y) when quad(out) => routine2(N, out, x, y)
 rule [o S D in frem "fmodf" "fmod", pow "powf" "pow"] : o(x, y) when single(out) => routine2(S, out, x, y)
 rule [o S D in frem "fmodf" "fmod", pow "powf" "pow"] : o(x, y) when double(out) => routine2(D, out, x, y)
 rule powi(x, n) when half(out)  => down(powi(up(x), n), out)
@@ -59,14 +61,14 @@ rule sqrt(x) when native-real(out) => FSQRT(x)
 # what asks for the current one has the first.
 rule [o M in roundeven 0, rint 0, nearbyint 0, ceil 1, floor 2, ftrunc 3, round 4] : o(x) when native-real(out) => FRINT(x, M)
 rule [o in sqrt, roundeven, rint, nearbyint, ceil, floor, ftrunc, round, sin, cos, tan, exp, exp2, log, log2, log10] : o(x) when half(out) => down(o(up(x)), out)
-rule [o N in sqrt "sqrtl", roundeven "roundevenl", rint "rintl", nearbyint "nearbyintl", ceil "ceill", floor "floorl", ftrunc "truncl", round "roundl",
+rule [o N in sqrt "sqrtf128", roundeven "roundevenf128", rint "rintf128", nearbyint "rintf128", ceil "ceilf128", floor "floorf128", ftrunc "truncf128", round "roundf128",
       sin "sinl", cos "cosl", tan "tanl", exp "expl", exp2 "exp2l", log "logl", log2 "log2l", log10 "log10l"] : o(x) when quad(out) => routine1(N, out, x)
 rule [o S D in sin "sinf" "sin", cos "cosf" "cos", tan "tanf" "tan", exp "expf" "exp", exp2 "exp2f" "exp2",
       log "logf" "log", log2 "log2f" "log2", log10 "log10f" "log10"] : o(x) when single(out) => routine1(S, out, x)
 rule [o S D in sin "sinf" "sin", cos "cosf" "cos", tan "tanf" "tan", exp "expf" "exp", exp2 "exp2f" "exp2",
       log "logf" "log", log2 "log2f" "log2", log10 "log10f" "log10"] : o(x) when double(out) => routine1(D, out, x)
 rule [o in fma, fmuladd] : o(x, y, z) when native-real(out) => FMA(x, y, z)
-rule [o in fma, fmuladd] : o(x, y, z) when quad(out)        => routine3("fmal", out, x, y, z)
+rule [o in fma, fmuladd] : o(x, y, z) when quad(out)        => routine3("fmaf128", out, x, y, z)
 # A product of halves is exact as a double, and so is its sum with a third but for
 # those far apart, where the rounding is of a double's 53 bits.
 rule fmuladd(x, y, z) when half(out) => fadd(fmul(x, y), z)

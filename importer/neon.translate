@@ -76,6 +76,16 @@ rule [o U O in addhn 0 0x4, raddhn 1 0x4, subhn 0 0x6, rsubhn 1 0x6] : o(x, y) =
 rule [o U O in smull 0 0xC, umull 1 0xC, sqdmull 0 0xD, pmull 0 0xE] : o(x, y) => SIMD2(x, y, long3(U, lane-size(width(x)), O))
 rule sqdmulls-scalar(x, y)                                 => lane-taken(sqdmull:vector-of(out, 2)(splat:vector-of(x, 2)(x), splat:vector-of(x, 2)(y)), 0)
 rule pmull64(x, y)                                         => SIMD2(spread(x), spread(y), long3(0, 3, 0xE))
+# Without carries: all 128 bits for two words of 64, and as many of them as there
+# were to begin with.
+form carryless(x: value, y: value): value                  => bitcast:vector-of(int(64), 2)(pmull64:vector-of(int(8), 16)(zext:int(64)(x), zext:int(64)(y)))
+rule clmul(x, y) when vector and packed and width == 8     => SIMD2(x, y, same3(1, 0, 0x13))
+rule clmul(x, y) when small                                => trunc:out(lane-taken(carryless(x, y), 0))
+rule clmul(x, y) when scalar =>
+  low = carryless(trunc:int(64)(x), trunc:int(64)(y)) ;
+  first = lane-taken(carryless(trunc:int(64)(lshr(x, 64)), trunc:int(64)(y)), 0) ;
+  second = lane-taken(carryless(trunc:int(64)(x), trunc:int(64)(lshr(y, 64))), 0) ;
+  trim(PAIR(lane-taken(low, 0), XOR(lane-taken(low, 1), XOR(first, second))), width)
 rule [o U in saddlp 0, uaddlp 1] : o(x)                    => SIMD1(x, misc(U, lane-size(width(x)), 0x02))
 
 # ---- lanes next to each other

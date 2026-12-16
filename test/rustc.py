@@ -47,8 +47,9 @@ def execute(cmd, env, expect_failure=False):
     return p.stderr if expect_failure else p.stdout
 
 
-def check_rustc(tmp, source):
-    """One program at every level: all of it native, and saying what stock rustc's says."""
+def check_rustc(tmp, source, alone=False):
+    """One program at every level: all of it native, and saying what stock rustc's says.
+    One that stock rustc gets wrong checks itself."""
     results = {}
     for level in ("0", "1", "2", "3", "s", "z"):
         flags = [
@@ -59,13 +60,16 @@ def check_rustc(tmp, source):
             "-o",
             str(tmp / "demo"),
         ]
-        execute(flags, base)
-        expected = execute([tmp / "demo"], base)
+        if not alone:
+            execute(flags, base)
+            expected = execute([tmp / "demo"], base)
         log = tmp / (Path(source).stem + "-level-" + level)
         flags.append("-Zcodegen-backend=" + str(build / "night/libstogir.dylib"))
         env = dict(base, SG_LOG=str(log), SG_ONLY="1")
         execute(flags, env)
         rows = [line.split("\t") for line in log.read_text().splitlines()]
+        if alone:
+            expected = execute([tmp / "demo"], env)
         if (
             not rows
             or not any(r[5] == level for r in rows)
@@ -386,6 +390,8 @@ with tempfile.TemporaryDirectory(prefix="rustc-test-", dir=build) as path:
         "references": check_rustc(tmp, "test/references.rs"),
         "choices": check_rustc(tmp, "test/choices.rs"),
         "vectors": check_rustc(tmp, "test/vectors.rs"),
+        "masks": check_rustc(tmp, "test/masks.rs", alone=True),
+        "sure": check_rustc(tmp, "test/sure.rs", alone=True),
         "corners": check_rustc(tmp, "test/corners.rs"),
         "frames": check_frames(tmp),
         "scale": check_scale(tmp),

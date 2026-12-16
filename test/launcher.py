@@ -44,7 +44,8 @@ def run(name, release=True, refusal=None, **extra):
 def verify(rows, backend, level=None):
     if not rows or any(r[0] != backend for r in rows):
         raise SystemExit("backend selection or cache isolation failed")
-    if level is not None and {r[5] for r in rows} != {"0", str(level)}:
+    # The allocator's own module has no level, but when it is joined with others.
+    if level is not None and {r[5] for r in rows} - {"0"} != {str(level)} - {"0"}:
         raise SystemExit("the caller's optimization level was lost")
 
 
@@ -77,14 +78,14 @@ def check_host(folder, level):
 
 
 def check_decline(folder, level):
-    # Assembly that may unwind, with something to clean up, has no translation.
+    # The convention of Swift's calls has no translation.
     # Check the original module still reaches LLVM on a normal decline,
     # and the strict route fails before the LLVM optimizer can run.
     source = folder / "fallback.rs"
-    source.write_text("""#![feature(asm_unwind)]
-struct Clean;
-impl Drop for Clean { fn drop(&mut self) { println!("ok") } }
-fn main() { let _clean = Clean; unsafe { core::arch::asm!("nop", options(may_unwind)); } }
+    source.write_text("""#![feature(abi_swift)]
+#[inline(never)]
+extern "Swift" fn same(x: u64) -> u64 { x }
+fn main() { if same(std::hint::black_box(5)) == 5 { println!("ok") } }
 """)
     backend = Path(os.environ.get("SG_OUT", root.parent / "out/rustc")) / "night/libstogir.dylib"
     sdk = subprocess.check_output([root / "tools/sdk.sh"], text=True).strip()
@@ -111,7 +112,7 @@ fn main() { let _clean = Clean; unsafe { core::arch::asm!("nop", options(may_unw
         records = [s.split("\t") for s in log.read_text().splitlines()]
         events = [s.split("\t")[2] for s in phases.read_text().splitlines()]
         declined = [r for r in records if r[0] != "stogir"]
-        if len(declined) != 1 or "assembly that may unwind" not in declined[0][-1]:
+        if len(declined) != 1 or "swiftcc" not in declined[0][-1]:
             raise SystemExit(f"Unexpected decline: {records}")
         used = [e for e in events if e in ("pre", "post", "llvm_emit")]
         if strict:
@@ -171,10 +172,13 @@ pub unsafe fn clear(p: *mut u8, n: usize) {
         if "_memset" in subprocess.check_output([prefix / "llvm-nm", output], text=True):
             raise SystemExit(f"-O{level} calls memset from a crate with no_builtins")
     for flag in ("-Zpatchable-function-entry=8", "-Zinstrument-mcount", "-Zinstrument-xray=always",
-                 "-Zstack-protector=all", "-Zemit-stack-sizes", "-Cllvm-args=-fp-contract=off"):
+                 "-Zstack-protector=all", "-Zemit-stack-sizes"):
         p = build(3, flag)
         if not p.returncode or "Stogir declined" not in p.stderr:
             raise SystemExit(f"{flag} should have been refused\n{p.stderr}")
+    p = build(3, "-Cllvm-args=-fp-contract=off")
+    if p.returncode or "takes nothing from `-Cllvm-args`" not in p.stderr:
+        raise SystemExit(f"-Cllvm-args should have been compiled without, and said so\n{p.stderr}")
     print("flags kept to or refused", flush=True)
 
 

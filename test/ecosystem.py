@@ -5,7 +5,8 @@ failure here; one that fails with both says nothing about either. Tests that
 race, and those that others stop from running, are told apart by running each
 alone several times: what counts is an end that stock rustc never gives it.
 Sources come from Cargo's registry, as published, so some crates have only
-their unit tests.
+their unit tests, and some none: with --repository they come from where the
+package says it was published from, at that commit.
 """
 
 import argparse
@@ -26,8 +27,11 @@ parser.add_argument("--profile", choices=("release", "dev"), action="append")
 parser.add_argument("--work", type=Path, default=root.parent / "out/ecosystem")
 parser.add_argument("--limit", type=int, default=900, help="seconds for one crate's tests")
 parser.add_argument("--out", type=Path)
+parser.add_argument("--lto", choices=("fat", "thin"), help="join the crates, on both sides")
 parser.add_argument("--strict", action="store_true", help="allow no unit to go to LLVM")
+parser.add_argument("--repository", action="store_true", help="sources from the crates' repositories")
 args = parser.parse_args()
+args.work = args.work.resolve()
 base = {
     k: v
     for k, v in os.environ.items()
@@ -52,6 +56,33 @@ def sources():
     return sorted(found)
 
 
+# In a repository: where the tests are, if not where the package is, and what
+# they have to be asked for with.
+ELSEWHERE = {"serde": "test_suite", "ring": "", "zstd": "", "rkyv": "rkyv"}
+ASKED = {"tokio": ["--features=full"], "time": ["--all-features"], "image": ["--features=benchmarks"],
+         "nalgebra": ["--features=debug,compare,rand,macros"], "bstr": ["--all-features"], "ndarray": ["--features=approx,rayon"],
+         "tracing-subscriber": ["--all-features"]}
+
+
+def fetched(name, source, folder):
+    """The repository `source` was published from, in `folder` at that commit; where the tests are."""
+    told = json.loads((source / ".cargo_vcs_info.json").read_text())
+    url = tomllib.loads((source / "Cargo.toml").read_text())["package"]["repository"]
+    url = "/".join(url.split("/")[:5]).removesuffix(".git")
+    if not folder.exists():
+        half = folder.with_suffix(".part")
+        shutil.rmtree(half, ignore_errors=True)
+        half.mkdir(parents=True)
+        for step in (["init", "-q"], ["fetch", "-q", "--depth=1", url, told["git"]["sha1"]], ["checkout", "-q", "FETCH_HEAD"],
+                     ["submodule", "update", "-q", "--init", "--recursive", "--depth=1"]):
+            subprocess.run(["git", *step], cwd=half, env=base, check=True)
+        # The toolchain is this one, whatever the repository asks for.
+        for asks in ("rust-toolchain", "rust-toolchain.toml"):
+            (half / asks).unlink(missing_ok=True)
+        half.rename(folder)
+    return folder / ELSEWHERE.get(name, told.get("path_in_vcs", ""))
+
+
 def outcomes(text):
     """Every test's end, by the program it is in, and how the programs ended."""
     found, program = {}, "?"
@@ -66,9 +97,12 @@ def outcomes(text):
 
 
 def run(folder, profile, native, only=None):
+    asked = ASKED.get(re.sub(r"-[0-9].*", "", folder.relative_to(args.work / "src").parts[0]), []) if args.repository else []
     env = dict(base, CARGO_TARGET_DIR=str(args.work / ("stogir" if native else "stock")))
     env["CARGO_TERM_COLOR"] = "never"
     env["RUSTC_BOOTSTRAP"] = "1"
+    if args.lto:
+        env["CARGO_PROFILE_RELEASE_LTO"] = env["CARGO_PROFILE_DEV_LTO"] = args.lto
     log = folder / f"{profile}.units"
     log.unlink(missing_ok=True)
     cmd = ["cargo", "+" + channel]
@@ -77,7 +111,7 @@ def run(folder, profile, native, only=None):
         env["SG_LOG"] = str(log)
         if args.strict:
             env["SG_ONLY"] = "1"
-    cmd += ["test", "--tests", "--no-fail-fast", "--profile=" + {"dev": "test"}.get(profile, profile)]
+    cmd += ["test", "--tests", "--no-fail-fast", "--profile=" + {"dev": "test"}.get(profile, profile), *asked]
     if only:
         cmd += ["--", "--exact", only]
     try:
@@ -107,7 +141,9 @@ for name, version, source in sources():
     if args.crates and name not in args.crates:
         continue
     folder = args.work / "src" / f"{name}-{version}"
-    if not folder.exists():
+    if args.repository:
+        folder = fetched(name, source, folder)
+    elif not folder.exists():
         shutil.copytree(source, folder, ignore=shutil.ignore_patterns("target", ".cargo-ok"))
         with open(folder / "Cargo.toml", "a") as f:
             f.write("\n[workspace]\n" if "[workspace]" not in (folder / "Cargo.toml").read_text() else "")
@@ -118,6 +154,11 @@ for name, version, source in sources():
             results.append({"crate": name, "profile": profile, "skipped": str(ended)})
             continue
         ours, code, units = run(folder, profile, True)
+        if not ours:
+            wrong += 1
+            print(f"{name} {profile}: DIFFERS: does not build ({code})", flush=True)
+            results.append({"crate": name, "profile": profile, "tests": len(stock), "broken": str(code)})
+            continue
         differ = {}
         for t in sorted(stock.keys() | ours.keys()):
             if t.endswith(": (program)"):

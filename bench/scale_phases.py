@@ -1,4 +1,4 @@
-"""Summarize one Cargo build traced by compiler.c and the rustc plugin."""
+"""Summarize one Cargo build traced by tools/src/trace.coil and the rustc plugin."""
 
 import json
 import re

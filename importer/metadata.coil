@@ -22,12 +22,32 @@
   (let [v (operand-value c n k)] (if (llvm/nothing? v) (none) (llvm/LLVMValueAsMetadata v))))
 (defn count [(c (ptr llvm/LLVMOpaqueContext)) (n (ptr llvm/LLVMOpaqueMetadata))] (-> i64)
   (if (none? n) 0 (cast i64 (llvm/LLVMGetNumOperands (llvm/LLVMMetadataAsValue c n)))))
+;;; By which names it says the bits of what Objective-C's runtime is told.
+(const OBJECTIVE-C-BITS ["Objective-C Garbage Collection" "Objective-C GC Only" "Objective-C Is Simulated"
+                         "Objective-C Class Properties" "Objective-C Image Swift Version"])
+;;; What the module says of itself by this name: its text, or its number; "" and
+;;; -1 if it says nothing.
+(defn flag [(m (ptr llvm/LLVMOpaqueModule)) (name String)] (-> (ptr llvm/LLVMOpaqueMetadata))
+  (llvm/LLVMGetModuleFlag m (cast (ptr i8) (data (cast (slice u8) name))) (cast u64 (len name))))
+(defn flag-text [(c (ptr llvm/LLVMOpaqueContext)) (m (ptr llvm/LLVMOpaqueModule)) (name String)] (-> String)
+  (let [x (flag m name) (mut size) (: 0 u32)]
+    (if (none? x) ""
+        (let [p (llvm/LLVMGetMDString (llvm/LLVMMetadataAsValue c x) (mut size))]
+          (if (= p (cast (ptr i8) 0)) "" (cast String (slice::new (cast (ptr u8) p) (cast i64 size))))))))
+(defn flag-number [(c (ptr llvm/LLVMOpaqueContext)) (m (ptr llvm/LLVMOpaqueModule)) (name String)] (-> i64)
+  (let [x (flag m name)]
+    (if (none? x) -1 (cast i64 (llvm/LLVMConstIntGetZExtValue (llvm/LLVMGetOperand (llvm/LLVMMetadataAsValue c x) (: 0 u32)))))))
 ;;; Operand `k`'s text, which is LLVM's.
 (defn text [(c (ptr llvm/LLVMOpaqueContext)) (n (ptr llvm/LLVMOpaqueMetadata)) (k i64)] (-> String)
   (let [v (operand-value c n k) (mut size) (: 0 u32)]
     (if (llvm/nothing? v) ""
         (let [p (llvm/LLVMGetMDString v (mut size))]
           (if (= p (cast (ptr i8) 0)) "" (cast String (slice::new (cast (ptr u8) p) (cast i64 size))))))))
+
+;;; A type's name, which is LLVM's.
+(defn type-name [(t (ptr llvm/LLVMOpaqueMetadata))] (-> String)
+  (let [(mut size) (: 0 u64) p (llvm/LLVMDITypeGetName t (mut size))]
+    (if (= size (: 0 u64)) "" (cast String (slice::new (cast (ptr u8) p) (cast i64 size))))))
 
 ;;; A node as LLVM's own text, owned here; and what is said there for `field`, or
 ;;; none: up to the comma after it, outside of any text in quotes.
@@ -84,3 +104,49 @@
   (cond (or (starts-with? name "/") (= (len directory) 0)) (String::copy (malloc-allocator) (cast (slice u8) name))
         (= (byte-at directory (- (len directory) 1)) #\/) (str/format (malloc-allocator) "{}{}" directory name)
         :else (str/format (malloc-allocator) "{}/{}" directory name)))
+;;; What the C interface has no function for, but makes nodes with. Where LLVM keeps
+;;; it is learnt: of two nodes that differ in nothing else, the word that differs,
+;;; and the bits of it that do. Before a node's fields are two words of every node's
+;;; and the address of what it is in.
+(defstruct Field [(at i64) (bits u32)])
+(const FIELDS 4)
+(const LONGEST 64)
+(defn word [(n (ptr llvm/LLVMOpaqueMetadata)) (k i64)] (-> u32) (primitive/load (primitive/index (primitive/cast (ptr u32) n) k)))
+(defn between [(a (ptr llvm/LLVMOpaqueMetadata)) (b (ptr llvm/LLVMOpaqueMetadata)) (what String)] (-> Field)
+  (let [(mut at) FIELDS]
+    (while (and (< at LONGEST) (= (word a at) (word b at))) (set! at (+ at 1)))
+    (when (= at LONGEST) (panic "where LLVM keeps whether debugging metadata is {} is not known" what))
+    (Field :at at :bits (^ (word a at) (word b at)))))
+(defn field [(n (ptr llvm/LLVMOpaqueMetadata)) (f Field)] (-> i64) (cast i64 (& (word n (.at f)) (.bits f))))
+(defn has? [(n (ptr llvm/LLVMOpaqueMetadata)) (f Field)] (-> bool) (!= (field n f) 0))
+(defstruct Fields
+  [(local Field) (artificial Field)                ; of a function
+   (argument Field) (variable-artificial Field)    ; of a local variable
+   (global-local Field) (encoding Field)])         ; of a global, and of a type
+(defn unknown [] (-> Fields)
+  (let [f (Field :at 0 :bits (: 0 u32))]
+    (Fields :local f :artificial f :argument f :variable-artificial f :global-local f :encoding f)))
+(defn learn [(c (ptr llvm/LLVMOpaqueContext))] (-> Fields)
+  (let [m (llvm/LLVMModuleCreateWithNameInContext c"fields" c)
+        b (llvm/LLVMCreateDIBuilder m)
+        x c"x" one (: 1 u64) zero (: 0 u32) no (: 0 i32) yes (: 1 i32)
+        marked (cast i32 llvm/LLVMDIFlagArtificial)
+        f (llvm/LLVMDIBuilderCreateFunction b (none) x one x one (none) zero (none) no no zero no no)
+        local (llvm/LLVMDIBuilderCreateFunction b (none) x one x one (none) zero (none) yes no zero no no)
+        artificial (llvm/LLVMDIBuilderCreateFunction b (none) x one x one (none) zero (none) no no zero marked no)
+        v (llvm/LLVMDIBuilderCreateAutoVariable b f x one (none) zero (none) no no zero)
+        argument (llvm/LLVMDIBuilderCreateParameterVariable b f x one (: 0xFFFF u32) (none) zero (none) no no)
+        variable-artificial (llvm/LLVMDIBuilderCreateAutoVariable b f x one (none) zero (none) no marked zero)
+        g (llvm/LLVMDIBuilderCreateGlobalVariableExpression b (none) x one x one (none) zero (none) no (none) (none) zero)
+        global-local (llvm/LLVMDIBuilderCreateGlobalVariableExpression b (none) x one x one (none) zero (none) yes (none) (none) zero)
+        t (llvm/LLVMDIBuilderCreateBasicType b x one (: 8 u64) zero no)
+        encoded (llvm/LLVMDIBuilderCreateBasicType b x one (: 8 u64) (: 0xFF u32) no)
+        r (Fields :local (between f local "a function's of this unit")
+                  :artificial (between f artificial "a function's the compiler made")
+                  :argument (between v argument "an argument's")
+                  :variable-artificial (between v variable-artificial "a variable's the compiler made")
+                  :global-local (between (operand c g 0) (operand c global-local 0) "a variable's of this unit")
+                  :encoding (between t encoded "a number's of some kind"))]
+    (llvm/LLVMDisposeDIBuilder b)
+    (llvm/LLVMDisposeModule m)
+    r))

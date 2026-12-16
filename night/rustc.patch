@@ -42,56 +42,62 @@
 +    type ThinData = pipeline::Linked;
  
      fn thread_profiler() -> Box<dyn Any> {
-@@ -156,5 +164,5 @@
+@@ -144,4 +152,5 @@
+         modules: Vec<FatLtoInput<Self>>,
+     ) -> CompiledModule {
++        let sg_join = phases::start("import");
+         let mut module = back::lto::run_fat(
+             cgcx,
+@@ -156,5 +165,6 @@
          let dcx = DiagCtxt::new(Box::new(shared_emitter.clone()));
          let dcx = dcx.handle();
 -        back::lto::run_pass_manager(cgcx, &sess.prof, dcx, &mut module, false);
++        drop(sg_join);
 +        pipeline::finish(cgcx, &sess.prof, dcx, &mut module);
  
          back::write::codegen(cgcx, &sess.prof, shared_emitter, module, &cgcx.module_config)
-@@ -168,4 +176,5 @@
+@@ -168,4 +178,5 @@
          modules: Vec<ThinLtoInput<Self>>,
      ) -> (Vec<ThinModule<Self>>, Vec<WorkProduct>) {
 +        let _sg = phases::start("index");
          back::lto::run_thin(
              cgcx,
-@@ -205,4 +214,5 @@
+@@ -205,4 +216,5 @@
      }
      fn serialize_module(module: Self::Module, is_thin: bool) -> Self::ModuleBuffer {
 +        let _sg = phases::start("serialize");
          back::lto::ModuleBuffer::new(module.llmod(), is_thin)
      }
-@@ -211,5 +221,5 @@
+@@ -211,5 +223,5 @@
  impl LlvmCodegenBackend {
      pub fn new() -> Box<dyn CodegenBackend> {
 -        Box::new(LlvmCodegenBackend(()))
 +        Box::new(LlvmCodegenBackend(Default::default()))
      }
  }
-@@ -218,8 +228,16 @@
-     fn name(&self) -> &'static str {
-         "llvm"
-+    }
-+
+@@ -220,6 +232,14 @@
+     }
+ 
 +    // rustc schedules local ThinLTO even without -Clto at release levels.
 +    // A native Stogir session has units joined only when that is asked for.
 +    fn thin_lto_supported(&self) -> bool {
 +        *self.0.get().expect("backend not initialized")
-     }
- 
++    }
++
      fn init(&self, sess: &Session) {
 +        let _sg = phases::start("init");
          llvm_util::init(sess); // Make sure llvm is inited
 +        self.0.set(pipeline::begin(sess)).unwrap();
  
          // autodiff is based on Enzyme, a library which we might not have available, when it was
-@@ -247,4 +265,5 @@
+@@ -247,4 +267,6 @@
  
      fn provide(&self, providers: &mut Providers) {
++        pipeline::provide(providers);
 +        phases::observe(providers);
          providers.queries.global_backend_features =
              |tcx, ()| llvm_util::global_llvm_features(tcx.sess, false)
-@@ -374,5 +393,9 @@
+@@ -374,5 +396,9 @@
  
      fn codegen_crate<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
 +        let _sg = phases::start("codegen");
@@ -101,44 +107,44 @@
 +        }
  
          if tcx.sess.opts.unstable_opts.offload.iter().any(|o| matches!(o, Offload::Device(_)))
-@@ -394,5 +417,5 @@
+@@ -394,5 +420,5 @@
          }
  
 -        Box::new(rustc_codegen_ssa::base::codegen_crate(LlvmCodegenBackend(()), tcx))
 +        Box::new(rustc_codegen_ssa::base::codegen_crate(self.clone(), tcx))
      }
  
-@@ -405,4 +428,5 @@
+@@ -405,4 +431,5 @@
          crate_info: &CrateInfo,
      ) -> (CompiledModules, WorkProductMap) {
 +        let _sg = phases::start("join");
          let (compiled_modules, work_products) = ongoing_codegen
              .downcast::<rustc_codegen_ssa::back::write::OngoingCodegen<LlvmCodegenBackend>>()
-@@ -442,4 +466,5 @@
+@@ -442,4 +469,5 @@
          outputs: &OutputFilenames,
      ) {
 +        let _sg = phases::start("link");
          use rustc_codegen_ssa::back::link::link_binary;
  
-@@ -461,4 +486,5 @@
+@@ -461,4 +489,5 @@
  
  pub struct ModuleLlvm {
 +    route: pipeline::Route,
      llcx: &'static mut llvm::Context,
      llmod_raw: *const llvm::Module,
-@@ -479,4 +505,5 @@
+@@ -479,4 +508,5 @@
              let llmod_raw = context::create_module(tcx, llcx, mod_name) as *const _;
              ModuleLlvm {
 +                route: pipeline::Route::new(tcx.sess),
                  llmod_raw,
                  llcx,
-@@ -492,4 +519,5 @@
+@@ -492,4 +522,5 @@
              let llmod_raw = context::create_module(tcx, llcx, mod_name) as *const _;
              ModuleLlvm {
 +                route: pipeline::Route::new(tcx.sess),
                  llmod_raw,
                  llcx,
-@@ -512,5 +540,8 @@
+@@ -512,5 +543,8 @@
              let tm = tm_factory(dcx, TargetMachineFactoryConfig::new(cgcx, name.to_str().unwrap()));
  
 -            ModuleLlvm { llmod_raw, llcx, tm: ManuallyDrop::new(tm) }
@@ -148,7 +154,7 @@
 +            }
          }
      }
-@@ -529,2 +560,7 @@
+@@ -529,2 +563,7 @@
      }
  }
 +

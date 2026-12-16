@@ -1,7 +1,7 @@
 //! Assembly within functions: operands of every kind, in registers of every
 //! kind, named and free, shared, early and late; symbols, constants, blocks and
 //! what is written besides. Prints what each makes.
-#![feature(asm_goto_with_outputs)]
+#![feature(asm_goto_with_outputs, asm_unwind)]
 #![allow(unused_unsafe)]
 use std::arch::{aarch64::*, asm};
 use std::hint::black_box as hide;
@@ -104,7 +104,9 @@ fn named_vector(a: f64) -> f64 {
 fn memory(p: &mut [u64; 4]) -> u64 {
     p[1] = 9;
     let r;
-    unsafe { asm!("ldr {1}, [{0}, #8]", "str {1}, [{0}, #24]", "stp {1}, xzr, [{0}]", in(reg) p.as_mut_ptr(), out(reg) r) };
+    unsafe {
+        asm!("ldr {1}, [{0}, #8]", "str {1}, [{0}, #24]", "stp {1}, xzr, [{0}]", in(reg) p.as_mut_ptr(), out(reg) r)
+    };
     let _: u64 = r;
     r + p[3] + p[0]
 }
@@ -145,7 +147,9 @@ fn constants<const N: u64>(a: u64) -> u64 {
 #[inline(never)]
 fn looped(n: u64) -> u64 {
     let r;
-    unsafe { asm!("mov {1}, #0", "2:", "add {1}, {1}, {0}", "subs {0}, {0}, #1", "b.ne 2b", inout(reg) n => _, out(reg) r) };
+    unsafe {
+        asm!("mov {1}, #0", "2:", "add {1}, {1}, {0}", "subs {0}, {0}, #1", "b.ne 2b", inout(reg) n => _, out(reg) r)
+    };
     r
 }
 #[inline(never)]
@@ -196,7 +200,9 @@ fn every_register(a: u64) -> u64 {
 #[inline(always)]
 fn inlined(a: u64, b: u64) -> u64 {
     let r;
-    unsafe { asm!("eor {0}, {1}, {2}, ror #7", out(reg) r, in(reg) a, in(reg) b, options(pure, nomem, nostack, preserves_flags)) };
+    unsafe {
+        asm!("eor {0}, {1}, {2}, ror #7", out(reg) r, in(reg) a, in(reg) b, options(pure, nomem, nostack, preserves_flags))
+    };
     r
 }
 fn counter() -> u64 {
@@ -212,10 +218,119 @@ fn wide<const N: usize>(a: uint32x4_t) -> [u32; N] {
     out
 }
 
+// What assembly calls may throw: through it, to a handler here or further out.
+extern "C-unwind" fn throws(a: u64, b: u64) -> u64 {
+    if a > 5 {
+        std::panic::resume_unwind(Box::new(a + b));
+    }
+    a * 10 + b
+}
+struct Noted<'a>(&'a std::cell::Cell<u64>, u64);
+impl Drop for Noted<'_> {
+    fn drop(&mut self) {
+        self.0.set(self.0.get() * 10 + self.1);
+    }
+}
+#[inline(never)]
+fn may_throw<const N: u64>(a: u64, seen: &std::cell::Cell<u64>) -> (u64, u64) {
+    let _first = Noted(seen, 1);
+    let (r, s): (u64, u64);
+    {
+        let _second = Noted(seen, 2);
+        unsafe {
+            asm!("mov x1, #{n}", "bl {f}", "mov x9, #77", n = const N, f = sym throws, out("x9") s,
+                 inout("x0") a => r, clobber_abi("C"), options(may_unwind))
+        };
+    }
+    unsafe { asm!("bl {f}", f = sym throws, inout("x0") 1u64 => _, in("x1") r, clobber_abi("C"), options(may_unwind)) };
+    (r, s)
+}
+fn thrown(a: u64) -> (Result<(u64, u64), u64>, u64) {
+    let seen = std::cell::Cell::new(0);
+    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| may_throw::<9>(a, &seen)));
+    (r.map_err(|e| *e.downcast::<u64>().unwrap()), seen.get())
+}
+
+// Every register an output, all of them read.
+#[inline(never)]
+fn all_general(a: u64) -> [u64; 18] {
+    let (r0, r1, r2, r3, r4, r5, r6, r7, r8): (u64, u64, u64, u64, u64, u64, u64, u64, u64);
+    let (r9, r10, r11, r12, r13, r14, r15, r16, r17): (u64, u64, u64, u64, u64, u64, u64, u64, u64);
+    unsafe {
+        asm!("mov x1, #1","mov x2, #2","mov x3, #3","mov x4, #4","mov x5, #5","mov x6, #6","mov x7, #7","mov x8, #8","mov x9, #9","mov x10, #10","mov x11, #11","mov x12, #12","mov x13, #13","mov x14, #14","mov x15, #15","mov x16, #16","mov x17, #17",
+      inout("x0") a => r0, out("x1") r1, out("x2") r2, out("x3") r3, out("x4") r4, out("x5") r5, out("x6") r6, out("x7") r7, out("x8") r8, out("x9") r9, out("x10") r10, out("x11") r11, out("x12") r12, out("x13") r13, out("x14") r14, out("x15") r15, out("x16") r16, out("x17") r17)
+    };
+    [
+        r0, r1, r2, r3, r4, r5, r6, r7, r8, r9, r10, r11, r12, r13, r14, r15, r16, r17,
+    ]
+}
+#[inline(never)]
+fn all_vector() -> [f64; 32] {
+    let (v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15): (
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+    );
+    let (v16, v17, v18, v19, v20, v21, v22, v23, v24, v25, v26, v27, v28, v29, v30, v31): (
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+        f64,
+    );
+    unsafe {
+        asm!("fmov d0, #1.0","fmov d1, #2.0","fmov d2, #3.0","fmov d3, #4.0","fmov d4, #5.0","fmov d5, #6.0","fmov d6, #7.0","fmov d7, #8.0","fmov d8, #9.0","fmov d9, #10.0","fmov d10, #11.0","fmov d11, #12.0","fmov d12, #13.0","fmov d13, #14.0","fmov d14, #15.0","fmov d15, #16.0",
+      "fmov d16, #17.0","fmov d17, #18.0","fmov d18, #19.0","fmov d19, #20.0","fmov d20, #21.0","fmov d21, #22.0","fmov d22, #23.0","fmov d23, #24.0","fmov d24, #25.0","fmov d25, #26.0","fmov d26, #27.0","fmov d27, #28.0","fmov d28, #29.0","fmov d29, #30.0","fmov d30, #31.0","fmov d31, #0.5",
+      out("v0") v0,out("v1") v1,out("v2") v2,out("v3") v3,out("v4") v4,out("v5") v5,out("v6") v6,out("v7") v7,out("v8") v8,out("v9") v9,out("v10") v10,out("v11") v11,out("v12") v12,out("v13") v13,out("v14") v14,out("v15") v15,
+      out("v16") v16,out("v17") v17,out("v18") v18,out("v19") v19,out("v20") v20,out("v21") v21,out("v22") v22,out("v23") v23,out("v24") v24,out("v25") v25,out("v26") v26,out("v27") v27,out("v28") v28,out("v29") v29,out("v30") v30,out("v31") v31)
+    };
+    [
+        v0, v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17, v18, v19, v20, v21, v22, v23,
+        v24, v25, v26, v27, v28, v29, v30, v31,
+    ]
+}
+#[inline(never)]
+fn eight(a: u64, f: f64) -> ([u64; 8], f64) {
+    let (r9, r10, r11, r12, r13, r14, r15, r16): (u64, u64, u64, u64, u64, u64, u64, u64);
+    unsafe {
+        asm!("add x9, {a}, #9", "add x10, {a}, #10", "add x11, {a}, #11", "add x12, {a}, #12", "add x13, {a}, #13",
+             "add x14, {a}, #14", "add x15, {a}, #15", "add x16, {a}, #16", a = in(reg) a, out("x9") r9, out("x10") r10,
+             out("x11") r11, out("x12") r12, out("x13") r13, out("x14") r14, out("x15") r15, out("x16") r16)
+    };
+    ([r9, r10, r11, r12, r13, r14, r15, r16], f + r9 as f64)
+}
+
 fn main() {
     let h = hide::<u64>;
     println!("plain {}", plain(h(3), h(4)));
-    println!("narrow {:?}", narrow(hide(u32::MAX), hide(u16::MAX), hide(255), hide(-7)));
+    println!(
+        "narrow {:?}",
+        narrow(hide(u32::MAX), hide(u16::MAX), hide(255), hide(-7))
+    );
     println!("shared {:?}", shared(h(10), h(32)));
     println!("turned {}", turned(h(0xffff)));
     println!("named {:?}", named(h(1234567), h(89)));
@@ -248,5 +363,9 @@ fn main() {
         x = inlined(x, x.wrapping_mul(3).wrapping_add(k));
     }
     println!("inlined {x}");
+    println!("thrown {:?} {:?}", thrown(h(4)), thrown(h(6)));
+    println!("all general {:?}", all_general(h(100)));
+    println!("all vector {:?}", all_vector());
+    println!("eight {:?}", eight(h(1000), hide(0.5)));
     println!("same thread {}", counter() == counter());
 }

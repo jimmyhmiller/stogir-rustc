@@ -167,6 +167,9 @@ fn address-in(s: ref[held::State], n: ref[held::Node], lane: i64) -> u32 {
   };
 }
 
+# Whether what call `n` says the end of is a slot of the function's.
+fn ends-slot(s: ref[held::State], n: ref[held::Node]) -> bool = to::on-stack?(s.h, held::word-at(s, held::operand(s, n, 0), 0));
+
 # Room on the stack: the function's if its size is known, and a local's if not.
 fn room(s: ref[held::State], n: ref[held::Node]) -> held::Held {
   bind {

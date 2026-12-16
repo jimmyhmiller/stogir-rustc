@@ -324,20 +324,7 @@ def main():
     samples = []
     with tempfile.TemporaryDirectory(dir=build) as tmp:
         wrapper = Path(tmp) / "wrapper"
-        sdk = subprocess.check_output([root / "tools/sdk.sh"], text=True).strip()
-        subprocess.run(
-            [
-                "clang",
-                "-O2",
-                "-Wall",
-                "-Werror",
-                Path(__file__).with_name("compiler.c"),
-                "-o",
-                wrapper,
-            ],
-            env=dict(os.environ, SDKROOT=sdk),
-            check=True,
-        )
+        subprocess.run([root / "bench/tools.sh", "trace", wrapper], check=True)
         profiles = ["debug", "release"]
         arms = ["llvm", "stogir"]
         for n in range(args.pairs + 1):

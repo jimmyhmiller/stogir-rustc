@@ -3,6 +3,7 @@
 
 library
 
+use "coil.libc" as libc;
 use "coil.primitive" as p;
 use "native.cir-ops" as cop;
 use "rustc.held" as held;
@@ -10,12 +11,14 @@ use "rustc.llvm" as llvm;
 use "rustc.llvm-ops" as ops;
 
 # Where a constant pointer is to: so far past a symbol, or past zero if there is
-# none. `known` is whether it could be read at all.
-record Place { symbol: u32; offset: i64; known: bool; }
+# none. `known` is whether it could be read at all. On the way there the address of
+# another symbol may have been taken `away`, which has to be put back.
+record Place { symbol: u32; away: u32; offset: i64; known: bool; }
 
-fn place(symbol: u32, offset: i64) -> Place = make Place { symbol = symbol; offset = offset; known = true; };
-fn unknown() -> Place = make Place { symbol = held::NO-WORD; offset = 0; known = false; };
-fn past(x: Place, n: i64) -> Place = make Place { symbol = x.symbol; offset = p::iadd(x.offset, n); known = x.known; };
+fn place(symbol: u32, offset: i64) -> Place = make Place { symbol = symbol; away = held::NO-WORD; offset = offset; known = true; };
+fn unknown() -> Place = make Place { symbol = held::NO-WORD; away = held::NO-WORD; offset = 0; known = false; };
+fn past(x: Place, n: i64) -> Place = make Place { symbol = x.symbol; away = x.away; offset = p::iadd(x.offset, n); known = x.known; };
+fn settled(x: Place) -> Place = if(x.away == held::NO-WORD, x, unknown());
 
 fn blank?(c: ref[llvm::LLVMOpaqueValue]) -> bool =
   llvm::LLVMIsNull(c) != typed[i32](0) or llvm::LLVMIsUndef(c) != typed[i32](0) or llvm::LLVMIsPoison(c) != typed[i32](0);
@@ -33,17 +36,20 @@ fn symbol-of(s: ref[held::State], g: ref[llvm::LLVMOpaqueValue]) -> u32 {
   };
 }
 
-fn place-of(s: ref[held::State], c: ref[llvm::LLVMOpaqueValue]) -> Place = choose {
+fn place-of(s: ref[held::State], c: ref[llvm::LLVMOpaqueValue]) -> Place = settled(pointed(s, c));
+fn pointed(s: ref[held::State], c: ref[llvm::LLVMOpaqueValue]) -> Place = choose {
   global?(c) => place(symbol-of(s, c), 0);
   blank?(c) => place(held::NO-WORD, 0);
   computed?(c, llvm::LLVMGetElementPtr) =>
-    stepped(s, c, place-of(s, part(c, 0)), held::llvm-type(s, llvm::LLVMGetGEPSourceElementType(c)), 1);
-  computed?(c, llvm::LLVMIntToPtr) => linear(s, part(c, 0));
+    stepped(s, c, pointed(s, part(c, 0)), held::llvm-type(s, llvm::LLVMGetGEPSourceElementType(c)), 1);
+  computed?(c, llvm::LLVMIntToPtr) => added(s, part(c, 0));
   else => unknown();
 };
 # `at` moved by the indices of `c` from the `k`-th on, through type `t`.
 fn stepped(s: ref[held::State], c: ref[llvm::LLVMOpaqueValue], at: Place, t: u32, k: i64) -> Place = choose {
   not(at.known) or k >= as[i64](llvm::LLVMGetNumOperands(c)) => at;
+  # So many bytes as a word says that has addresses in it.
+  not(integer?(part(c, k))) and k == 1 and held::type-of-number(s, t).bytes == 1 => stepped(s, c, sum(at, added(s, part(c, k))), t, k + 1);
   not(integer?(part(c, k))) => unknown();
   else => let i = llvm::LLVMConstIntGetSExtValue(part(c, k)) in
     if(k == 1, stepped(s, c, past(at, i * held::type-of-number(s, t).bytes), t, k + 1),
@@ -51,26 +57,27 @@ fn stepped(s: ref[held::State], c: ref[llvm::LLVMOpaqueValue], at: Place, t: u32
 };
 # A word said with the addresses of symbols: what the linker can make, one
 # symbol and a number.
-fn linear(s: ref[held::State], c: ref[llvm::LLVMOpaqueValue]) -> Place = choose {
+fn linear(s: ref[held::State], c: ref[llvm::LLVMOpaqueValue]) -> Place = settled(added(s, c));
+fn added(s: ref[held::State], c: ref[llvm::LLVMOpaqueValue]) -> Place = choose {
   integer?(c) and held::width(s, type-of(s, c)) <= 64 => place(held::NO-WORD, llvm::LLVMConstIntGetSExtValue(c));
-  computed?(c, llvm::LLVMPtrToInt) and held::width(s, type-of(s, c)) == 64 => place-of(s, part(c, 0));
-  computed?(c, llvm::LLVMPtrToAddr) and held::width(s, type-of(s, c)) == 64 => place-of(s, part(c, 0));
-  computed?(c, llvm::LLVMAdd) => sum(linear(s, part(c, 0)), linear(s, part(c, 1)));
-  computed?(c, llvm::LLVMSub) => difference(linear(s, part(c, 0)), linear(s, part(c, 1)));
+  computed?(c, llvm::LLVMPtrToInt) and held::width(s, type-of(s, c)) == 64 => pointed(s, part(c, 0));
+  computed?(c, llvm::LLVMPtrToAddr) and held::width(s, type-of(s, c)) == 64 => pointed(s, part(c, 0));
+  # Less than all of an address is not the linker's to make.
+  (computed?(c, llvm::LLVMPtrToInt) or computed?(c, llvm::LLVMPtrToAddr)) and held::width(s, type-of(s, c)) < 64 =>
+    let at = place-of(s, part(c, 0)) in if(at.symbol == held::NO-WORD, at, unknown());
+  computed?(c, llvm::LLVMAdd) => sum(added(s, part(c, 0)), added(s, part(c, 1)));
+  computed?(c, llvm::LLVMSub) => sum(added(s, part(c, 0)), negative(added(s, part(c, 1))));
   else => unknown();
 };
-fn sum(x: Place, y: Place) -> Place = choose {
-  not(x.known) or not(y.known) => unknown();
-  y.symbol == held::NO-WORD => past(x, y.offset);
-  x.symbol == held::NO-WORD => past(y, x.offset);
-  else => unknown();
-};
-fn difference(x: Place, y: Place) -> Place = choose {
-  not(x.known) or not(y.known) => unknown();
-  y.symbol == held::NO-WORD => past(x, p::isub(0, y.offset));
-  x.symbol == y.symbol => place(held::NO-WORD, p::isub(x.offset, y.offset));
-  else => unknown();
-};
+fn negative(x: Place) -> Place = make Place { symbol = x.away; away = x.symbol; offset = p::isub(0, x.offset); known = x.known; };
+# What one adds the other may take away; what is left is one of each at most.
+fn sum(x: Place, y: Place) -> Place =
+  let adds = x.symbol != y.away, takes = x.away != y.symbol in
+  let a = if(adds, x.symbol, held::NO-WORD), b = if(takes, y.symbol, held::NO-WORD),
+      c = if(takes, x.away, held::NO-WORD), d = if(adds, y.away, held::NO-WORD) in
+  if(x.known and y.known and (a == held::NO-WORD or b == held::NO-WORD) and (c == held::NO-WORD or d == held::NO-WORD),
+     make Place { symbol = if(a == held::NO-WORD, b, a); away = if(c == held::NO-WORD, d, c); offset = p::iadd(x.offset, y.offset); known = true; },
+     unknown());
 
 # A real's bits: LLVM folds the cast, and no NaN is changed by it.
 fn real-integer(s: ref[held::State], c: ref[llvm::LLVMOpaqueValue], w: i64) -> ref[llvm::LLVMOpaqueValue] =
@@ -93,10 +100,12 @@ fn value(s: ref[held::State], c: ref[llvm::LLVMOpaqueValue]) -> held::Held = let
   held::words(s, t) == 0 => held::none();
   k == held::K-RECORD or k == held::K-ARRAY => fields(s, c, t);
   blank?(c) => held::number-value(s, t, 0);
+  k != held::K-POINTER and computed?(c, llvm::LLVMBitCast) => held::apply1(s, ops::BITCAST, t, value(s, part(c, 0)), 0);
+  k == held::K-VECTOR and llvm::LLVMGetValueKind(c) == llvm::LLVMConstantExprValueKind => missing(s, c, t);
   k == held::K-VECTOR => lanes(s, c, t);
   k == held::K-POINTER => from-place(s, c, t, place-of(s, c));
   plain?(c) => number(s, c, t);
-  k == held::K-INTEGER and held::width(s, t) == 64 => from-word(s, c, t);
+  k == held::K-INTEGER => from-word(s, c, t);
   else => missing(s, c, t);
 };
 fn missing(s: ref[held::State], c: ref[llvm::LLVMOpaqueValue], t: u32) -> held::Held { held::fault!(s, "constant", c); held::number-value(s, t, 0); }
@@ -110,6 +119,9 @@ fn from-word(s: ref[held::State], c: ref[llvm::LLVMOpaqueValue], t: u32) -> held
   at.known => from-place(s, c, t, at);
   computed?(c, llvm::LLVMAdd) => held::apply2(s, ops::ADD, t, value(s, part(c, 0)), value(s, part(c, 1)), 0);
   computed?(c, llvm::LLVMSub) => held::apply2(s, ops::SUB, t, value(s, part(c, 0)), value(s, part(c, 1)), 0);
+  computed?(c, llvm::LLVMXor) => held::apply2(s, ops::XOR, t, value(s, part(c, 0)), value(s, part(c, 1)), 0);
+  computed?(c, llvm::LLVMTrunc) => held::apply1(s, ops::TRUNC, t, value(s, part(c, 0)), 0);
+  computed?(c, llvm::LLVMPtrToInt) or computed?(c, llvm::LLVMPtrToAddr) => held::apply1(s, ops::PTRTOINT, t, value(s, part(c, 0)), 0);
   else => missing(s, c, t);
 };
 fn number(s: ref[held::State], c: ref[llvm::LLVMOpaqueValue], t: u32) -> held::Held {
@@ -177,6 +189,8 @@ fn lay!(s: ref[held::State], c: ref[llvm::LLVMOpaqueValue], at: i64, bytes: mut[
         for i in range(0, held::type-of-number(s, t).stored) {
           put(borrow(bytes), at + i, as[u8]((scalar-word(s, c, t, i / 8) >> as[u64](i % 8 * 8)) & typed[u64](0xFF)));
         };
+      k == held::K-INTEGER and held::width(s, t) < 64 and linear(s, c).known and linear(s, c).symbol == held::NO-WORD =>
+        for i in range(0, held::type-of-number(s, t).stored) { put(borrow(bytes), at + i, as[u8]((held::low-bits(as[u64](linear(s, c).offset), held::width(s, t)) >> as[u64](i * 8)) & typed[u64](0xFF))); };
       k == held::K-INTEGER and held::width(s, t) == 64 => lay-address!(s, c, linear(s, c), at, borrow(bytes), borrow(addresses));
       else => held::fault!(s, "constant in data", c);
     };
@@ -192,7 +206,7 @@ fn lay-address!(s: ref[held::State], c: ref[llvm::LLVMOpaqueValue], to: Place, a
 fn raw!(c: ref[llvm::LLVMOpaqueValue], at: i64, bytes: mut[list[u8]]) -> void {
   bind { var n = typed[u64](0); } {
     bind { from = llvm::raw-data(c, borrow(n)); } {
-      for i in range(0, as[i64](n)) { put(borrow(bytes), at + i, p::load(p::index(from, i))); };
+      when(n > typed[u64](0)) { libc::memcpy(as[ref[i8]](element(borrow(bytes), at)), as[ref[i8]](from), as[isize](n)); };
     };
   };
 }

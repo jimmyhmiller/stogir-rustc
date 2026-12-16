@@ -122,7 +122,13 @@
           (set! (.bitcode-size s) bitcode-size)
           (module/import! (mut s) (mut d))
           (if (> (len (.faults s)) 0)
-              (if (survey! path (mut s)) (declined! path m level (millis start) (get (.faults s) 0)) FAILED)
+              (cond
+                (not (survey! path (mut s))) FAILED
+                ; What calls by a convention we follow in a way of our own.
+                (and (.ours-alone s) (not (set? c"SG_ONLY")))
+                  (do (eprintln "Stogir cannot compile {}: {}\nand LLVM may not either: it calls by \"rust-cold\", \"rust-preserve-none\" or \"tail\", as which each passes arguments in its own way" path (get (.faults s) 0))
+                      FAILED)
+                :else (declined! path m level (millis start) (get (.faults s) 0)))
               (let [read (millis start)
                     n (module/compile! (mut s) (mut d))
                     ms (millis start)]

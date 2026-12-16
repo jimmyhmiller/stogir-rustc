@@ -85,6 +85,27 @@ record Attributes {
   naked: u32 = llvm::attribute("naked");
 }
 construct Attributes as attributes();
+# All of LLVM's numbers that are found by a name. They are the same for every
+# module, and are found once.
+record Numbers {
+  attributes: Attributes = attributes();
+  understood: list[u32];     # what a function may ask for (llvm::UNDERSTOOD)
+  intrinsics: list[i64];     # operations by the number of the intrinsic, -1 for others
+}
+construct Numbers as new-numbers();
+fn numbers() -> ref[Numbers] { if(llvm::shared() != typed[u64](0), as[ref[Numbers]](llvm::shared()), bind { var all = new-numbers(); } {
+  for name in llvm::UNDERSTOOD { push!(borrow(all.understood), llvm::attribute(name)); };
+  for op in range(0, ops::OPS) {
+    when(len(ops::KNOWN[op]) > 0) {
+      bind { n = as[i64](llvm::intrinsic-number(ops::KNOWN[op])); } {
+        when(n == 0) { panic("LLVM has no intrinsic {}", ops::KNOWN[op]); };
+        while(len(all.intrinsics) <= n) { push!(borrow(all.intrinsics), 0 - 1); };
+        put(borrow(all.intrinsics), n, op);
+      };
+    };
+  };
+  as[ref[Numbers]](llvm::share!(all));
+}); }
 record Section { segment: String; name: String; flags: u32; number: i64; }
 record ThreadVariable { descriptor: u32; storage: u32; }
 # Assembly that was assembled: its text and for what machine, and its code with the
@@ -122,17 +143,14 @@ record State {
   symbol-slots: list[Slot];
   symbol-gen: u32 = typed[u32](1);
   symbol-count: i64;
-  attributes: Attributes = attributes();
-  # LLVM's numbers for what a function may ask for (llvm::UNDERSTOOD).
-  understood: list[u32];
+  numbers: ref[Numbers] = numbers();
+  ours-alone: bool;      # a call is made as LLVM would not make it
   # What is known of the module's functions and variables, by address: which have
   # to be kept though nothing here refers to them (1), and for the linker too (2);
   # and of functions and blocks (`FACT-`).
   fact-slots: list[Slot];
   fact-gen: u32 = typed[u32](1);
   fact-count: i64;
-  # Operations by LLVM's number for the intrinsic.
-  intrinsics: list[i64];
   # The block being filled, and where a function's unnamed arguments are.
   block: u32;
   variadic: u32 = NO-WORD;
@@ -617,7 +635,7 @@ fn unhandled(s: ref[State], n: ref[Node]) -> Held {
 fn release!(s: mut[State]) -> void {
   free!(borrow(s.faults)); free!(borrow(s.types)); free!(borrow(s.fields)); free!(borrow(s.type-slots));
   free!(borrow(s.words)); free!(borrow(s.value-slots)); free!(borrow(s.block-slots)); free!(borrow(s.symbol-slots));
-  free!(borrow(s.understood)); free!(borrow(s.fact-slots)); free!(borrow(s.intrinsics));
+  free!(borrow(s.fact-slots));
   free!(borrow(s.sections)); free!(borrow(s.thread-variables)); free!(borrow(s.routines));
   for k in range(0, len(s.codes)) { free-code!(element(address(s, codes), k)); };
   free!(borrow(s.codes));

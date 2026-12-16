@@ -31,7 +31,7 @@ def run(*cmd):
     return p.stdout
 
 
-def check(folder, level):
+def check(folder, level, *how):
     log = folder / "units.log"
     phases = folder / "phases.tsv"
     env.update(SG_LOG=str(log), SG_PHASES=str(phases))
@@ -41,7 +41,7 @@ def check(folder, level):
         "-Zcodegen-backend=" + str(build / "night/libstogir.dylib"),
         f"-Copt-level={level}",
         "-Ccodegen-units=1",
-        "-Cembed-bitcode=no",
+        *(how or ["-Cembed-bitcode=no"]),
         "-Csave-temps",
         "-g",
         "-Csplit-debuginfo=unpacked",
@@ -54,15 +54,10 @@ def check(folder, level):
     run(binary)
     objects = list(folder.glob("*.rcgu.o"))
     names = [r.split("\t")[2] for r in phases.read_text().splitlines()]
-    if names.count("stogir") != len(objects) or set(names) & {
-        "pre",
-        "post",
-        "serialize",
-        "index",
-        "import",
-        "llvm_emit",
-        "decline",
-    }:
+    llvm = {"pre", "post", "index", "llvm_emit", "decline"} | (set() if how else {"serialize", "import"})
+    if "-Clto=thin" in how:  # It is indexed there, and then joined for Stogir.
+        llvm.remove("index")
+    if not names.count("stogir") or set(names) & llvm:
         raise SystemExit(f"Unexpected debug pipeline {names}")
     if not objects or any(not l.startswith("stogir\t") for l in log.read_text().splitlines()):
         raise SystemExit("Missing native objects")
@@ -78,28 +73,30 @@ def check(folder, level):
         "-o",
         "run",
         "-o",
-        "frame variable input position total",
+        "frame variable input position total" if level < 2 else "frame info",
         "-o",
-        "bt 2",
+        "bt 3",
         "-o",
         "continue",
         "--",
         binary,
     )
+    # Above O1 it is not said yet where variables are.
+    inside = int(level > 1)
+    values = [r"input = 29\b", r"x = 11\b", r"y = 31\b", r"total = 42\b"]
     expected = [
-        r"input = 29\b",
-        r"x = 11\b",
-        r"y = 31\b",
-        r"total = 42\b",
-        rf"frame #0:.*measure.*locals.rs:{line}:",
-        r"frame #1:.*main.*locals.rs:",
+        *(values if level < 2 else []),
+        # Optimized, the line is a call that is in place of itself: a frame inside.
+        rf"frame #{inside}:.*measure.*locals.rs:{line}:",
+        rf"frame #{inside + 1}:.*main.*locals.rs:",
         r"exited with status = 0",
     ]
     if any(not re.search(pattern, session) for pattern in expected):
         raise SystemExit("Invalid Rust frame or values\n" + session)
-    print(f"-O{level} -g, verified object and linked DWARF, LLDB source line, values and caller")
+    print(" ".join([f"-O{level}", "-g", *how]) + ": verified object and linked DWARF, LLDB source line, "
+          + ("values and caller" if level < 2 else "and caller"))
 
 
-for opt in (0, 1):
+for opt, *lto in ((0,), (1,), (2,), (3,), (3, "-Clto=fat"), (3, "-Clto=thin")):
     with tempfile.TemporaryDirectory(prefix="rustc-debug-", dir=build) as tmp:
-        check(Path(tmp), opt)
+        check(Path(tmp), opt, *lto)

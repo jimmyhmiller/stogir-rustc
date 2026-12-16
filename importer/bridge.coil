@@ -11,9 +11,10 @@
 (import "native-backend.machine-a64" :as a64)
 (import "native-backend.dump" :as dump)
 (import "native-backend.a64.target" :as isa)
+(import "native-backend.rt.graph" :as graph)
 (import "rustc.writer" :as writer)
 (import "rustc.unwind" :as unwind)
-(defstruct FunctionInfo [(text i64)])
+(defstruct FunctionInfo [(text i64) (align i64)])
 (defstruct Unit
   [(ta asm/Asm) (level i32) (work (ptr a64/Work)) (func cir/Func)
    (module (ptr a64/Module)) (functions (ArrayList FunctionInfo)) (debug bool)
@@ -66,8 +67,8 @@
   (push! (mut (field (u h) vis)) vis)
   (asm/sym-add-undef! (a h) (str/from-cstr name) binding))
 ;;; What rustc promised of a function's parameters: see a64/module-promises!.
-(defn promises [(h u64) (s u32) (sole u64) (unwritten u64) (lets-go u64)] (-> void)
-  (when (>= (.level (u h)) 2) (a64/module-promises! (.module (u h)) s sole unwritten lets-go)))
+(defn promises [(h u64) (s u32) (sole u64) (unwritten u64) (lets-go u64) (forgets u64)] (-> void)
+  (when (>= (.level (u h)) 2) (a64/module-promises! (.module (u h)) s sole unwritten lets-go forgets)))
 (defn section [(h u64) (segment (ptr i8)) (name (ptr i8)) (flags u32)] (-> i64)
   (let [id (len (.sects (a h)))]
     (push! (mut (.sects (a h)))
@@ -122,59 +123,40 @@
 (defn begin [(h u64) (s u32)] (-> void)
   (when (and (.debug (u h)) (< (.level (u h)) 2)) (clear! (mut (.track (.work (u h))))))
   (cir/reset! (f h) (.name (asm/sym-at (a h) s))))
-(defn finish-function [(h u64) (s u32) (personality u32) (never i32) (always i32) (private i32) (text i64)] (-> void)
+(defn finish-function [(h u64) (s u32) (personality u32) (never i32) (always i32) (private i32) (text i64) (align i64)] (-> void)
   (cir/finish! (f h))
   (when (!= personality (cir/none)) (set! (.personality (u h)) personality))
   (if (< (.level (u h)) 2)
-      (do (a64/compile-one-in! (f h) (a h) s (.level (u h)) (.debug (u h)) (.work (u h)) text)
+      (do (a64/compile-one-in! (f h) (a h) s (.level (u h)) (.debug (u h)) (.work (u h)) text align)
           (unwind/record! (a h) s (field (u h) eh) personality (.unwind (.out (.work (u h))))))
       ; Keep a compact, immutable body for the inliner. The builder's
       ; scratch lists can be reused immediately by the next function.
       (let [saved (box! (malloc-allocator) cir/Func (zeroed cir/Func))]
         (cir/copy-finished! saved (f h))
         (a64/module-add! (.module (u h)) saved s (!= never 0) (!= always 0) (!= private 0))
-        (push! (mut (field (u h) functions)) (FunctionInfo :text text)))))
+        (push! (mut (field (u h) functions)) (FunctionInfo :text text :align align)))))
 
-;;; Compile one wave at a time, on as many threads as rustc has for this unit
-;;; beside its others, following the actual references left after inlining.
-;;; Nonlocal or address-taken functions (including aliases and data
-;;; relocations) are roots. Emission order is always the input order.
+;;; Compile what can be named from outside, and what that comes to refer to once
+;;; calls were replaced, on as many threads as rustc has for this unit beside its
+;;; others. Emission order is always the input order.
 (defn finish-module [(h u64)] (-> i64)
   (if (< (.level (u h)) 2) 0
       (let [m (.module (u h))
-            n (len (.functions m))
-            (mut live) (ArrayList::new [bool] (malloc-allocator))
-            (mut wave) (ArrayList::new [u32] (malloc-allocator))
-            (mut refs) (ArrayList::new [u32] (malloc-allocator))
+            (mut roots) (ArrayList::new [u32] (malloc-allocator))
             (mut count) 0]
         (a64/module-count! m)
-        (for _ (range 0 n) (push! (mut live) false))
-        (for s (.order m)
-          (unless (get (.private m) (cast i64 s))
-            (set! (mut live) (cast i64 s) true)
-            (push! (mut wave) s)))
-        (while (> (len wave) 0)
-          (a64/compile-wave! m (a h) (.level (u h)) 1 (slice wave))
-          (set! count (+ count (len wave)))
-          (clear! (mut refs))
-          (for s wave (a64/references! m s (mut refs)))
-          (clear! (mut wave))
-          (for s refs
-            (let [i (cast i64 s)]
-              (when (and (< i n) (not (get live i)) (>= (get (.position m) i) 0))
-                (set! (mut live) i true)
-                (push! (mut wave) s)))))
+        (for s (.order m) (unless (get (.private m) (cast i64 s)) (push! (mut roots) s)))
+        (a64/compile-reached! m (a h) (.level (u h)) 1 (slice roots))
         (for s (.order m)
           (let [i (cast i64 s)]
-            (when (get live i)
+            (when (a64/reached? m i)
               (let [body (elem (mut (.compiled m)) i)
                     info (get (.functions (u h)) (get (.position m) i))]
-                (a64/place-code-in! (a h) s body (.text info))
+                (set! count (+ count 1))
+                (a64/place-code-in! (a h) s body (.text info) (.align info))
                 ; A handler can come with a function put in place of a call.
                 (unwind/record! (a h) s (field (u h) eh) (.personality (u h)) (.unwind body))))))
-        (free! (mut live))
-        (free! (mut wave))
-        (free! (mut refs))
+        (free! (mut roots))
         count)))
 (defn object [(h u64)] (-> i64)
   (buf/buf-free! (field (u h) out))
@@ -216,7 +198,7 @@
     (for i (range 0 n) (push! (mut vs) (p/load (p/index vals i))) (push! (mut fs) (p/load (p/index flags i))))
     (for i (range 0 nr) (push! (mut rs) (p/load (p/index types i))))
     (let [v (cir/call! (f h) target callee (p/cast (ptr (ArrayList u32)) (mut vs)) (p/cast (ptr (ArrayList u32)) (mut fs))
-                          (p/cast (ptr (ArrayList u8)) (mut rs)) false)]
+                          (p/cast (ptr (ArrayList u8)) (mut rs)) (!= (& action graph/CALL-LAST) 0))]
       (set! (.imm2 (cir/val (f h) v)) action)
       (free! (mut vs)) (free! (mut fs)) (free! (mut rs)) v)))
 
@@ -243,6 +225,8 @@
         (cir/shim-result! (f h) call (cast i64 (p/load (p/index types i))) (p/load (p/index from i))))
       (free! (mut vs)) (free! (mut regs)) (free! (mut text))
       call)))
+;;; An exception can come out of it.
+(defn assembly-throws [(h u64) (call u32)] (-> void) (cir/shim-throws! (f h) call))
 ;;; The word `at` bytes into that code names `symbol`, by the assembler's `kind`.
 (defn assembly-fix [(h u64) (call u32) (at u32) (kind u32) (symbol u32)] (-> void)
   (cir/shim-fix! (f h) call at kind symbol))

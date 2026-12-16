@@ -15,12 +15,20 @@ use rustc_data_structures::jobserver;
 use rustc_data_structures::profiling::SelfProfilerRef;
 use rustc_errors::DiagCtxtHandle;
 use rustc_fs_util::path_to_c_string;
-use rustc_session::Session;
+use rustc_hir::attrs::Linkage;
+use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
+use rustc_middle::mono::{
+    CodegenUnit, MonoItem, MonoItemData, MonoItemPartitions, Visibility,
+};
+use rustc_middle::ty::TyCtxt;
+use rustc_middle::util::Providers;
+use rustc_session::{CodegenUnits, Session};
 use rustc_session::config::{CrateType, Lto, LtoCli, OptLevel, OutputType};
+use rustc_target::spec::SymbolVisibility;
 use std::ffi::{CStr, CString, c_char};
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 // Why LLVM has the whole of this session, if it does. A module read again
 // from bitcode belongs to no session rustc would let it ask.
@@ -31,6 +39,9 @@ static OWNER: RwLock<Option<&'static CStr>> = RwLock::new(None);
 pub(crate) fn begin(sess: &Session) -> bool {
     let reason = llvm_reason(sess);
     *OWNER.write().unwrap() = reason;
+    if reason.is_none() && !sess.opts.cg.llvm_args.is_empty() {
+        sess.dcx().warn("Stogir compiles this crate, and takes nothing from `-Cllvm-args`");
+    }
     reason.is_some() || sess.opts.cg.lto == LtoCli::Thin
 }
 
@@ -48,13 +59,13 @@ pub(crate) fn llvm_reason(sess: &Session) -> Option<&'static CStr> {
     if std::env::var_os("SG_FORCE_LLVM").is_some() {
         Some(c"forced LLVM")
     } else if cg.linker_plugin_lto.enabled()
-        && !matches!(opts.crate_types[..], [CrateType::Rlib])
+        && !matches!(opts.crate_types[..], [CrateType::Rlib] | [])
     {
         // Cargo asks this of the libraries that LTO will read: their bitcode
-        // and no object. Anything else is for an LLVM in the linker.
+        // and no object. Anything else is for an LLVM in the linker. A crate
+        // that says in its source what it is, `provide` asks.
         Some(c"LTO by the linker")
-    } else if unstable.thinlto == Some(true)
-        || sess.target.requires_lto
+    } else if sess.target.requires_lto
         || opts.output_types.contains_key(&OutputType::ThinLinkBitcode)
     {
         Some(c"explicit LLVM LTO")
@@ -73,13 +84,94 @@ pub(crate) fn llvm_reason(sess: &Session) -> Option<&'static CStr> {
         || !unstable.autodiff.is_empty()
         || !unstable.offload.is_empty()
         || unstable.lint_llvm_ir
-        || !cg.llvm_args.is_empty()
         || unstable.emit_stack_sizes
     {
         Some(c"explicit LLVM passes or extensions")
     } else {
         None
     }
+}
+
+/// A crate whose units LLVM would optimize apart and then together, by thin
+/// LTO, is one unit for Stogir: that is optimized as a whole, and by several
+/// threads. How many units there are is rustc's to say if it was asked for a
+/// number, if it keeps them for the next time, and where nothing is optimized.
+pub(crate) fn provide(providers: &mut Providers) {
+    static DIVIDE: OnceLock<for<'tcx> fn(TyCtxt<'tcx>, ()) -> MonoItemPartitions<'tcx>> =
+        OnceLock::new();
+    DIVIDE.get_or_init(|| providers.queries.collect_and_partition_mono_items);
+    providers.queries.collect_and_partition_mono_items = |tcx, key| {
+        let parts = DIVIDE.get().unwrap()(tcx, key);
+        let sess = tcx.sess;
+        if native()
+            && sess.opts.cg.linker_plugin_lto.enabled()
+            && !matches!(tcx.crate_types()[..], [CrateType::Rlib])
+        {
+            sess.dcx().fatal(
+                "LTO by the linker is left to LLVM, which Stogir learns of only if \
+                 `--crate-type` is on the command line",
+            );
+        }
+        if parts.codegen_units.len() < 2
+            || !native()
+            || sess.opts.optimize == OptLevel::No
+            || sess.opts.incremental.is_some()
+            || !matches!(sess.codegen_units(), CodegenUnits::Default(_))
+        {
+            return parts;
+        }
+        MonoItemPartitions { codegen_units: one_unit(tcx, parts.codegen_units), ..parts }
+    };
+}
+
+fn one_unit<'tcx>(tcx: TyCtxt<'tcx>, units: &[CodegenUnit<'tcx>]) -> &'tcx [CodegenUnit<'tcx>] {
+    let first = &units[0];
+    let mut one = CodegenUnit::new(first.name());
+    one.set_symbol_name(first.symbol_name());
+    for unit in units {
+        for (&item, &data) in unit.items() {
+            let mut data = data;
+            if !tcx.sess.link_dead_code() && only_for_units(tcx, item, data) {
+                data.linkage = Linkage::Internal;
+                data.visibility = Visibility::Default;
+            }
+            one.items_mut().insert(item, data);
+        }
+    }
+    one.compute_size_estimate();
+    one.make_primary();
+    tcx.arena.alloc_from_iter([one])
+}
+
+// Whether what is hidden from other libraries is seen in its crate only for
+// the sake of the other units: rustc's `can_be_internalized`, which it does
+// not keep.
+fn only_for_units<'tcx>(tcx: TyCtxt<'tcx>, item: MonoItem<'tcx>, data: MonoItemData) -> bool {
+    use CodegenFnAttrFlags as Flags;
+    let outside = Flags::RUSTC_STD_INTERNAL_SYMBOL
+        | Flags::EXTERNALLY_IMPLEMENTABLE_ITEM
+        | Flags::OFFLOAD_KERNEL
+        | Flags::NAKED;
+    // With this default what other crates use is hidden as well.
+    if data.linkage != Linkage::External
+        || data.visibility != Visibility::Hidden
+        || tcx.sess.default_visibility() == SymbolVisibility::Hidden
+    {
+        return false;
+    }
+    let def_id = match item {
+        MonoItem::Fn(instance) => {
+            if tcx.codegen_instance_attrs(instance.def).flags.intersects(outside) {
+                return false;
+            }
+            instance.def_id()
+        }
+        MonoItem::Static(def_id) => def_id,
+        MonoItem::GlobalAsm(_) => return false,
+    };
+    !tcx.is_entrypoint(def_id)
+        && !(tcx.def_kind(def_id).has_codegen_attrs()
+            && tcx.codegen_fn_attrs(def_id).flags.intersects(outside))
 }
 
 pub(crate) fn require_llvm(dcx: DiagCtxtHandle<'_>, reason: &CStr) {

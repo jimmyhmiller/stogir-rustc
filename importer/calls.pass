@@ -15,6 +15,8 @@ use "rustc.llvm" as llvm;
 # (cir/cir.ops): it cannot throw; it throws on from a cleanup.
 const QUIET = 8;
 const RESUMES = 16;
+# It has to be the last thing the function does, its frame gone.
+const LAST = 64;
 
 const SIGNED = 0x8000;
 const RECORD-RESULT = 0x100;

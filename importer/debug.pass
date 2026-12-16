@@ -41,6 +41,8 @@ record Debug {
   h: u64 = s.h;
   context: ref[llvm::LLVMOpaqueContext] = s.context;
   unit: ref[LLVMOpaqueMetadata] = md::none();
+  whole: bool;           # types and variables, and not only where lines are
+  fields: md::Fields = md::unknown();
   tree: dw::Tree = dw::tree() drop dw::free-tree!;
   lines: dw::Lines = dw::lines() drop dw::free-lines!;
   ranges: dw::Section = dw::section() drop dw::free-section!;
@@ -103,6 +105,7 @@ const SCOPE = 1;            # which operand of a node is what
 const NAME = 2;
 const LINKAGE-NAME = 3;
 const FUNCTION-TYPE = 4;
+const FUNCTION-UNIT = 5;
 const FUNCTION-TEMPLATES = 9;
 const BASE = 5;
 const ELEMENTS = 6;
@@ -176,7 +179,7 @@ fn forward?(t: ref[LLVMOpaqueMetadata]) -> bool = flagged?(t, llvm::LLVMDIFlagFw
 fn flagged?(t: ref[LLVMOpaqueMetadata], flag: i32) -> bool = (as[i64](llvm::LLVMDITypeGetFlags(t)) & as[i64](flag)) != 0;
 entry type-itself(d: ref[Debug], of: u32, t: ref[LLVMOpaqueMetadata], kind: u32) under of : (tag(t)) {
   then know!(d, t, self);
-  name = text(text(d, t, NAME));
+  name = text(md::type-name(t));
   decl-file = some(file(d, llvm::LLVMDIScopeGetFile(t)));
   decl-line = some(as[i64](llvm::LLVMDITypeGetLine(t)));
   declaration = flag() when forward?(t);
@@ -190,9 +193,7 @@ entry type-itself(d: ref[Debug], of: u32, t: ref[LLVMOpaqueMetadata], kind: u32)
     else => do { };
   };
 }
-fn encoding(d: ref[Debug], t: ref[LLVMOpaqueMetadata]) -> i64 {
-  bind { all = md::printed(d.context, t); } { bind { r = operation-named(md::said(all, "encoding")); } { md::forget(all); r; }; };
-}
+fn encoding(d: ref[Debug], t: ref[LLVMOpaqueMetadata]) -> i64 = md::field(t, d.fields.encoding);
 
 fn composite!(d: ref[Debug], e: u32, t: ref[LLVMOpaqueMetadata]) -> void {
   unless(md::none?(operand(d, t, DISCRIMINANT))) { dw::refers!(address(d, tree), e, dw::AT-discr, member(d, e, operand(d, t, DISCRIMINANT))); };
@@ -249,25 +250,38 @@ entry template(d: ref[Debug], of: u32, x: ref[LLVMOpaqueMetadata]) under of : (t
 
 # ---------------------------------------------------------------- functions
 
+# Of one in a unit with lines only its name is said, as LLVM does: not what it is
+# in, or where it is from.
+fn full?(d: ref[Debug], f: ref[LLVMOpaqueMetadata]) -> bool =
+  d.whole and let unit = operand(d, f, FUNCTION-UNIT) in md::none?(unit) or known-get(d, full-key(unit)) != dw::NONE;
+fn full-key(u: ref[LLVMOpaqueMetadata]) -> u64 = md::address-of(u) | typed[u64](2);
+
+fn flags!(d: ref[Debug], e: u32, f: ref[LLVMOpaqueMetadata]) -> void {
+  unless(md::has?(f, d.fields.local)) { dw::flag!(address(d, tree), e, dw::AT-external); };
+  when(md::has?(f, d.fields.artificial)) { dw::flag!(address(d, tree), e, dw::AT-artificial); };
+}
+
 # `shared` is what is said once of one that is put in place of calls to it.
 const INLINED = 1;
-entry subprogram(d: ref[Debug], of: u32, f: ref[LLVMOpaqueMetadata], shared: bool) under of : subprogram {
+entry subprogram(d: ref[Debug], of: u32, f: ref[LLVMOpaqueMetadata], full: bool, shared: bool) under of : subprogram {
   inline = number(INLINED) when shared;
   then when(shared) { know!(d, f, self); };
   name = text(text(d, f, NAME));
-  linkage-name = text(text(d, f, LINKAGE-NAME));
-  decl-file = some(file(d, llvm::LLVMDIScopeGetFile(f)));
-  decl-line = some(as[i64](llvm::LLVMDISubprogramGetLine(f)));
-  then bind { all = md::printed(d.context, f); } {
-    unless(contains?(md::said(all, "spFlags"), "DISPFlagLocalToUnit")) { dw::flag!(address(d, tree), self, dw::AT-external); };
-    when(contains?(md::said(all, "flags"), "DIFlagArtificial")) { dw::flag!(address(d, tree), self, dw::AT-artificial); };
-    md::forget(all);
-  };
-  type = refers(type(d, part(d, operand(d, f, FUNCTION-TYPE), RESULTS, 0)))
-    when not(md::none?(operand(d, f, FUNCTION-TYPE))) and parts(d, operand(d, f, FUNCTION-TYPE), RESULTS) > 0;
-  each k in range(0, if(md::count(d.context, f) > FUNCTION-TEMPLATES, parts(d, f, FUNCTION-TEMPLATES), 0)) : template(d, self, part(d, f, FUNCTION-TEMPLATES, k));
+  linkage-name = text(text(d, f, LINKAGE-NAME)) when full;
+  decl-file = some(file(d, llvm::LLVMDIScopeGetFile(f))) when full;
+  decl-line = some(as[i64](llvm::LLVMDISubprogramGetLine(f))) when full;
+  then when(full) { flags!(d, self, f); };
+  type = refers(result(d, operand(d, f, FUNCTION-TYPE))) when full;
+  each k in range(0, if(full and md::count(d.context, f) > FUNCTION-TEMPLATES, parts(d, f, FUNCTION-TEMPLATES), 0)) : template(d, self, part(d, f, FUNCTION-TEMPLATES, k));
 }
-fn shared(d: ref[Debug], f: ref[LLVMOpaqueMetadata]) -> u32 = if(entry-of(d, f) != dw::NONE, entry-of(d, f), subprogram(d, space(d, operand(d, f, SCOPE)), f, true));
+# What a function of type `t` gives back, if that is known and anything.
+fn result(d: ref[Debug], t: ref[LLVMOpaqueMetadata]) -> u32 { if(md::none?(t), dw::NONE, bind { all = operand(d, t, RESULTS); } {
+  if(md::count(d.context, all) > 0, type(d, operand(d, all, 0)), dw::NONE);
+}); }
+fn shared(d: ref[Debug], f: ref[LLVMOpaqueMetadata]) -> u32 = if(entry-of(d, f) != dw::NONE, entry-of(d, f), described(d, f, true));
+fn described(d: ref[Debug], f: ref[LLVMOpaqueMetadata], shared: bool) -> u32 { bind { full = full?(d, f); } {
+  subprogram(d, if(full, space(d, operand(d, f, SCOPE)), dw::UNIT), f, full, shared);
+}; }
 
 # ---------------------------------------------------------------- places
 
@@ -400,14 +414,6 @@ fn operation-named(x: String) -> i64 = choose {
   x == "DW_OP_not" => dw::OP-not;
   x == "DW_OP_stack_value" => dw::OP-stack-value;
   x == "DW_OP_LLVM_fragment" => FRAGMENT;
-  x == "DW_ATE_address" => 1;
-  x == "DW_ATE_boolean" => 2;
-  x == "DW_ATE_float" => 4;
-  x == "DW_ATE_signed" => 5;
-  x == "DW_ATE_signed_char" => 6;
-  x == "DW_ATE_unsigned" => 7;
-  x == "DW_ATE_unsigned_char" => 8;
-  x == "DW_ATE_UTF" => 16;
   else => 0;
 };
 fn finding(d: ref[Debug], s: ref[held::State], x: ref[LLVMOpaqueMetadata]) -> i64 {
@@ -663,11 +669,8 @@ fn locals!(d: ref[Debug], symbol: u32, at: i64, size: i64) -> void {
         bind { b = here-get(d, v.block); } {
           # A scope without code has nothing to show.
           unless(b == dw::NONE) {
-            bind { all = md::printed(d.context, v.node); } {
-              bind { e = local(d, d.blocks[as[i64](b)].entry, v.node, len(md::said(all, "arg")) > 0, contains?(md::said(all, "flags"), "DIFlagArtificial")); } {
-                md::forget(all);
-                locate!(d, e, v, make Moves { rows = rows; count = n / 3; }, at, size);
-              };
+            bind { e = local(d, d.blocks[as[i64](b)].entry, v.node, md::has?(v.node, d.fields.argument), md::has?(v.node, d.fields.variable-artificial)); } {
+              locate!(d, e, v, make Moves { rows = rows; count = n / 3; }, at, size);
             };
           };
         };
@@ -687,7 +690,7 @@ fn function!(d: ref[Debug], f: ref[LLVMOpaqueMetadata], symbol: u32, with-locals
     unless(md::none?(f)) {
       unless(with-locals) { here-reset!(d); };
       clear!(borrow(d.blocks)); clear!(borrow(d.spans));
-      bind { e = subprogram(d, space(d, operand(d, f, SCOPE)), f, false); } {
+      bind { e = described(d, f, false); } {
         covers!(d, e, symbol, at, at + size);
         bind { var frame = dw::section(); } {
           dw::byte!(borrow(frame), dw::OP-reg0 + FRAME-REGISTER);
@@ -748,7 +751,11 @@ entry compile-unit(d: ref[Debug], u: ref[LLVMOpaqueMetadata], f: ref[LLVMOpaqueM
 # units, and here one that speaks for all: every path in it is whole.
 fn begin!(d: ref[Debug], s: ref[held::State], apart: bool) -> void {
   set d.apart = apart;
+  set d.fields = md::learn(s.context);
   set d.unit = md::unit(s.module, 0);
+  for k in range(0, md::units(s.module)) {
+    when(says-all?(d, md::unit(s.module, k))) { set d.whole = true; known-set!(d, full-key(md::unit(s.module, k)), typed[u32](0)); };
+  };
   to::enable-debug(s.h);
   compile-unit(d, d.unit, llvm::LLVMDIScopeGetFile(d.unit));
   for k in range(0, md::units(s.module)) { types-of!(d, md::unit(s.module, k)); };
@@ -757,7 +764,6 @@ fn types-of!(d: ref[Debug], u: ref[LLVMOpaqueMetadata]) -> void {
   for k in range(0, parts(d, u, UNIT-TYPES)) { type(d, part(d, u, UNIT-TYPES, k)); };
   for k in range(0, parts(d, u, UNIT-KEPT)) { when(type?(part(d, u, UNIT-KEPT, k))) { type(d, part(d, u, UNIT-KEPT, k)); }; };
 }
-fn full?(d: ref[Debug], s: ref[held::State]) -> bool = any k in range(0, md::units(s.module)): says-all?(d, md::unit(s.module, k));
 fn says-all?(d: ref[Debug], u: ref[LLVMOpaqueMetadata]) -> bool {
   bind { all = md::printed(d.context, u); } { bind { r = md::said(all, "emissionKind") == "FullDebug"; } { md::forget(all); r; }; };
 }
@@ -767,10 +773,7 @@ entry global(d: ref[Debug], of: u32, v: ref[LLVMOpaqueMetadata], how: ref[dw::Se
   linkage-name = text(text(d, v, GLOBAL-LINKAGE-NAME));
   decl-file = some(file(d, llvm::LLVMDIVariableGetFile(v)));
   decl-line = some(as[i64](llvm::LLVMDIVariableGetLine(v)));
-  then bind { all = md::printed(d.context, v); } {
-    unless(md::said(all, "isLocal") == "true") { dw::flag!(address(d, tree), self, dw::AT-external); };
-    md::forget(all);
-  };
+  external = flag() when not(md::has?(v, d.fields.global-local));
   type = refers(type(d, operand(d, v, VARIABLE-TYPE)));
   location = expression(how, symbol);
 }

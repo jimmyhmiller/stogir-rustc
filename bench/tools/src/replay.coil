@@ -1,0 +1,165 @@
+;;; Saved, unoptimized rustc bitcode compiled by Stogir or by rustc's LLVM, one
+;;; module at a time: what generating the code takes, in instructions retired
+;;; and CPU time, and nothing else.
+;;;   replay LEVEL sg|llvm OUT-DIR|- FILES…    objects go to OUT-DIR, as FILE.o
+;;;   replay count FILES…                      how many LLVM instructions each has
+;;; REPLAY_EACH in the environment asks for a line for each module.
+(module rustc-bench.replay)
+(import "coil.primitive" :as primitive)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.string" :as str :use [format])
+(import "coil.cc" :as cc)
+(import "coil.libc" :as libc)
+(import "coil.os" :as os)
+(import "rustc.llvm" :as llvm)
+(import "rustc.module" :as module-pass)
+(import "rustc.held" :as held)
+(import "rustc.debug" :as debug)
+(import "rustc.bridge" :as to)
+(cimport "llvm-c/Core.h" :use [LLVMGetFirstFunction LLVMGetNextFunction LLVMGetFirstBasicBlock LLVMGetNextBasicBlock
+                               LLVMGetFirstInstruction LLVMGetNextInstruction LLVMGetTarget LLVMContextDispose
+                               LLVMDisposeModule LLVMDisposeMemoryBuffer LLVMGetBufferStart LLVMGetBufferSize])
+(cimport "llvm-c/TargetMachine.h" :use [LLVMGetTargetFromTriple LLVMCreateTargetMachine LLVMDisposeTargetMachine
+                                        LLVMTargetMachineEmitToMemoryBuffer])
+(cimport "llvm-c/Transforms/PassBuilder.h" :use [LLVMRunPasses LLVMCreatePassBuilderOptions LLVMDisposePassBuilderOptions
+                                                 LLVMPassBuilderOptionsSetLoopVectorization
+                                                 LLVMPassBuilderOptionsSetSLPVectorization
+                                                 LLVMPassBuilderOptionsSetMergeFunctions])
+(cimport "llvm-c/Error.h" :use [LLVMGetErrorMessage])
+(cimport "libproc.h" :use [proc_pid_rusage])
+(cimport "sys/resource.h" :use [rusage_info_v4])
+(extern LLVMInitializeAArch64TargetInfo :cc (cc/NativeCc::C) [] (-> void))
+(extern LLVMInitializeAArch64Target :cc (cc/NativeCc::C) [] (-> void))
+(extern LLVMInitializeAArch64TargetMC :cc (cc/NativeCc::C) [] (-> void))
+(extern LLVMInitializeAArch64AsmPrinter :cc (cc/NativeCc::C) [] (-> void))
+(extern LLVMInitializeAArch64AsmParser :cc (cc/NativeCc::C) [] (-> void))
+
+;;; What this process has taken so far.
+(defstruct Spent [(instructions u64) (nanoseconds u64)])
+(defn spent [] (-> Spent)
+  (let [(mut r) (primitive/zeroed rusage_info_v4)]
+    (when (!= (proc_pid_rusage (libc/getpid) 4 (primitive/cast (ptr (ptr i8)) (mut r))) 0) (panic "proc_pid_rusage failed"))
+    (Spent :instructions (.ri_instructions r) :nanoseconds (ticks (+ (.ri_user_time r) (.ri_system_time r))))))
+;;; Its times are in the clock's ticks, 24 to the microsecond on Apple silicon.
+(defn ticks [(t u64)] (-> u64) (/ (* t 125) 3))
+
+(defstruct Made [(code (ptr u8)) (size i64) (fault String)])
+(defn no-code [(fault String)] (-> Made) (Made :code (primitive/cast (ptr u8) 0) :size 0 :fault fault))
+
+;;; LLVM's own pipeline for the level, and its object writer.
+(defn by-llvm [(m (ptr llvm/LLVMOpaqueModule)) (level String)] (-> Made)
+  (let [a (malloc-allocator)
+        triple (LLVMGetTarget m)
+        (mut target) (primitive/zeroed (ptr LLVMTarget))
+        (mut reason) (primitive/cast (ptr i8) 0)
+        n (cond (= level "0") 0 (= level "1") 1 (= level "3") 3 :else 2)]
+    (when (!= (LLVMGetTargetFromTriple triple (mut target) (mut reason)) 0) (panic "{}" (str/from-cstr reason)))
+    (let [machine (LLVMCreateTargetMachine target triple c"apple-m1" c"" (cast i32 n) 2 0)
+          opts (LLVMCreatePassBuilderOptions)
+          (mut made) (primitive/cast (ptr LLVMOpaqueMemoryBuffer) 0)]
+      (LLVMPassBuilderOptionsSetLoopVectorization opts (if (>= n 2) 1 0))
+      (LLVMPassBuilderOptionsSetSLPVectorization opts (if (>= n 2) 1 0))
+      (LLVMPassBuilderOptionsSetMergeFunctions opts 1)
+      (let [e (LLVMRunPasses m (str/to-cstr a (format a "default<O{}>" level)) machine opts)]
+        (when (!= (primitive/cast u64 e) 0) (panic "{}" (str/from-cstr (LLVMGetErrorMessage e)))))
+      (LLVMDisposePassBuilderOptions opts)
+      (let [bad (LLVMTargetMachineEmitToMemoryBuffer machine m 1 (mut reason) (mut made))]
+        (LLVMDisposeTargetMachine machine)
+        (if (!= bad 0)
+            (no-code (str/from-cstr reason))
+            (Made :code (primitive/cast (ptr u8) (LLVMGetBufferStart made)) :size (cast i64 (LLVMGetBufferSize made)) :fault ""))))))
+
+(defn by-stogir [(m (ptr llvm/LLVMOpaqueModule)) (level String)] (-> Made)
+  (let [small (cond (= level "s") 1 (= level "z") 2 :else 0)
+        n (cond (= level "0") 0 (= level "1") 1 (= level "3") 3 :else 2)
+        (mut s) (held/state (to/create (cast i32 n) (cast i32 small)) n m)
+        (mut d) (debug/debug (mut s))]
+    (set! (.cpu s) "apple-m1")
+    (module-pass/import! (mut s) (mut d))
+    (if (> (len (.faults s)) 0)
+        (no-code (get (.faults s) 0))
+        (let [n (module-pass/compile! (mut s) (mut d))]
+          (Made :code (to/bytes (.h s)) :size (cast i64 n) :fault "")))))
+
+(defn instructions [(m (ptr llvm/LLVMOpaqueModule))] (-> i64)
+  (let [(mut n) 0 (mut f) (LLVMGetFirstFunction m)]
+    (while (!= (primitive/cast u64 f) 0)
+      (let [(mut b) (LLVMGetFirstBasicBlock f)]
+        (while (!= (primitive/cast u64 b) 0)
+          (let [(mut i) (LLVMGetFirstInstruction b)]
+            (while (!= (primitive/cast u64 i) 0)
+              (set! n (+ n 1))
+              (set! i (LLVMGetNextInstruction i))))
+          (set! b (LLVMGetNextBasicBlock b))))
+      (set! f (LLVMGetNextFunction f)))
+    n))
+
+(defn arg [(argv (ptr (ptr i8))) (k i64)] (-> String) (str/from-cstr (primitive/load (primitive/index argv k))))
+
+(defn save! [(path (ptr i8)) (made Made)] (-> void)
+  (let [out (libc/creat path (: 0o644 u16))
+        (mut at) 0]
+    (when (< out 0) (panic "cannot write {}" (str/from-cstr path)))
+    (while (< at (.size made))
+      (let [n (cast i64 (libc/write out (primitive/index (.code made) at) (- (.size made) at)))]
+        (when (<= n 0) (panic "cannot write {}" (str/from-cstr path)))
+        (set! at (+ at n))))
+    (libc/close out)))
+
+(defn usage [] (-> never)
+  (println "usage: replay LEVEL sg|llvm OUT-DIR|- FILES…, or replay count FILES…")
+  (os/exit 2))
+
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (let [a (malloc-allocator)
+        count (cast i64 argc)
+        counting (and (> count 1) (= (arg argv 1) "count"))
+        first (if counting 2 4)]
+    (when (<= count first) (usage))
+    (let [level (arg argv 1)
+          how (arg argv 2)
+          (mut cost) (Spent :instructions 0 :nanoseconds 0)
+          (mut bad) 0]
+      (unless (or counting (= how "sg") (= how "llvm")) (usage))
+      ; Stogir's assembles what is written inline with LLVM's assembler.
+      (LLVMInitializeAArch64TargetInfo)
+      (LLVMInitializeAArch64Target)
+      (LLVMInitializeAArch64TargetMC)
+      (LLVMInitializeAArch64AsmPrinter)
+      (LLVMInitializeAArch64AsmParser)
+      (for k (range first count)
+        (let [path (primitive/load (primitive/index argv k))
+              context (llvm/LLVMContextCreate)
+              (mut buffer) (primitive/cast (ptr llvm/LLVMOpaqueMemoryBuffer) 0)
+              (mut m) (primitive/cast (ptr llvm/LLVMOpaqueModule) 0)
+              (mut message) (primitive/cast (ptr i8) 0)]
+          (when (or (!= (llvm/LLVMCreateMemoryBufferWithContentsOfFile path (mut buffer) (mut message)) 0)
+                    (!= (llvm/LLVMParseBitcodeInContext2 context buffer (mut m)) 0))
+            (panic "cannot read {}" (arg argv k)))
+          (if counting
+              (println "{}" (instructions m))
+              (let [from (spent)
+                    made (if (= how "llvm") (by-llvm m level) (by-stogir m level))
+                    to (spent)
+                    took (- (.instructions to) (.instructions from))
+                    time (- (.nanoseconds to) (.nanoseconds from))
+                    name (last-part (arg argv k))]
+                (set! (.instructions cost) (+ (.instructions cost) took))
+                (set! (.nanoseconds cost) (+ (.nanoseconds cost) time))
+                (when (!= (primitive/cast u64 (libc/getenv c"REPLAY_EACH")) 0)
+                  (println "{:.1} Mi\t{:.2} ms\t{}" (/ (cast f64 took) 1.0e6) (/ (cast f64 time) 1.0e6) name))
+                (if (> (len (.fault made)) 0)
+                    (do (println "FAILED {}: {}" name (.fault made)) (set! bad (+ bad 1)))
+                    (unless (= (arg argv 3) "-")
+                      (save! (str/to-cstr a (format a "{}/{}.o" (arg argv 3) name)) made)))))
+          (LLVMDisposeModule m)
+          (LLVMContextDispose context)))
+      (unless counting
+        (println "total {} O{}: {} modules, {:.1} M instructions, {:.1} ms CPU, {} failed" how level (- count first)
+                 (/ (cast f64 (.instructions cost)) 1.0e6) (/ (cast f64 (.nanoseconds cost)) 1.0e6) bad))
+      (if (= bad 0) 0 1))))
+
+(defn last-part [(path String)] (-> String)
+  (let [(mut from) 0 bytes (cast (slice u8) path)]
+    (for k (range 0 (len bytes)) (when (= (get bytes k) #\/) (set! from (+ k 1))))
+    (sub path from (len path))))

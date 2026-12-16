@@ -3,7 +3,8 @@
 For each program and profile: clean builds in alternating order (elapsed and CPU
 time), one traced build by each compiler (CPU spent optimizing and generating
 code; LLVM through the plugin, so that both are measured alike), and runs of
-those very binaries in turn. LTO is off for both, as Stogir has none. Every
+those very binaries in turn. LTO is as asked in release builds: "off", "false"
+(Cargo's default: LLVM joins a crate's own units thinly), "thin" or "fat". Every
 program's output is compared. One JSON row for each program and profile.
 """
 
@@ -18,7 +19,7 @@ import time
 from pathlib import Path
 
 from lab import APPS, LAB, measure
-from scale import BENCH, BUILD, ROOT, TARGET, environment, fixture, prepare_app, run
+from scale import BUILD, ROOT, TARGET, environment, fixture, prepare_app, run
 from scale_phases import BACKEND
 
 PROGRAMS = {
@@ -29,14 +30,14 @@ PROGRAMS = {
 }
 
 
-def clean(app, profile, arm, work, jobs, traced=False):
+def clean(app, profile, arm, work, jobs, lto, traced=False):
     env, cargo, _ = environment()
     package, args, binary, _ = PROGRAMS[app]
     source = LAB / "next" if app == "turbopack" else ROOT / "examples" / app
     target = work / "target"
     shutil.rmtree(target, ignore_errors=True)
     env["CARGO_TARGET_DIR"] = str(target)
-    env["CARGO_PROFILE_RELEASE_LTO"] = "off"
+    env["CARGO_PROFILE_RELEASE_LTO"] = lto
     if arm == "stock" and not traced:
         cmd = [*cargo, "-Zhost-config", "-Ztarget-applies-to-host", "--config", "target-applies-to-host=false"]
     else:
@@ -44,9 +45,9 @@ def clean(app, profile, arm, work, jobs, traced=False):
         env["SG_FORCE_LLVM" if arm == "stock" else "SG_ONLY"] = "1"
         cmd = [ROOT / "cargo-stogir"]
     if traced:
-        shutil.rmtree(work / "trace-out", ignore_errors=True)
-        (work / "trace-out").mkdir()
-        env.update(RUSTC_WRAPPER=str(work / "trace"), SG_TRACE_HOST="1", SG_PHASE_DIR=str(work / "trace-out"), SG_LOG=str(work / "units.log"))
+        (work / "phases.tsv").unlink(missing_ok=True)
+        # All of a unit's work is then on the thread whose time is taken.
+        env.update(SG_PHASES=str(work / "phases.tsv"), DECLARATIVE_THREADS="1")
     cmd += ["build", "--locked", "--offline", "--target", TARGET, "-j", str(jobs), *args, *(["-p", package] if package else [])]
     if profile == "release":
         cmd.append("--release")
@@ -55,16 +56,15 @@ def clean(app, profile, arm, work, jobs, traced=False):
     return timing, target / TARGET / profile / binary
 
 
-def backend_cpu(folder, arm):
+def backend_cpu(trace, arm):
     """CPU of the threads that optimized and generated code, in seconds."""
     total, kinds = 0, set()
-    for path in folder.glob("*.tsv"):
-        for line in path.read_text().splitlines():
-            fields = line.split("\t")
-            if fields[0] not in ("queries", "compiler", "failed") and fields[2] in BACKEND:
-                total += int(fields[5])
-                kinds.add(fields[2])
-    if not kinds or (arm == "stogir") != (kinds == {"stogir"}):
+    for line in trace.read_text().splitlines():
+        fields = line.split("\t")
+        if fields[0] != "queries" and fields[2] in BACKEND | {"import"}:
+            total += int(fields[5])
+            kinds.add(fields[2])
+    if ("stogir" in kinds) != (arm == "stogir") or ("llvm_emit" in kinds) != (arm == "stock"):
         raise SystemExit(f"{arm}: traced the wrong backend: {kinds}")
     return total / 1e9
 
@@ -102,6 +102,7 @@ def main():
     parser.add_argument("--pairs", type=int, default=3)
     parser.add_argument("--runs", type=int, default=11)
     parser.add_argument("-j", "--jobs", type=int, default=8)
+    parser.add_argument("--lto", choices=("off", "false", "thin", "fat"), default="false")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     args.out = args.out.resolve()
@@ -112,22 +113,21 @@ def main():
         prepare_app(LAB / "next", os.environ["NEXT"])
     with tempfile.TemporaryDirectory(dir=args.out) as tmp:
         work = Path(tmp)
-        subprocess.run(["clang", "-O2", BENCH / "compiler.c", "-o", work / "trace"], check=True, env=env)
         for app in args.apps:
             for profile in args.profiles:
-                row = {"app": app, "profile": profile, "backend": backend, "builds": {"stock": [], "stogir": []}, "codegen": {}}
+                row = {"app": app, "profile": profile, "lto": args.lto if profile == "release" else None, "backend": backend, "builds": {"stock": [], "stogir": []}, "codegen": {}}
                 kept = {}
                 for pair in range(args.pairs):
                     for arm in ("stock", "stogir") if pair % 2 else ("stogir", "stock"):
-                        timing, binary = clean(app, profile, arm, work, args.jobs)
+                        timing, binary = clean(app, profile, arm, work, args.jobs, args.lto)
                         row["builds"][arm].append(timing)
                         kept[arm] = args.out / "bin" / f"{app}-{profile}-{arm}"
                         shutil.copy2(binary, kept[arm])
                 row["size"] = {arm: p.stat().st_size for arm, p in kept.items()}
                 row["runs"] = programs(app, kept, args.runs, work)
                 for arm in ("stock", "stogir"):
-                    clean(app, profile, arm, work, args.jobs, traced=True)
-                    row["codegen"][arm] = backend_cpu(work / "trace-out", arm)
+                    clean(app, profile, arm, work, args.jobs, args.lto, traced=True)
+                    row["codegen"][arm] = backend_cpu(work / "phases.tsv", arm)
                 with (args.out / "rows.jsonl").open("a") as f:
                     print(json.dumps(row), file=f)
                 b = {arm: [statistics.median(t[k] for t in ts) for k in ("wall_s", "cpu_s")] for arm, ts in row["builds"].items()}

@@ -78,7 +78,7 @@ On the same LTO setting, the Stogir-built release program needed 5.78 ms more el
 
 ## Where the build time goes
 
-The [phase measurements](scale-phases.csv) use separate builds. The [rustc wrapper](compiler.c) measures each compiler and its children with `wait4`. The [phase reader](scale_phases.py) sums CPU on individual worker threads for monomorphization, IR lowering, optimization and object writing. Link CPU includes archiving and child linkers. The LLVM control runs through the same instrumented plugin with `SG_FORCE_LLVM=1`. The Stogir arm uses `SG_ONLY=1` and includes import, Stogir optimization, instruction selection and object writing. Both include host and target code.
+The [phase measurements](scale-phases.csv) use separate builds. The [rustc wrapper](tools/src/trace.coil) measures each compiler and its children with `wait4`. The [phase reader](scale_phases.py) sums CPU on individual worker threads for monomorphization, IR lowering, optimization and object writing. Link CPU includes archiving and child linkers. The LLVM control runs through the same instrumented plugin with `SG_FORCE_LLVM=1`. The Stogir arm uses `SG_ONLY=1` and includes import, Stogir optimization, instruction selection and object writing. Both include host and target code.
 
 The main speed comparisons use ordinary stock rustc and no phase instrumentation. Use the traces to understand which work changed. CPU and elapsed measurements have different units of work, and independently calculated medians need not add up.
 
@@ -167,16 +167,16 @@ Compiling just the dependencies with Stogir raised release CPU time from 19.94 t
 
 ## A missed vector operation in the Rust adapter
 
-Separate macOS `sample` runs on the 8,192-module fixture showed `hashbrown` calling the Arm NEON helper `vceq_u8` to compare eight hash table tags in both Stogir builds. One copy of that helper in the release executable contained 64 instructions, including 16 byte loads, eight scalar comparisons and eight byte stores. The [Rust importer](../import.cpp) represents each lane of a fixed vector as a separate scalar.
+Separate macOS `sample` runs on the 8,192-module fixture showed `hashbrown` calling the Arm NEON helper `vceq_u8` to compare eight hash table tags in both Stogir builds. One copy of that helper in the release executable contained 64 instructions, including 16 byte loads, eight scalar comparisons and eight byte stores. The Rust importer of the time represented each lane of a fixed vector as a separate scalar.
 
-The [isolated test](packed.py) sends the [same operation](packed.cpp) through two paths to Stogir. One reads unoptimized LLVM IR with vector loads, equality, sign extension and a store. The other asks for the existing packed `VCEQ8` operation in Stogir's CIR. The table counts instructions in the entire function, including the return.
+An isolated test sent the same operation through two paths to Stogir. One read unoptimized LLVM IR with vector loads, equality, sign extension and a store. The other asked for the existing packed `VCEQ8` operation in Stogir's CIR. The table counts instructions in the entire function, including the return.
 
 | Stogir level | Imported from IR | Direct packed CIR |
 | --- | ---: | ---: |
 | 0 and 1 | 66 | 5 |
 | 2 and 3 | 64 | 22 |
 
-The packed version used one vector comparison at every level. The [optimizing adapter](../../adapter/machine.coil) uses stack slots to move the low eight bytes of a 128-bit vector, which adds instructions at levels 2 and 3. Each version passed 65,536 input checks at each level, covering all 256 equality masks and checking the bytes on either side of the output. This isolates a missed lowering. Its contribution to total bundling time is still unknown.
+The packed version used one vector comparison at every level. The [optimizing adapter](../../adapter/machine.coil) uses stack slots to move the low eight bytes of a 128-bit vector, which adds instructions at levels 2 and 3. Each version passed 65,536 input checks at each level, covering all 256 equality masks and checking the bytes on either side of the output. This isolates a missed lowering. Its contribution to total bundling time is still unknown. Since then the importer keeps vectors whole ([vectors.translate](../../adapter/rustc/vectors.translate)), and [simd.py](../test/simd.py) tries every such operation.
 
 ## Inlining experiment on both graphs
 
@@ -218,7 +218,7 @@ Turbopack's [dev profile](https://github.com/vercel/next.js/blob/2b87c1306e8b275
 
 The Rust compiler still builds in-memory LLVM IR. The Stogir importer consumes the original module before LLVM optimization. Levels 0 and 1 use Stogir's direct backend. Levels 2, 3, `s` and `z` use Stogir's optimizing graph pipeline. Size modes limit ordinary inlining. Single-use and explicit inline requests are still eligible.
 
-The [coverage audits](scale-coverage.csv) reconcile the emitter log with every saved host and target Rust object and corresponding bitcode file. A [bitcode reader](count-ir.cpp) counts original, unoptimized instructions and compares them to the module received by the importer. The synthetic allocator shims have no separate unoptimized file and are identified by their exported symbol. The phase trace must contain exactly one Stogir emission per object and zero LLVM optimization, LTO, decline or LLVM object output events. Object and instruction counts describe coverage. Timings come from separate builds without the audit flags.
+The [coverage audits](scale-coverage.csv) reconcile the emitter log with every saved host and target Rust object and corresponding bitcode file. A [bitcode reader](tools/src/replay.coil) counts original, unoptimized instructions and compares them to the module received by the importer. The synthetic allocator shims have no separate unoptimized file and are identified by their exported symbol. The phase trace must contain exactly one Stogir emission per object and zero LLVM optimization, LTO, decline or LLVM object output events. Object and instruction counts describe coverage. Timings come from separate builds without the audit flags.
 
 | Workload | Profile | Host objects | Target objects | Stogir objects | Input IR instructions | LLVM fallbacks |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -274,7 +274,6 @@ python3 -B rustc/bench/scale.py turbopack --next out/scale-source \
 python3 -B rustc/bench/scale.py tokio --profiles debug release release-off --phases --pairs 3 --out out/tokio-phases
 python3 -B rustc/bench/scale.py turbopack --next out/scale-source --phases \
     --profiles debug release-off --pairs 2 --keep-binaries --out out/turbo-phases
-python3 -B rustc/bench/packed.py
 python3 -B rustc/bench/tokio_controls.py --out out/tokio-controls
 python3 -B rustc/bench/bundle_controls.py out/turbo-phases --out out/scale-bundles.csv
 python3 -B rustc/bench/scale.py tokio --profiles debug release \
