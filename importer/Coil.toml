@@ -23,3 +23,5 @@ native-backend = {path = "../.."}
 "rustc.structures" = "structures.pass"
 "rustc.machine" = "machine.pass"
 "rustc.embedded" = "embedded.pass"
+"rustc.debug" = "debug.pass"
+"rustc.dwarf" = "dwarf.pass"

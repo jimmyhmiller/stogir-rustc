@@ -77,11 +77,15 @@ def check_host(folder, level):
 
 
 def check_decline(folder, level):
-    # An executable inline assembly instruction is outside the CIR subset.
+    # Assembly that may unwind, with something to clean up, has no translation.
     # Check the original module still reaches LLVM on a normal decline,
     # and the strict route fails before the LLVM optimizer can run.
     source = folder / "fallback.rs"
-    source.write_text('fn main() { unsafe { core::arch::asm!("nop"); } println!("ok"); }\n')
+    source.write_text("""#![feature(asm_unwind)]
+struct Clean;
+impl Drop for Clean { fn drop(&mut self) { println!("ok") } }
+fn main() { let _clean = Clean; unsafe { core::arch::asm!("nop", options(may_unwind)); } }
+""")
     backend = Path(os.environ.get("SG_OUT", root.parent / "out/rustc")) / "night/libstogir.dylib"
     sdk = subprocess.check_output([root / "tools/sdk.sh"], text=True).strip()
     for strict in (False, True):
@@ -107,7 +111,7 @@ def check_decline(folder, level):
         records = [s.split("\t") for s in log.read_text().splitlines()]
         events = [s.split("\t")[2] for s in phases.read_text().splitlines()]
         declined = [r for r in records if r[0] != "stogir"]
-        if len(declined) != 1 or "assembly:" not in declined[0][-1]:
+        if len(declined) != 1 or "assembly that may unwind" not in declined[0][-1]:
             raise SystemExit(f"Unexpected decline: {records}")
         used = [e for e in events if e in ("pre", "post", "llvm_emit")]
         if strict:
@@ -198,13 +202,8 @@ with tempfile.TemporaryDirectory(prefix="stogir-launch-") as tmp:
         "stogir",
         3,
     )
-    verify(run("optimized-debug", CARGO_PROFILE_RELEASE_DEBUG="2"), "llvm", 3)
-    run(
-        "optimized-strict",
-        CARGO_PROFILE_RELEASE_DEBUG="2",
-        SG_ONLY="1",
-        refusal="optimized DWARF debug info",
-    )
-    run("thinlto", SG_ONLY="1", CARGO_PROFILE_RELEASE_LTO="thin", refusal="explicit LLVM LTO")
+    verify(run("optimized-debug", CARGO_PROFILE_RELEASE_DEBUG="2", SG_ONLY="1"), "stogir", 3)
+    for kind in ("fat", "thin"):
+        verify(run("lto-" + kind, SG_ONLY="1", CARGO_PROFILE_RELEASE_LTO=kind), "stogir", 3)
     for profile in ("debug", "release"):
         check_host(folder, profile)

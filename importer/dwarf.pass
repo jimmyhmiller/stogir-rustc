@@ -30,6 +30,7 @@ fn unsigned!(s: ref[Section], n: u64) -> void { buf::uleb!(into(s), n); }
 fn signed!(s: ref[Section], n: i64) -> void { buf::sleb!(into(s), n); }
 fn characters!(s: ref[Section], x: String) -> void { when(len(x) > 0) { buf::emit-bytes!(into(s), as[ref[u8]](data(as[span[u8]](x))), len(x)); }; }
 fn named!(s: ref[Section], x: String) -> void { characters!(s, x); byte!(s, 0); }
+fn empty!(s: ref[Section]) -> void { buf::buf-clear!(into(s)); clear!(borrow(s.relocs)); }
 fn copied!(s: ref[Section], from: ref[Section], at: i64, n: i64) -> void { when(n > 0) { buf::emit-bytes!(into(s), offset(from.bytes.data, at), n); }; }
 fn patch4!(s: ref[Section], at: i64, n: i64) -> void { buf::patch32!(into(s), at, as[u32](n)); }
 fn code-address!(s: ref[Section], symbol: u32, at: i64) -> void {
@@ -151,6 +152,7 @@ fn says!(t: ref[Tree], e: u32, what: Said) -> void {
 
 # How a thing is said, by the names `entry` gives them.
 fn number!(t: ref[Tree], e: u32, name: i64, n: i64) -> void { says!(t, e, said(name, FORM-udata, n)); }
+fn some!(t: ref[Tree], e: u32, name: i64, n: i64) -> void { when(n != 0) { number!(t, e, name, n); }; }
 fn integer!(t: ref[Tree], e: u32, name: i64, n: i64) -> void { says!(t, e, said(name, FORM-sdata, n)); }
 fn half!(t: ref[Tree], e: u32, name: i64, n: i64) -> void { says!(t, e, said(name, FORM-data2, n)); }
 fn word!(t: ref[Tree], e: u32, name: i64, n: i64) -> void { says!(t, e, said(name, FORM-data4, n)); }

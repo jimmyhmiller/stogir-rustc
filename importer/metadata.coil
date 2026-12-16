@@ -1,0 +1,86 @@
+;;; LLVM's debugging metadata, as far as the importer reads it. A node's parts
+;;; that are nodes or text are its operands; a few numbers have functions of
+;;; their own; and what the C interface has no function for, it prints.
+(module rustc.metadata)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.primitive" :as primitive)
+(import "coil.string" :as str)
+(import "rustc.llvm" :as llvm)
+
+(defn none [] (-> (ptr llvm/LLVMOpaqueMetadata)) (cast (ptr llvm/LLVMOpaqueMetadata) 0))
+(defn none? :inline (Always) [(n (ptr llvm/LLVMOpaqueMetadata))] (-> bool) (= n (cast (ptr llvm/LLVMOpaqueMetadata) 0)))
+(defn no-record? :inline (Always) [(r (ptr llvm/LLVMOpaqueDbgRecord))] (-> bool) (= r (cast (ptr llvm/LLVMOpaqueDbgRecord) 0)))
+;;; Nodes by address, which code is marked with.
+(defn address-of :inline (Always) [(n (ptr llvm/LLVMOpaqueMetadata))] (-> u64) (primitive/cast u64 n))
+(defn node-at :inline (Always) [(address u64)] (-> (ptr llvm/LLVMOpaqueMetadata)) (primitive/cast (ptr llvm/LLVMOpaqueMetadata) address))
+
+;;; Operand `k` as a value, which a constant is, and as a node; and how many.
+(defn operand-value [(c (ptr llvm/LLVMOpaqueContext)) (n (ptr llvm/LLVMOpaqueMetadata)) (k i64)] (-> (ptr llvm/LLVMOpaqueValue))
+  (llvm/LLVMGetOperand (llvm/LLVMMetadataAsValue c n) (cast u32 k)))
+(defn operand [(c (ptr llvm/LLVMOpaqueContext)) (n (ptr llvm/LLVMOpaqueMetadata)) (k i64)] (-> (ptr llvm/LLVMOpaqueMetadata))
+  (let [v (operand-value c n k)] (if (llvm/nothing? v) (none) (llvm/LLVMValueAsMetadata v))))
+(defn count [(c (ptr llvm/LLVMOpaqueContext)) (n (ptr llvm/LLVMOpaqueMetadata))] (-> i64)
+  (if (none? n) 0 (cast i64 (llvm/LLVMGetNumOperands (llvm/LLVMMetadataAsValue c n)))))
+;;; Operand `k`'s text, which is LLVM's.
+(defn text [(c (ptr llvm/LLVMOpaqueContext)) (n (ptr llvm/LLVMOpaqueMetadata)) (k i64)] (-> String)
+  (let [v (operand-value c n k) (mut size) (: 0 u32)]
+    (if (llvm/nothing? v) ""
+        (let [p (llvm/LLVMGetMDString v (mut size))]
+          (if (= p (cast (ptr i8) 0)) "" (cast String (slice::new (cast (ptr u8) p) (cast i64 size))))))))
+
+;;; A node as LLVM's own text, owned here; and what is said there for `field`, or
+;;; none: up to the comma after it, outside of any text in quotes.
+(defn printed [(c (ptr llvm/LLVMOpaqueContext)) (n (ptr llvm/LLVMOpaqueMetadata))] (-> String)
+  (llvm/taken (llvm/LLVMPrintValueToString (llvm/LLVMMetadataAsValue c n))))
+(defn forget [(text String)] (-> void) (String::free! (malloc-allocator) text))
+(defn said [(text String) (field String)] (-> String)
+  (let [n (len text) m (len field) (mut quoted) false (mut at) 0 (mut from) -1 (mut to) -1]
+    (while (and (< at n) (< to 0))
+      (let [c (byte-at text at)]
+        (cond (= c #\") (set! quoted (not quoted))
+              quoted 0
+              (>= from 0) (when (or (= c #\,) (= c #\))) (set! to at))
+              (and (< (+ at m 1) n) (= (byte-at text (+ at m)) #\:) (> at 0)
+                   (or (= (byte-at text (- at 1)) #\space) (= (byte-at text (- at 1)) #\()) (= (sub text at (+ at m)) field))
+                (do (set! from (+ at m 2)) (set! at (+ at m 1)))))
+      (set! at (+ at 1)))
+    (if (< to 0) "" (sub text from to))))
+;;; What is in the parentheses of a node that is a list, `!DIExpression(…)`.
+(defn listed [(text String)] (-> String)
+  (match (find text "(") (Some [at] (sub text (+ at 1) (- (len text) 1))) (None [] "")))
+(defn parts [(text String)] (-> i64) (let [(mut n) 0] (when (> (len text) 0) (for _ (split text ", ") (set! n (+ n 1)))) n))
+(defn part [(text String) (k i64)] (-> String)
+  (let [(mut i) 0 (mut found) ""] (for p (split text ", ") (do (when (= i k) (set! found p)) (set! i (+ i 1)))) found))
+(defn number? [(text String)] (-> bool) (and (> (len text) 0) (>= (byte-at text 0) #\0) (<= (byte-at text 0) #\9)))
+;;; A decimal, as an integer constant of 128 bits: it may be of more than 64.
+(defn decimal [(c (ptr llvm/LLVMOpaqueContext)) (text String)] (-> (ptr llvm/LLVMOpaqueValue))
+  (llvm/LLVMConstIntOfStringAndSize (llvm/LLVMIntTypeInContext c (: 128 u32)) (cast (ptr i8) (data (cast (slice u8) text))) (cast u32 (len text)) (: 10 u8)))
+;;; One of up to 64 bits, whose top bit may be set.
+(defn digits [(text String)] (-> i64)
+  (let [(mut n) (: 0 u64)]
+    (for i (range 0 (len text)) (set! n (primitive/iadd (primitive/imul n (: 10 u64)) (cast u64 (- (byte-at text i) #\0)))))
+    (primitive/cast i64 n)))
+
+;;; How many units the module is of, more than one after others are joined into
+;;; it, and unit `k`.
+(defn units [(m (ptr llvm/LLVMOpaqueModule))] (-> i64) (cast i64 (llvm/LLVMGetNamedMetadataNumOperands m c"llvm.dbg.cu")))
+(defn unit [(m (ptr llvm/LLVMOpaqueModule)) (k i64)] (-> (ptr llvm/LLVMOpaqueMetadata))
+  (let [(mut all) (ArrayList::new [(ptr llvm/LLVMOpaqueValue)] (malloc-allocator))]
+    (defer (free! (mut all)))
+    (extend-zeroed! (mut all) (units m))
+    (llvm/LLVMGetNamedMetadataOperands m c"llvm.dbg.cu" (.data all))
+    (llvm/LLVMValueAsMetadata (get all k))))
+;;; Node `k` of those a variable or function has as debugging information, or none.
+(defn attached [(g (ptr llvm/LLVMOpaqueValue)) (k i64)] (-> (ptr llvm/LLVMOpaqueMetadata))
+  (let [(mut n) (: 0 u64) all (llvm/LLVMGlobalCopyAllMetadata g (mut n)) (mut seen) 0 (mut found) (none)]
+    (for i (range 0 (cast i64 n))
+      (when (= (llvm/LLVMValueMetadataEntriesGetKind all (cast u32 i)) (: 0 u32))
+        (do (when (= seen k) (set! found (llvm/LLVMValueMetadataEntriesGetMetadata all (cast u32 i)))) (set! seen (+ seen 1)))))
+    (when (!= n (: 0 u64)) (llvm/LLVMDisposeValueMetadataEntries all))
+    found))
+;;; Paths, as the platform joins them.
+(defn joined [(directory String) (name String)] (-> String)
+  (cond (or (starts-with? name "/") (= (len directory) 0)) (String::copy (malloc-allocator) (cast (slice u8) name))
+        (= (byte-at directory (- (len directory) 1)) #\/) (str/format (malloc-allocator) "{}{}" directory name)
+        :else (str/format (malloc-allocator) "{}/{}" directory name)))

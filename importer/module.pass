@@ -6,6 +6,8 @@ library
 use "native.asm" as asm;
 use "rustc.bridge" as to;
 use "rustc.constants" as constants;
+use "rustc.debug" as debug;
+use "rustc.metadata" as md;
 use "rustc.embedded" as embedded;
 use "rustc.held" as held;
 use "rustc.llvm" as llvm;
@@ -278,10 +280,43 @@ fn note-traps!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {
   };
 }
 
+# Whether a function of it has a section of its own.
+fn any-apart?(s: ref[held::State]) -> bool {
+  bind { var f = llvm::LLVMGetFirstFunction(s.module); var r = false; } {
+    while(not(r) and not(llvm::nothing?(f))) {
+      when(not(true?(llvm::LLVMIsDeclaration(f))) and len(llvm::section-text(f)) > 0) { set r = true; };
+      set f = llvm::LLVMGetNextFunction(f);
+    };
+    r;
+  };
+}
+# The optimizer has the whole module before it compiles any of it.
+fn describe!(s: ref[held::State], d: ref[debug::Debug]) -> void {
+  when(s.level >= 2) {
+    bind { var f = llvm::LLVMGetFirstFunction(s.module); } {
+      while(not(llvm::nothing?(f))) {
+        unless(true?(llvm::LLVMIsDeclaration(f))) {
+          bind { symbol = held::symbols-get(s, llvm::address-of(f)); } { when(to::defined?(s.h, symbol)) {
+            when(s.variables) { debug::prepare!(d, s, f, false); };
+            debug::function!(d, llvm::LLVMGetSubprogram(f), symbol, s.variables);
+          }; };
+        };
+        set f = llvm::LLVMGetNextFunction(f);
+      };
+    };
+  };
+  debug::finish!(d, s);
+}
+
 # Read all of the module: what has no translation is noted, and compiled is only
 # one where nothing is.
-fn import!(s: ref[held::State]) -> void {
+fn import!(s: ref[held::State], d: ref[debug::Debug]) -> void {
   begin!(s);
+  when(md::units(s.module) > 0) {
+    set s.described = true;
+    debug::begin!(d, s, any-apart?(s));
+    set s.variables = len(s.faults) == 0 and debug::full?(d, s);
+  };
   unless(llvm::nothing?(llvm::LLVMGetFirstGlobalIFunc(s.module))) { held::fault!(s, "indirect function", llvm::LLVMGetFirstGlobalIFunc(s.module)); };
   keep-listed!(s, "llvm.compiler.used", KEPT);
   embedded::read!(s);
@@ -302,18 +337,27 @@ fn import!(s: ref[held::State]) -> void {
   bind { var f = llvm::LLVMGetFirstFunction(s.module); } {
     while(not(llvm::nothing?(f))) {
       unless(true?(llvm::LLVMIsDeclaration(f)) or llvm::LLVMGetLinkage(f) == llvm::LLVMAvailableExternallyLinkage) {
-        walk::function!(s, f, if(len(llvm::section-text(f)) > 0, said-section(s, f), 0), kept?(s, f));
+        walk::function!(s, d, f, if(len(llvm::section-text(f)) > 0, said-section(s, f), 0), kept?(s, f));
       };
       set f = llvm::LLVMGetNextFunction(f);
     };
   };
 }
 
+# The module for LTO to read, where LLVM puts it. Linkers leave the segment out,
+# and want its second section wherever there is the first.
+fn embed-bitcode!(s: ref[held::State]) -> void {
+  to::append(s.h, section(s, "__LLVM", "__bitcode", 0), s.bitcode, s.bitcode-size, 1);
+  section(s, "__LLVM", "__cmdline", 0);
+}
+
 # Compile what was read. Its size as an object file, at to::bytes.
-fn compile!(s: ref[held::State]) -> i64 {
+fn compile!(s: ref[held::State], d: ref[debug::Debug]) -> i64 {
   to::finish-module(s.h);
+  when(s.described) { describe!(s, d); };
   describe-thread-variables!(s);
   embedded::embed!(s);
+  when(s.bitcode-size > 0) { embed-bitcode!(s); };
   bind { var a = llvm::LLVMGetFirstGlobalAlias(s.module); } {
     while(not(llvm::nothing?(a))) {
       unless(true?(to::define-alias(s.h, held::symbols-get(s, llvm::address-of(a)), held::symbols-get(s, llvm::address-of(llvm::LLVMAliasGetAliasee(a)))))) {

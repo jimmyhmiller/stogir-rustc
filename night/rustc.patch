@@ -1,27 +1,27 @@
 --- a/lib.rs
 +++ b/lib.rs
 @@ -6,4 +6,5 @@
-
+ 
  // tidy-alphabetical-start
 +#![feature(rustc_private)]
  #![feature(extern_types)]
  #![feature(file_buffered)]
-@@ -15,4 +16,9 @@
- #![feature(try_blocks)]
+@@ -16,4 +17,9 @@
  // tidy-alphabetical-end
-+
+ 
 +extern crate rustc_driver;
 +mod phases;
 +mod pipeline;
 +mod timing;
-
++
  use std::any::Any;
+ use std::ffi::CStr;
 @@ -75,5 +81,5 @@
-
+ 
  #[derive(Clone)]
 -pub struct LlvmCodegenBackend(());
 +pub struct LlvmCodegenBackend(std::sync::OnceLock<bool>);
-
+ 
  struct TimeTraceProfiler {}
 @@ -101,4 +107,5 @@
          methods: &[AllocatorMethod],
@@ -35,6 +35,20 @@
 +        let _sg = phases::start("lower");
          base::compile_codegen_unit(tcx, cgu_name)
      }
+@@ -122,5 +130,5 @@
+     type ModuleBuffer = back::lto::ModuleBuffer;
+     type TargetMachine = OwnedTargetMachine;
+-    type ThinData = back::lto::ThinData;
++    type ThinData = pipeline::Linked;
+ 
+     fn thread_profiler() -> Box<dyn Any> {
+@@ -156,5 +164,5 @@
+         let dcx = DiagCtxt::new(Box::new(shared_emitter.clone()));
+         let dcx = dcx.handle();
+-        back::lto::run_pass_manager(cgcx, &sess.prof, dcx, &mut module, false);
++        pipeline::finish(cgcx, &sess.prof, dcx, &mut module);
+ 
+         back::write::codegen(cgcx, &sess.prof, shared_emitter, module, &cgcx.module_config)
 @@ -168,4 +176,5 @@
          modules: Vec<ThinLtoInput<Self>>,
      ) -> (Vec<ThinModule<Self>>, Vec<WorkProduct>) {
@@ -54,44 +68,46 @@
 +        Box::new(LlvmCodegenBackend(Default::default()))
      }
  }
-@@ -220,6 +230,14 @@
-     }
-
-+    // rustc schedules local ThinLTO even without -Clto at release levels.
-+    // A native Stogir session has no LLVM link-time pipeline.
-+    fn thin_lto_supported(&self) -> bool {
-+        *self.0.get().expect("backend not initialized")
+@@ -218,8 +228,16 @@
+     fn name(&self) -> &'static str {
+         "llvm"
 +    }
 +
++    // rustc schedules local ThinLTO even without -Clto at release levels.
++    // A native Stogir session has units joined only when that is asked for.
++    fn thin_lto_supported(&self) -> bool {
++        *self.0.get().expect("backend not initialized")
+     }
+ 
      fn init(&self, sess: &Session) {
 +        let _sg = phases::start("init");
          llvm_util::init(sess); // Make sure llvm is inited
-+        self.0.set(pipeline::llvm_reason(sess).is_some()).unwrap();
-
++        self.0.set(pipeline::begin(sess)).unwrap();
+ 
          // autodiff is based on Enzyme, a library which we might not have available, when it was
 @@ -247,4 +265,5 @@
-
+ 
      fn provide(&self, providers: &mut Providers) {
 +        phases::observe(providers);
          providers.queries.global_backend_features =
              |tcx, ()| llvm_util::global_llvm_features(tcx.sess, false)
 @@ -374,5 +393,9 @@
-
+ 
      fn codegen_crate<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
 +        let _sg = phases::start("codegen");
          use rustc_session::config::Offload;
 +        if let Some(reason) = pipeline::llvm_reason(tcx.sess) {
 +            pipeline::require_llvm(tcx.dcx(), reason);
 +        }
-
+ 
          if tcx.sess.opts.unstable_opts.offload.iter().any(|o| matches!(o, Offload::Device(_)))
 @@ -394,5 +417,5 @@
          }
-
+ 
 -        Box::new(rustc_codegen_ssa::base::codegen_crate(LlvmCodegenBackend(()), tcx))
 +        Box::new(rustc_codegen_ssa::base::codegen_crate(self.clone(), tcx))
      }
-
+ 
 @@ -405,4 +428,5 @@
          crate_info: &CrateInfo,
      ) -> (CompiledModules, WorkProductMap) {
@@ -103,9 +119,9 @@
      ) {
 +        let _sg = phases::start("link");
          use rustc_codegen_ssa::back::link::link_binary;
-
+ 
 @@ -461,4 +486,5 @@
-
+ 
  pub struct ModuleLlvm {
 +    route: pipeline::Route,
      llcx: &'static mut llvm::Context,
@@ -124,10 +140,10 @@
                  llcx,
 @@ -512,5 +540,8 @@
              let tm = tm_factory(dcx, TargetMachineFactoryConfig::new(cgcx, name.to_str().unwrap()));
-
+ 
 -            ModuleLlvm { llmod_raw, llcx, tm: ManuallyDrop::new(tm) }
 +            ModuleLlvm {
-+                route: pipeline::Route::Llvm(c"LLVM LTO"),
++                route: pipeline::Route::again(),
 +                llmod_raw, llcx, tm: ManuallyDrop::new(tm),
 +            }
          }
@@ -144,7 +160,7 @@
 +++ b/back/write.rs
 @@ -775,4 +775,6 @@
      };
-
+ 
 +    crate::pipeline::require_llvm(dcx, c"LLVM optimization");
 +    let sg_opt = crate::phases::start(if is_lto { "post" } else { "pre" });
      let result = unsafe {
@@ -153,7 +169,7 @@
          )
      };
 +    drop(sg_opt);
-
+ 
      if cgcx.target_is_like_gpu
 @@ -902,17 +905,22 @@
      config: &ModuleConfig,
@@ -162,31 +178,39 @@
 -
      let dcx = DiagCtxt::new(Box::new(shared_emitter.clone()));
      let dcx = dcx.handle();
-+
-+    if module.kind == ModuleKind::Regular {
-+        save_temp_bitcode(cgcx, module, "no-opt");
+ 
+-    let llcx = &*module.module_llvm.llcx;
+-    let _handlers =
+-        DiagnosticHandlers::new(cgcx, shared_emitter, llcx, module, CodegenDiagnosticsStage::Opt);
+-
+     if module.kind == ModuleKind::Regular {
+         save_temp_bitcode(cgcx, module, "no-opt");
 +    }
 +
 +    // Import rustc's original SSA directly. A declined unit remains intact
 +    // for the original optimizer and writer below.
 +    if crate::pipeline::try_native(cgcx, dcx, module, config) {
 +        return;
-+    }
-+
+     }
+ 
 +    let _timer = prof.generic_activity_with_arg("LLVM_module_optimize", &*module.name);
-
-     let llcx = &*module.module_llvm.llcx;
-     let _handlers =
-         DiagnosticHandlers::new(cgcx, shared_emitter, llcx, module, CodegenDiagnosticsStage::Opt);
--
--    if module.kind == ModuleKind::Regular {
--        save_temp_bitcode(cgcx, module, "no-opt");
--    }
--
++
++    let llcx = &*module.module_llvm.llcx;
++    let _handlers =
++        DiagnosticHandlers::new(cgcx, shared_emitter, llcx, module, CodegenDiagnosticsStage::Opt);
      // FIXME(ZuseZ4): support SanitizeHWAddress and prevent illegal/unsupported opts
-
-@@ -1124,8 +1132,14 @@
-
+ 
+@@ -1042,5 +1050,7 @@
+             }
+ 
+-            if config.embed_bitcode() && module.kind == ModuleKind::Regular {
++            if config.embed_bitcode() && module.kind == ModuleKind::Regular
++                && !matches!(module.module_llvm.route, crate::pipeline::Route::Emitted)
++            {
+                 let _timer = prof
+                     .generic_activity_with_arg("LLVM_module_codegen_embed_bitcode", &*module.name);
+@@ -1124,8 +1134,14 @@
+ 
          match config.emit_obj {
 +            EmitObj::ObjectCode(_) if matches!(module.module_llvm.route, crate::pipeline::Route::Emitted) => {
 +                record_artifact_size(prof, "object_file", &obj_out);
@@ -194,7 +218,7 @@
              EmitObj::ObjectCode(_) => {
                  let _timer =
                      prof.generic_activity_with_arg("LLVM_module_codegen_emit_obj", &*module.name);
-
+ 
 +                let _sg_emit = crate::phases::start("llvm_emit");
 +                let _sg_timer = crate::timing::Emission::start(&obj_out);
 +                crate::pipeline::record_llvm(dcx, &module.module_llvm, config, &obj_out);
@@ -202,13 +226,74 @@
                  let dwo_out = match (cgcx.split_debuginfo, cgcx.split_dwarf_kind) {
 --- a/back/lto.rs
 +++ b/back/lto.rs
-@@ -708,4 +708,5 @@
-
+@@ -192,6 +192,4 @@
+     let (symbols_below_threshold, upstream_modules) =
+         prepare_lto(cgcx, exported_symbols_for_lto, each_linked_rlib_for_lto, dcx);
+-    let symbols_below_threshold =
+-        symbols_below_threshold.iter().map(|c| c.as_ptr()).collect::<Vec<_>>();
+     if cgcx.use_linker_plugin_lto {
+         unreachable!(
+@@ -200,4 +198,9 @@
+         );
+     }
++    if crate::pipeline::native() {
++        return (crate::pipeline::join(modules, upstream_modules, symbols_below_threshold), vec![]);
++    }
++    let symbols_below_threshold =
++        symbols_below_threshold.iter().map(|c| c.as_ptr()).collect::<Vec<_>>();
+     thin_lto(cgcx, prof, dcx, modules, upstream_modules, &symbols_below_threshold)
+ }
+@@ -490,5 +493,5 @@
+         // into the arc as well. After this we'll create a thin module
+         // codegen per module in this data.
+-        let shared = Arc::new(ThinShared { data, modules: thin_buffers, module_names });
++        let shared = Arc::new(ThinShared { data: crate::pipeline::Linked::Index(data), modules: thin_buffers, module_names });
+ 
+         let mut copy_jobs = vec![];
+@@ -707,5 +710,14 @@
+     let dcx = dcx.handle();
+ 
++    if let crate::pipeline::Linked::Joined(symbols) = &thin_module.shared.data {
++        let mut module = crate::pipeline::joined(
++            cgcx, prof, shared_emitter, dcx, tm_factory, &thin_module.shared, symbols,
++        );
++        crate::pipeline::finish(cgcx, prof, dcx, &mut module);
++        return codegen(cgcx, prof, shared_emitter, module, &cgcx.module_config);
++    }
++
      let module_name = &thin_module.shared.module_names[thin_module.idx];
 +    let sg_prepare = crate::phases::start("import");
-
+ 
      // Right now the implementation we've got only works over serialized
-@@ -778,4 +779,5 @@
+@@ -736,5 +748,5 @@
+             let _timer = prof.generic_activity_with_arg("LLVM_thin_lto_rename", thin_module.name());
+             unsafe {
+-                llvm::LLVMRustPrepareThinLTORename(thin_module.shared.data.0, llmod, target.raw())
++                llvm::LLVMRustPrepareThinLTORename(thin_module.shared.data.index().0, llmod, target.raw())
+             };
+             save_temp_bitcode(cgcx, &module, "thin-lto-after-rename");
+@@ -744,5 +756,5 @@
+             let _timer =
+                 prof.generic_activity_with_arg("LLVM_thin_lto_resolve_weak", thin_module.name());
+-            if unsafe { !llvm::LLVMRustPrepareThinLTOResolveWeak(thin_module.shared.data.0, llmod) }
++            if unsafe { !llvm::LLVMRustPrepareThinLTOResolveWeak(thin_module.shared.data.index().0, llmod) }
+             {
+                 write::llvm_err(dcx, LlvmError::PrepareThinLtoModule);
+@@ -754,5 +766,5 @@
+             let _timer =
+                 prof.generic_activity_with_arg("LLVM_thin_lto_internalize", thin_module.name());
+-            if unsafe { !llvm::LLVMRustPrepareThinLTOInternalize(thin_module.shared.data.0, llmod) }
++            if unsafe { !llvm::LLVMRustPrepareThinLTOInternalize(thin_module.shared.data.index().0, llmod) }
+             {
+                 write::llvm_err(dcx, LlvmError::PrepareThinLtoModule);
+@@ -764,5 +776,5 @@
+             let _timer = prof.generic_activity_with_arg("LLVM_thin_lto_import", thin_module.name());
+             if unsafe {
+-                !llvm::LLVMRustPrepareThinLTOImport(thin_module.shared.data.0, llmod, target.raw())
++                !llvm::LLVMRustPrepareThinLTOImport(thin_module.shared.data.index().0, llmod, target.raw())
+             } {
+                 write::llvm_err(dcx, LlvmError::PrepareThinLtoModule);
+@@ -778,4 +790,5 @@
          {
              info!("running thin lto passes over {}", module.name);
 +            drop(sg_prepare);

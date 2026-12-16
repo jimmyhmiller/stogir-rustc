@@ -1,0 +1,830 @@
+# Debugging information: what rustc says in LLVM's metadata of the program's types,
+# functions, scopes and variables, as DWARF's entries; with where the code and the
+# variables are from what was compiled, and from nothing of LLVM's.
+
+library
+
+use "coil.primitive" as p;
+use "rustc.dwarf" as dw;
+use "rustc.bridge" as to;
+use "rustc.held" as held;
+use "rustc.llvm" as llvm only [LLVMOpaqueMetadata];
+use "rustc.metadata" as md;
+
+# A place in the program's text, in a function or in one put in place of a call:
+# then `above` is the place of the call.
+record Place { scope: u32; file: i64; line: i64; column: i64; above: u32; }
+# What is done to a value or an address to find a variable: `operations` from `at`
+# on, for which of the variable's bits, all if `bit` is -1.
+record Finding { at: i64; count: i64; bit: i64; bits: i64; }
+# Where a variable, or a piece of one, is said to be: at the address `word`, or it
+# is `word` itself, or a number.
+record Saying {
+  variable: i64;
+  is-value: bool;
+  number?: bool;
+  number: u64;
+  word: u32;             # of CIR, or NO-WORD if it is nowhere
+  wide: bool;            # in more than one register
+  plus: i64;
+  finding: i64;
+  tracked: i64;          # which of the values followed through the code, or -1
+  next: i64;             # another of the same variable
+}
+record Variable { node: ref[LLVMOpaqueMetadata]; block: u64; first: i64; last: i64; }
+# A scope of the function that has code, and where that is.
+record Block { entry: u32; above: i64; first: i64; last: i64; }
+record Span { from: i64; to: i64; next: i64; }
+record Covered { symbol: u32; at: i64; size: i64; }
+
+record Debug {
+  h: u64 = s.h;
+  context: ref[llvm::LLVMOpaqueContext] = s.context;
+  unit: ref[LLVMOpaqueMetadata] = md::none();
+  tree: dw::Tree = dw::tree() drop dw::free-tree!;
+  lines: dw::Lines = dw::lines() drop dw::free-lines!;
+  ranges: dw::Section = dw::section() drop dw::free-section!;
+  locations: dw::Section = dw::section() drop dw::free-section!;
+  # Nodes: their entries, files' numbers, places' and expressions'.
+  known-slots: list[held::Slot];
+  known-gen: u32 = typed[u32](1);
+  known-count: i64;
+  places: list[Place];
+  under-slots: list[held::Slot];
+  under-gen: u32 = typed[u32](1);
+  under-count: i64;
+  scopes: list[ref[LLVMOpaqueMetadata]];
+  operations: list[i64];
+  findings: list[Finding];
+  # The function's: its variables, what is said of them, its blocks and their code.
+  sayings: list[Saying];
+  variables: list[Variable];
+  of-function: list[held::Slot];
+  function-gen: u32 = typed[u32](1);
+  function-count: i64;
+  tracked: i64;
+  blocks: list[Block];
+  spans: list[Span];
+  inlined: list[u32];
+  # The code there is, from where `base` counts; apart if functions are in sections
+  # of their own.
+  code: list[Covered];
+  apart: bool;
+  first: u32 = dw::NONE;
+  base: i64;
+  end: i64;
+}
+construct Debug as debug(s: ref[held::State]);
+release Debug as free-debug!(d);
+
+epoch-map known(d: ref[Debug]) {
+  entries = d.known-slots; generation = d.known-gen; count = d.known-count; entry-type = held::Slot;
+  key-type = u64; value-type = u32; absent = dw::NONE;
+  hash = (key * typed[u64](0x9E3779B97F4A7C15)) >> typed[u64](32); initial = 256; load-denominator = 2;
+}
+epoch-map under(d: ref[Debug]) {
+  entries = d.under-slots; generation = d.under-gen; count = d.under-count; entry-type = held::Slot;
+  key-type = u64; value-type = u32; absent = dw::NONE;
+  hash = (key * typed[u64](0x9E3779B97F4A7C15)) >> typed[u64](32); initial = 256; load-denominator = 2;
+}
+# By what it is in the function: a value followed, a block or a variable (`of-`).
+epoch-map here(d: ref[Debug]) {
+  entries = d.of-function; generation = d.function-gen; count = d.function-count; entry-type = held::Slot;
+  key-type = u64; value-type = u32; absent = dw::NONE;
+  hash = (key * typed[u64](0x9E3779B97F4A7C15)) >> typed[u64](32); initial = 256; load-denominator = 2;
+}
+fn pair(a: u32, b: u32) -> u64 = (as[u64](a) << typed[u64](32)) | as[u64](b);
+
+entries dw in address(d, tree);
+
+# ---------------------------------------------------------------- nodes
+
+const SCOPE = 1;            # which operand of a node is what
+const NAME = 2;
+const LINKAGE-NAME = 3;
+const FUNCTION-TYPE = 4;
+const FUNCTION-TEMPLATES = 9;
+const BASE = 5;
+const ELEMENTS = 6;
+const VARIANT-VALUE = 6;
+const TEMPLATES = 8;
+const DISCRIMINANT = 10;
+const RESULTS = 5;
+const VARIABLE-NAME = 1;
+const VARIABLE-TYPE = 3;
+const GLOBAL-LINKAGE-NAME = 5;
+
+fn text(d: ref[Debug], n: ref[LLVMOpaqueMetadata], k: i64) -> String = md::text(d.context, n, k);
+fn operand(d: ref[Debug], n: ref[LLVMOpaqueMetadata], k: i64) -> ref[LLVMOpaqueMetadata] = md::operand(d.context, n, k);
+# A node's operand that lists others: how many, and one.
+fn parts(d: ref[Debug], n: ref[LLVMOpaqueMetadata], k: i64) -> i64 = md::count(d.context, operand(d, n, k));
+fn part(d: ref[Debug], n: ref[LLVMOpaqueMetadata], k: i64, j: i64) -> ref[LLVMOpaqueMetadata] = operand(d, operand(d, n, k), j);
+fn kind(n: ref[LLVMOpaqueMetadata]) -> u32 = if(md::none?(n), typed[u32](0xFFFFFFFF), llvm::LLVMGetMetadataKind(n));
+fn tag(n: ref[LLVMOpaqueMetadata]) -> i64 = as[i64](llvm::LLVMGetDINodeTag(n));
+fn know!(d: ref[Debug], n: ref[LLVMOpaqueMetadata], e: u32) -> void { known-set!(d, md::address-of(n), e); }
+fn entry-of(d: ref[Debug], n: ref[LLVMOpaqueMetadata]) -> u32 = known-get(d, md::address-of(n));
+
+fn file(d: ref[Debug], f: ref[LLVMOpaqueMetadata]) -> i64 {
+  if(md::none?(f), 0, bind { was = entry-of(d, f); } {
+    if(was != dw::NONE, as[i64](was), bind { name = text(d, f, 0); path = md::joined(text(d, f, 1), text(d, f, 0)); } {
+      bind { n = if(len(name) == 0, 0, dw::file-number!(address(d, lines), path)); } { md::forget(path); know!(d, f, as[u32](n)); n; };
+    });
+  });
+}
+
+# ---------------------------------------------------------------- constants
+
+fn constant!(d: ref[Debug], e: u32, name: i64, c: ref[llvm::LLVMOpaqueValue], signed: bool) -> void {
+  bind { wide = llvm::LLVMGetIntTypeWidth(llvm::LLVMTypeOf(c)) > typed[u32](64); t = address(d, tree); } {
+    bind {
+      low = p::cast(i64, if(wide, llvm::integer-word(c, 0), if(signed, p::cast(u64, llvm::LLVMConstIntGetSExtValue(c)), llvm::LLVMConstIntGetZExtValue(c))));
+      high = if(wide, p::cast(i64, llvm::integer-word(c, 1)), 0);
+    } { choose {
+      signed and (not(wide) or high == (low >> 63)) => dw::integer!(t, e, name, low);
+      not(signed) and high == 0 => dw::number!(t, e, name, low);
+      else => bind { var b = dw::section(); } { dw::put8!(borrow(b), low); dw::put8!(borrow(b), high); dw::block!(t, e, name, borrow(b)); dw::free-section!(borrow(b)); };
+    }; };
+  };
+}
+fn constant?(c: ref[llvm::LLVMOpaqueValue]) -> bool = not(llvm::nothing?(c)) and llvm::LLVMGetValueKind(c) == llvm::LLVMConstantIntValueKind;
+fn number-of(d: ref[Debug], n: ref[LLVMOpaqueMetadata], k: i64) -> i64 =
+  let c = md::operand-value(d.context, n, k) in if(constant?(c), llvm::LLVMConstIntGetSExtValue(c), 0 - 1);
+
+# ---------------------------------------------------------------- types
+
+entry namespace(d: ref[Debug], of: u32, n: ref[LLVMOpaqueMetadata]) under of : namespace {
+  then know!(d, n, self);
+  name = text(text(d, n, NAME));
+}
+fn type?(n: ref[LLVMOpaqueMetadata]) -> bool = let k = kind(n) in
+  k == llvm::LLVMDIBasicTypeMetadataKind or k == llvm::LLVMDIDerivedTypeMetadataKind or k == llvm::LLVMDICompositeTypeMetadataKind or k == llvm::LLVMDISubroutineTypeMetadataKind;
+# The entry of what something is declared in: the unit's, if that has none.
+fn space(d: ref[Debug], n: ref[LLVMOpaqueMetadata]) -> u32 { choose {
+  md::none?(n) or kind(n) == llvm::LLVMDIFileMetadataKind or kind(n) == llvm::LLVMDICompileUnitMetadataKind => dw::UNIT;
+  type?(n) => type(d, n);
+  entry-of(d, n) != dw::NONE => entry-of(d, n);
+  kind(n) == llvm::LLVMDINamespaceMetadataKind => namespace(d, space(d, operand(d, n, SCOPE)), n);
+  else => dw::UNIT;
+}; }
+# What holds a type may itself lead to it.
+fn type(d: ref[Debug], t: ref[LLVMOpaqueMetadata]) -> u32 { choose {
+  md::none?(t) => dw::NONE;
+  entry-of(d, t) != dw::NONE => entry-of(d, t);
+  else => bind { of = space(d, operand(d, t, SCOPE)); } { if(entry-of(d, t) != dw::NONE, entry-of(d, t), type-itself(d, of, t, kind(t))); };
+}; }
+fn forward?(t: ref[LLVMOpaqueMetadata]) -> bool = flagged?(t, llvm::LLVMDIFlagFwdDecl);
+fn flagged?(t: ref[LLVMOpaqueMetadata], flag: i32) -> bool = (as[i64](llvm::LLVMDITypeGetFlags(t)) & as[i64](flag)) != 0;
+entry type-itself(d: ref[Debug], of: u32, t: ref[LLVMOpaqueMetadata], kind: u32) under of : (tag(t)) {
+  then know!(d, t, self);
+  name = text(text(d, t, NAME));
+  decl-file = some(file(d, llvm::LLVMDIScopeGetFile(t)));
+  decl-line = some(as[i64](llvm::LLVMDITypeGetLine(t)));
+  declaration = flag() when forward?(t);
+  byte-size = number((as[i64](llvm::LLVMDITypeGetSizeInBits(t)) + 7) / 8)
+    when kind != llvm::LLVMDISubroutineTypeMetadataKind and tag(t) != dw::TAG-variant-part and not(forward?(t));
+  encoding = some(encoding(d, t)) when kind == llvm::LLVMDIBasicTypeMetadataKind;
+  type = refers(type(d, operand(d, t, BASE))) when kind == llvm::LLVMDIDerivedTypeMetadataKind or kind == llvm::LLVMDICompositeTypeMetadataKind;
+  then choose {
+    kind == llvm::LLVMDICompositeTypeMetadataKind => composite!(d, self, t);
+    kind == llvm::LLVMDISubroutineTypeMetadataKind => for k in range(0, parts(d, t, RESULTS)) { parameter-type!(d, self, part(d, t, RESULTS, k), k); };
+    else => do { };
+  };
+}
+fn encoding(d: ref[Debug], t: ref[LLVMOpaqueMetadata]) -> i64 {
+  bind { all = md::printed(d.context, t); } { bind { r = operation-named(md::said(all, "encoding")); } { md::forget(all); r; }; };
+}
+
+fn composite!(d: ref[Debug], e: u32, t: ref[LLVMOpaqueMetadata]) -> void {
+  unless(md::none?(operand(d, t, DISCRIMINANT))) { dw::refers!(address(d, tree), e, dw::AT-discr, member(d, e, operand(d, t, DISCRIMINANT))); };
+  for k in range(0, parts(d, t, ELEMENTS)) { element-of!(d, e, part(d, t, ELEMENTS, k), tag(t) == dw::TAG-variant-part); };
+  for k in range(0, parts(d, t, TEMPLATES)) { template(d, e, part(d, t, TEMPLATES, k)); };
+}
+fn element-of!(d: ref[Debug], of: u32, x: ref[LLVMOpaqueMetadata], of-variants: bool) -> void { choose {
+  kind(x) == llvm::LLVMDIDerivedTypeMetadataKind and tag(x) == dw::TAG-member => if(of-variants, variant(d, of, x), member(d, of, x));
+  kind(x) == llvm::LLVMDIEnumeratorMetadataKind => enumerator(d, of, x);
+  kind(x) == llvm::LLVMDISubrangeMetadataKind => subrange(d, of, x);
+  type?(x) => type(d, x);
+  else => panic("part of a type in the debugging metadata: {}", md::printed(d.context, x));
+}; }
+entry member(d: ref[Debug], of: u32, m: ref[LLVMOpaqueMetadata]) under of : member {
+  name = text(text(d, m, NAME));
+  decl-file = some(file(d, llvm::LLVMDIScopeGetFile(m)));
+  decl-line = some(as[i64](llvm::LLVMDITypeGetLine(m)));
+  artificial = flag() when flagged?(m, llvm::LLVMDIFlagArtificial);
+  data-member-location = number(whole-bytes(d, m));
+  type = refers(type(d, operand(d, m, BASE)));
+}
+fn whole-bytes(d: ref[Debug], m: ref[LLVMOpaqueMetadata]) -> i64 {
+  bind { bits = as[i64](llvm::LLVMDITypeGetOffsetInBits(m)); } { when(bits % 8 != 0) { panic("field of bits in the debugging metadata: {}", md::printed(d.context, m)); }; bits / 8; };
+}
+entry variant(d: ref[Debug], of: u32, m: ref[LLVMOpaqueMetadata]) under of : variant {
+  then bind { c = md::operand-value(d.context, m, VARIANT-VALUE); } { when(constant?(c)) { constant!(d, self, dw::AT-discr-value, c, false); }; };
+  then member(d, self, m);
+}
+entry enumerator(d: ref[Debug], of: u32, x: ref[LLVMOpaqueMetadata]) under of : enumerator {
+  name = text(text(d, x, 0));
+  then bind { all = md::printed(d.context, x); } {
+    constant!(d, self, dw::AT-const-value, md::decimal(d.context, md::said(all, "value")), md::said(all, "isUnsigned") != "true");
+    md::forget(all);
+  };
+}
+entry subrange(d: ref[Debug], of: u32, x: ref[LLVMOpaqueMetadata]) under of : subrange-type {
+  count = number(number-of(d, x, 0)) when number-of(d, x, 0) >= 0;
+  lower-bound = integer(number-of(d, x, 1)) when constant?(md::operand-value(d.context, x, 1));
+}
+fn parameter-type!(d: ref[Debug], e: u32, t: ref[LLVMOpaqueMetadata], k: i64) -> void { choose {
+  k == 0 => dw::refers!(address(d, tree), e, dw::AT-type, type(d, t));
+  md::none?(t) => others(d, e);
+  else => parameter(d, e, t);
+}; }
+entry others(d: ref[Debug], of: u32) under of : unspecified-parameters { }
+entry parameter(d: ref[Debug], of: u32, t: ref[LLVMOpaqueMetadata]) under of : formal-parameter { type = refers(type(d, t)); }
+entry template(d: ref[Debug], of: u32, x: ref[LLVMOpaqueMetadata]) under of : (tag(x)) {
+  name = text(text(d, x, 0));
+  type = refers(type(d, operand(d, x, 1)));
+  then when(kind(x) == llvm::LLVMDITemplateValueParameterMetadataKind) {
+    bind { c = md::operand-value(d.context, x, 2); } { when(constant?(c)) { constant!(d, self, dw::AT-const-value, c, false); }; };
+  };
+}
+
+# ---------------------------------------------------------------- functions
+
+# `shared` is what is said once of one that is put in place of calls to it.
+const INLINED = 1;
+entry subprogram(d: ref[Debug], of: u32, f: ref[LLVMOpaqueMetadata], shared: bool) under of : subprogram {
+  inline = number(INLINED) when shared;
+  then when(shared) { know!(d, f, self); };
+  name = text(text(d, f, NAME));
+  linkage-name = text(text(d, f, LINKAGE-NAME));
+  decl-file = some(file(d, llvm::LLVMDIScopeGetFile(f)));
+  decl-line = some(as[i64](llvm::LLVMDISubprogramGetLine(f)));
+  then bind { all = md::printed(d.context, f); } {
+    unless(contains?(md::said(all, "spFlags"), "DISPFlagLocalToUnit")) { dw::flag!(address(d, tree), self, dw::AT-external); };
+    when(contains?(md::said(all, "flags"), "DIFlagArtificial")) { dw::flag!(address(d, tree), self, dw::AT-artificial); };
+    md::forget(all);
+  };
+  type = refers(type(d, part(d, operand(d, f, FUNCTION-TYPE), RESULTS, 0)))
+    when not(md::none?(operand(d, f, FUNCTION-TYPE))) and parts(d, operand(d, f, FUNCTION-TYPE), RESULTS) > 0;
+  each k in range(0, if(md::count(d.context, f) > FUNCTION-TEMPLATES, parts(d, f, FUNCTION-TEMPLATES), 0)) : template(d, self, part(d, f, FUNCTION-TEMPLATES, k));
+}
+fn shared(d: ref[Debug], f: ref[LLVMOpaqueMetadata]) -> u32 = if(entry-of(d, f) != dw::NONE, entry-of(d, f), subprogram(d, space(d, operand(d, f, SCOPE)), f, true));
+
+# ---------------------------------------------------------------- places
+
+# A scope's number: a block that only changes the file is the one it is in.
+fn scope-number(d: ref[Debug], n: ref[LLVMOpaqueMetadata]) -> u32 { choose {
+  kind(n) == llvm::LLVMDILexicalBlockFileMetadataKind => scope-number(d, operand(d, n, SCOPE));
+  known-get(d, scope-key(n)) != dw::NONE => known-get(d, scope-key(n));
+  else => do { push!(borrow(d.scopes), n); known-set!(d, scope-key(n), as[u32](len(d.scopes) - 1)); as[u32](len(d.scopes) - 1); };
+}; }
+fn scope-key(n: ref[LLVMOpaqueMetadata]) -> u64 = md::address-of(n) | typed[u64](1);
+fn new-place!(d: ref[Debug], x: Place) -> u32 { push!(borrow(d.places), x); as[u32](len(d.places) - 1); }
+# Of LLVM's node, or none if there is none.
+fn place(d: ref[Debug], n: ref[LLVMOpaqueMetadata]) -> u32 {
+  if(md::none?(n), dw::NONE, bind { was = entry-of(d, n); } {
+    if(was != dw::NONE, was, bind { above = place(d, llvm::LLVMDILocationGetInlinedAt(n)); where = llvm::LLVMDILocationGetScope(n); } {
+      bind { x = new-place!(d, make Place {
+        scope = scope-number(d, where); file = file(d, llvm::LLVMDIScopeGetFile(where));
+        line = as[i64](llvm::LLVMDILocationGetLine(n)); column = as[i64](llvm::LLVMDILocationGetColumn(n)); above = above;
+      }); } { know!(d, n, x); x; };
+    });
+  });
+}
+# A place in a function whose code was put where `call` is.
+fn inlined-at(d: ref[Debug], there: u32, call: u32) -> u32 { choose {
+  there == dw::NONE => call;
+  call == dw::NONE => there;
+  under-get(d, pair(there, call)) != dw::NONE => under-get(d, pair(there, call));
+  else => bind { var x = d.places[as[i64](there)]; } {
+    set x.above = inlined-at(d, x.above, call);
+    bind { r = new-place!(d, x); } { under-set!(d, pair(there, call), r); r; };
+  };
+}; }
+# What code was marked with: a node's address, or, with this bit, the number of a
+# pair that the optimizer made, of places marked so themselves.
+const OF-PAIR = typed[u64](0x8000000000000000);
+fn marked(d: ref[Debug], mark: u64, pairs: ref[u64]) -> u32 {
+  if((mark & OF-PAIR) == typed[u64](0), place(d, md::node-at(mark)),
+     bind { k = as[i64](mark ^ OF-PAIR); } {
+       when(d.inlined[k] == dw::NONE) {
+         put(borrow(d.inlined), k, inlined-at(d, marked(d, read(offset(pairs, 2 * k)), pairs), marked(d, read(offset(pairs, 2 * k + 1)), pairs)));
+       };
+       d.inlined[k];
+     });
+}
+
+# ---------------------------------------------------------------- blocks of code
+
+entry lexical-block(d: ref[Debug], of: u32) under of : lexical-block { }
+entry inlined(d: ref[Debug], of: u32, f: ref[LLVMOpaqueMetadata], call: Place) under of : inlined-subroutine {
+  abstract-origin = refers(shared(d, f));
+  call-file = some(call.file);
+  call-line = some(call.line);
+  call-column = some(call.column);
+}
+const OF-BLOCK = typed[u64](0);      # what a pair is of, in `here`
+const OF-VARIABLE = typed[u64](0x8000000000000000);
+const OF-VALUE = typed[u64](0x4000000000000000);
+fn block-key(scope: u32, above: u32) -> u64 = OF-BLOCK | pair(scope, above);
+fn block-of(d: ref[Debug], scope: u32, above: u32) -> i64 {
+  bind { was = here-get(d, block-key(scope, above)); } {
+    if(was != dw::NONE, as[i64](was), bind { n = d.scopes[as[i64](scope)]; } { choose {
+      kind(n) == llvm::LLVMDILexicalBlockMetadataKind => bind { up = block-of(d, scope-number(d, operand(d, n, SCOPE)), above); } {
+        new-block!(d, block-key(scope, above), lexical-block(d, d.blocks[up].entry), up);
+      };
+      kind(n) == llvm::LLVMDISubprogramMetadataKind and above != dw::NONE => bind { call = d.places[as[i64](above)]; } {
+        bind { up = block-of(d, call.scope, call.above); } { new-block!(d, block-key(scope, above), inlined(d, d.blocks[up].entry, n, call), up); };
+      };
+      else => do { panic("a scope of another function in the debugging metadata: {}", md::printed(d.context, n)); 0; };
+    }; });
+  };
+}
+fn new-block!(d: ref[Debug], key: u64, e: u32, above: i64) -> i64 {
+  push!(borrow(d.blocks), make Block { entry = e; above = above; first = 0 - 1; last = 0 - 1; });
+  here-set!(d, key, as[u32](len(d.blocks) - 1));
+  len(d.blocks) - 1;
+}
+# Code of a block is code of those it is in.
+fn include!(d: ref[Debug], k: i64, from: i64, to: i64) -> void {
+  bind { b = element(address(d, blocks), k); } {
+    if(b.last >= 0 and d.spans[b.last].to == from, set element(address(d, spans), b.last).to = to, do {
+      push!(borrow(d.spans), make Span { from = from; to = to; next = 0 - 1; });
+      if(b.last < 0, set b.first = len(d.spans) - 1, set element(address(d, spans), b.last).next = len(d.spans) - 1);
+      set b.last = len(d.spans) - 1;
+    });
+    when(b.above >= 0) { include!(d, b.above, from, to); };
+  };
+}
+fn place-blocks!(d: ref[Debug], symbol: u32) -> void {
+  for b in d.blocks {
+    when(b.above >= 0) {
+      if(b.first == b.last, do { when(b.first >= 0) { covers!(d, b.entry, symbol, d.spans[b.first].from, d.spans[b.first].to); }; }, do {
+        dw::place!(address(d, tree), b.entry, dw::AT-ranges, dw::size(address(d, ranges)));
+        when(d.apart) { dw::count-from!(address(d, ranges), d.first, d.base); };
+        bind { var k = b.first; } {
+          while(k >= 0) {
+            dw::put8!(address(d, ranges), d.spans[k].from - d.base);
+            dw::put8!(address(d, ranges), d.spans[k].to - d.base);
+            set k = d.spans[k].next;
+          };
+        };
+        dw::end-list!(address(d, ranges));
+      });
+    };
+  };
+}
+fn covers!(d: ref[Debug], e: u32, symbol: u32, from: i64, to: i64) -> void {
+  dw::code!(address(d, tree), e, dw::AT-low-pc, symbol, from);
+  dw::word!(address(d, tree), e, dw::AT-high-pc, to - from);
+}
+
+# ---------------------------------------------------------------- what variables are
+
+# LLVM's own operations, which are none of DWARF's.
+const FRAGMENT = 0x1000;
+fn operation-named(x: String) -> i64 = choose {
+  x == "DW_OP_deref" => dw::OP-deref;
+  x == "DW_OP_constu" => dw::OP-constu;
+  x == "DW_OP_consts" => dw::OP-consts;
+  x == "DW_OP_plus_uconst" => dw::OP-plus-uconst;
+  x == "DW_OP_plus" => dw::OP-plus;
+  x == "DW_OP_minus" => dw::OP-minus;
+  x == "DW_OP_mul" => dw::OP-mul;
+  x == "DW_OP_and" => dw::OP-and;
+  x == "DW_OP_or" => dw::OP-or;
+  x == "DW_OP_xor" => dw::OP-xor;
+  x == "DW_OP_shl" => dw::OP-shl;
+  x == "DW_OP_shr" => dw::OP-shr;
+  x == "DW_OP_shra" => dw::OP-shra;
+  x == "DW_OP_neg" => dw::OP-neg;
+  x == "DW_OP_not" => dw::OP-not;
+  x == "DW_OP_stack_value" => dw::OP-stack-value;
+  x == "DW_OP_LLVM_fragment" => FRAGMENT;
+  x == "DW_ATE_address" => 1;
+  x == "DW_ATE_boolean" => 2;
+  x == "DW_ATE_float" => 4;
+  x == "DW_ATE_signed" => 5;
+  x == "DW_ATE_signed_char" => 6;
+  x == "DW_ATE_unsigned" => 7;
+  x == "DW_ATE_unsigned_char" => 8;
+  x == "DW_ATE_UTF" => 16;
+  else => 0;
+};
+fn finding(d: ref[Debug], s: ref[held::State], x: ref[LLVMOpaqueMetadata]) -> i64 {
+  bind { was = entry-of(d, x); } {
+    if(was != dw::NONE, as[i64](was), bind { text = md::printed(d.context, x); at = len(d.operations); } {
+      bind { all = md::listed(text); var r = make Finding { at = at; count = 0; bit = 0 - 1; bits = 0; }; } {
+        for k in range(0, md::parts(all)) {
+          bind { one = md::part(all, k); } {
+            bind { n = if(md::number?(one), md::digits(one), operation-named(one)); } {
+              when(n == 0 and not(md::number?(one))) { held::fault!(s, "operation that finds a variable", llvm::LLVMMetadataAsValue(d.context, x)); };
+              push!(borrow(d.operations), n);
+            };
+          };
+        };
+        set r.count = len(d.operations) - at;
+        when(r.count >= 3 and d.operations[at + r.count - 3] == FRAGMENT) {
+          set r.bit = d.operations[at + r.count - 2]; set r.bits = d.operations[at + r.count - 1]; set r.count = r.count - 3;
+          when((r.bit | r.bits) % 8 != 0) { held::fault!(s, "piece of a variable", llvm::LLVMMetadataAsValue(d.context, x)); };
+        };
+        push!(borrow(d.findings), r);
+        know!(d, x, as[u32](len(d.findings) - 1));
+        md::forget(text);
+        len(d.findings) - 1;
+      };
+    });
+  };
+}
+
+# What is said where in function `f`, whose body was read: values that variables
+# are found by are followed through the code, if they are `followed`. The optimizer
+# does not follow any yet, so what it compiled has all its variables and their
+# types, each without a place to find it.
+fn prepare!(d: ref[Debug], s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], follow: bool) -> void {
+  here-reset!(d);
+  clear!(borrow(d.sayings)); clear!(borrow(d.variables));
+  set d.tracked = 0;
+  bind { var b = llvm::LLVMGetFirstBasicBlock(f); } {
+    while(not(llvm::no-block?(b))) {
+      bind { var i = llvm::LLVMGetFirstInstruction(b); } {
+        while(not(llvm::nothing?(i))) {
+          bind { var r = llvm::LLVMGetFirstDbgRecord(i); } { while(not(md::no-record?(r))) { said!(d, s, r, follow); set r = llvm::LLVMGetNextDbgRecord(r); }; };
+          set i = llvm::LLVMGetNextInstruction(i);
+        };
+      };
+      set b = llvm::LLVMGetNextBasicBlock(b);
+    };
+  };
+}
+fn said!(d: ref[Debug], s: ref[held::State], r: ref[llvm::LLVMOpaqueDbgRecord], follow: bool) -> void {
+  bind { how = llvm::LLVMDbgRecordGetKind(r); } { choose {
+    how == llvm::LLVMDbgRecordLabel => do { };
+    how == llvm::LLVMDbgRecordDeclare or how == llvm::LLVMDbgRecordValue => bind { v = llvm::LLVMDbgVariableRecordGetValue(r, typed[u32](0)); } {
+      unless(llvm::nothing?(v) or llvm::LLVMIsUndef(v) != typed[i32](0)) { saying!(d, s, r, v, how == llvm::LLVMDbgRecordValue, follow); };
+    };
+    else => held::fault!(s, "kind of debugging record", llvm::LLVMMetadataAsValue(d.context, llvm::LLVMDbgVariableRecordGetVariable(r)));
+  }; };
+}
+fn saying!(d: ref[Debug], s: ref[held::State], r: ref[llvm::LLVMOpaqueDbgRecord], v: ref[llvm::LLVMOpaqueValue], is-value: bool, follow: bool) -> void {
+  bind {
+    number = follow and is-value and (constant?(v) or llvm::LLVMGetValueKind(v) == llvm::LLVMConstantPointerNullValueKind) and not(wide?(s, v));
+    x = if(follow, held::values-get(s, llvm::address-of(v)), held::none());
+    there = place(d, llvm::LLVMDbgRecordGetDebugLoc(r));
+    node = llvm::LLVMDbgVariableRecordGetVariable(r);
+  } {
+    bind { word = if(number or held::none?(x) or held::words(s, x.type) != 1, held::NO-WORD, held::word(s, x)); } {
+      bind { one = make Saying {
+        variable = variable(d, node, there); is-value = is-value; number? = number;
+        number = if(number and constant?(v), llvm::LLVMConstIntGetZExtValue(v), typed[u64](0));
+        word = word; wide = wide?(s, v); plus = 0;
+        finding = finding(d, s, llvm::LLVMDbgVariableRecordGetExpression(r));
+        tracked = if(word == held::NO-WORD or to::on-stack?(s.h, word), 0 - 1, followed(d, s, word)); next = 0 - 1;
+      }; } {
+        # One said again, on another way through the code, is where it was.
+        unless(said?(d, one)) {
+          bind { x = element(address(d, variables), one.variable); } {
+            push!(borrow(d.sayings), one);
+            if(x.last < 0, set x.first = len(d.sayings) - 1, set element(address(d, sayings), x.last).next = len(d.sayings) - 1);
+            set x.last = len(d.sayings) - 1;
+          };
+        };
+      };
+    };
+  };
+}
+fn wide?(s: ref[held::State], v: ref[llvm::LLVMOpaqueValue]) -> bool = held::type-of-number(s, held::llvm-type(s, llvm::LLVMTypeOf(v))).bytes > 8;
+fn followed(d: ref[Debug], s: ref[held::State], word: u32) -> i64 {
+  bind { key = pair(word, dw::NONE) | OF-VALUE; } {
+    bind { was = here-get(d, key); } {
+      if(was != dw::NONE, as[i64](was), do { to::track(s.h, word); here-set!(d, key, as[u32](d.tracked)); set d.tracked = d.tracked + 1; d.tracked - 1; });
+    };
+  };
+}
+fn variable(d: ref[Debug], node: ref[LLVMOpaqueMetadata], there: u32) -> i64 {
+  bind { above = if(there == dw::NONE, dw::NONE, d.places[as[i64](there)].above); } {
+    bind { key = OF-VARIABLE | pair(scope-number(d, node), above); } {
+      bind { was = here-get(d, key); } {
+        if(was != dw::NONE, as[i64](was), do {
+          push!(borrow(d.variables), make Variable { node = node; block = block-key(scope-number(d, operand(d, node, 0)), above); first = 0 - 1; last = 0 - 1; });
+          here-set!(d, key, as[u32](len(d.variables) - 1));
+          len(d.variables) - 1;
+        });
+      };
+    };
+  };
+}
+fn said?(d: ref[Debug], x: Saying) -> bool {
+  bind { var k = d.variables[x.variable].first; var r = false; } {
+    while(k >= 0 and not(r)) {
+      bind { y = d.sayings[k]; } {
+        when(y.is-value == x.is-value and y.number? == x.number? and y.number == x.number and y.word == x.word and y.finding == x.finding) { set r = true; };
+        set k = y.next;
+      };
+    };
+    r;
+  };
+}
+
+# ---------------------------------------------------------------- where variables are
+
+# How to find what is said of a variable, while the value followed is at `where`:
+# 1 above 56 bits and a register, or from the frame; 0 is nowhere.
+const IN-REGISTER = typed[u64](1);
+const FRAME-REGISTER = 29;
+fn from-frame!(out: ref[dw::Section], at: i64) -> void { dw::byte!(out, dw::OP-fbreg); dw::signed!(out, at); }
+fn added!(out: ref[dw::Section], n: i64) -> void { when(n != 0) { dw::byte!(out, dw::OP-consts); dw::signed!(out, n); dw::byte!(out, dw::OP-plus); }; }
+fn find!(d: ref[Debug], x: Saying, where: u64, out: ref[dw::Section]) -> void {
+  bind { how = d.findings[x.finding]; } {
+    bind { plain = x.is-value and x.plus == 0 and how.count == 0; register = as[i64](where & typed[u64](0xFFFFFFFF)); } { choose {
+      x.number? => do { dw::byte!(out, dw::OP-constu); dw::unsigned!(out, x.number); then!(d, x, how, out); };
+      x.word == held::NO-WORD => do { };
+      x.tracked < 0 => bind { at = to::stack-offset(d.h, x.word); } { when(at != 0) { from-frame!(out, at + x.plus); then!(d, x, how, out); }; };
+      where == typed[u64](0) => do { };
+      (where >> typed[u64](56)) == IN-REGISTER => choose {
+        register >= 32 or x.wide => do { };
+        plain => dw::byte!(out, dw::OP-reg0 + register);
+        else => do { dw::byte!(out, dw::OP-breg0 + register); dw::signed!(out, x.plus); then!(d, x, how, out); };
+      };
+      else => do {
+        from-frame!(out, to::signed-half(where));
+        unless(plain) { dw::byte!(out, dw::OP-deref); added!(out, x.plus); then!(d, x, how, out); };
+      };
+    }; };
+  };
+}
+# And what is done with it then.
+fn then!(d: ref[Debug], x: Saying, how: Finding, out: ref[dw::Section]) -> void {
+  bind { var value = x.is-value; var k = how.at; end = how.at + how.count; } {
+    while(k < end) {
+      bind { code = d.operations[k]; } { choose {
+        code == dw::OP-stack-value => set value = true;
+        code == dw::OP-deref and value and k + 1 == end => set value = false;
+        code == dw::OP-plus-uconst or code == dw::OP-constu => do { dw::byte!(out, code); dw::unsigned!(out, dw::bits(d.operations[k + 1])); set k = k + 1; };
+        code == dw::OP-consts => do { dw::byte!(out, code); dw::signed!(out, d.operations[k + 1]); set k = k + 1; };
+        else => dw::byte!(out, code);
+      }; };
+      set k = k + 1;
+    };
+    when(value) { dw::byte!(out, dw::OP-stack-value); };
+  };
+}
+
+# Where the values followed are: rows of which, from where in the code, and where.
+record Moves { rows: ref[u64]; count: i64; }
+fn move-of(m: Moves, k: i64) -> i64 = p::cast(i64, read(offset(m.rows, 3 * k)));
+fn move-from(m: Moves, k: i64) -> i64 = p::cast(i64, read(offset(m.rows, 3 * k + 1)));
+fn move-to(m: Moves, k: i64) -> u64 = read(offset(m.rows, 3 * k + 2));
+fn where-at(m: Moves, tracked: i64, at: i64) -> u64 {
+  bind { var r = typed[u64](0); } {
+    when(tracked >= 0) { for k in range(0, m.count) { when(move-of(m, k) == tracked and move-from(m, k) <= at) { set r = move-to(m, k); }; }; };
+    r;
+  };
+}
+
+# The pieces of a variable in order, or the first of what it is said to be whole.
+fn pieces!(d: ref[Debug], v: Variable, out: mut[list[i64]]) -> void {
+  bind { var k = v.first; } { while(k >= 0) { push!(borrow(out), k); set k = d.sayings[k].next; }; };
+  when(len(out) > 1 and piece(d, out[0]).bit < 0) { truncate(out, 1); };
+  for i in range(1, len(out)) {
+    bind { x = out[i]; var j = i; } {
+      while(j > 0 and piece(d, out[j - 1]).bit > piece(d, x).bit) { put(borrow(out), j, out[j - 1]); set j = j - 1; };
+      put(borrow(out), j, x);
+    };
+  };
+}
+fn piece(d: ref[Debug], k: i64) -> Finding = d.findings[d.sayings[k].finding];
+# The points in the code where any of them moves, in order, each once.
+fn points!(d: ref[Debug], m: Moves, pieces: mut[list[i64]], size: i64, out: mut[list[i64]]) -> void {
+  push!(borrow(out), 0);
+  for k in range(0, m.count) {
+    when(move-from(m, k) < size and move-from(m, k) > 0 and (any j in range(0, len(pieces)) : d.sayings[pieces[j]].tracked == move-of(m, k))) { insert!(borrow(out), move-from(m, k)); };
+  };
+  push!(borrow(out), size);
+}
+fn insert!(out: mut[list[i64]], x: i64) -> void {
+  bind { var at = len(out); } {
+    while(out[at - 1] > x) { set at = at - 1; };
+    unless(out[at - 1] == x) {
+      push!(borrow(out), x);
+      bind { var k = len(out) - 1; } { while(k > at) { put(borrow(out), k, out[k - 1]); set k = k - 1; }; };
+      put(borrow(out), at, x);
+    };
+  };
+}
+# All of its pieces at once, those that are nowhere too, if any is anywhere.
+fn whole!(d: ref[Debug], m: Moves, pieces: mut[list[i64]], at: i64, out: ref[dw::Section]) -> bool {
+  bind { var bit = 0; var found = false; } {
+    for k in pieces {
+      bind { how = piece(d, k); before = dw::size(out); } {
+        when(how.bit > bit) { dw::byte!(out, dw::OP-piece); dw::unsigned!(out, dw::bits((how.bit - bit) / 8)); };
+        unless(how.bit >= 0 and how.bit < bit) {
+          bind { from = dw::size(out); } {
+            find!(d, d.sayings[k], where-at(m, d.sayings[k].tracked, at), out);
+            when(dw::size(out) > from) { set found = true; };
+          };
+          when(how.bit >= 0) { dw::byte!(out, dw::OP-piece); dw::unsigned!(out, dw::bits(how.bits / 8)); set bit = how.bit + how.bits; };
+        };
+      };
+    };
+    found;
+  };
+}
+fn locate!(d: ref[Debug], e: u32, v: Variable, m: Moves, at: i64, size: i64) -> void {
+  bind { var pieces = list[i64]; var points = list[i64]; var how = dw::section(); out = address(d, locations); start = dw::size(address(d, locations)); } {
+    pieces!(d, v, borrow(pieces));
+    points!(d, m, borrow(pieces), size, borrow(points));
+    for k in range(0, len(points) - 1) {
+      dw::empty!(borrow(how));
+      when(whole!(d, m, borrow(pieces), points[k], borrow(how))) {
+        if(len(points) == 2, dw::expression!(address(d, tree), e, dw::AT-location, borrow(how), dw::NONE), do {
+          when(d.apart and dw::size(out) == start) { dw::count-from!(out, d.first, d.base); };
+          dw::put8!(out, at - d.base + points[k]);
+          dw::put8!(out, at - d.base + points[k + 1]);
+          dw::put2!(out, dw::size(borrow(how)));
+          dw::copied!(out, borrow(how), 0, dw::size(borrow(how)));
+        });
+      };
+    };
+    when(dw::size(out) != start) { dw::end-list!(out); dw::place!(address(d, tree), e, dw::AT-location, start); };
+    free!(borrow(pieces)); free!(borrow(points)); dw::free-section!(borrow(how));
+  };
+}
+entry local(d: ref[Debug], of: u32, v: ref[LLVMOpaqueMetadata], argument: bool, artificial: bool) under of : (if(argument, dw::TAG-formal-parameter, dw::TAG-variable)) {
+  name = text(text(d, v, VARIABLE-NAME));
+  decl-file = some(file(d, llvm::LLVMDIVariableGetFile(v)));
+  decl-line = some(as[i64](llvm::LLVMDIVariableGetLine(v)));
+  artificial = flag() when artificial;
+  type = refers(type(d, operand(d, v, VARIABLE-TYPE)));
+}
+fn locals!(d: ref[Debug], symbol: u32, at: i64, size: i64) -> void {
+  bind { var n = 0; } {
+    bind { rows = to::debug-data(d.h, symbol, typed[i32](1), borrow(n)); } {
+      for v in d.variables {
+        bind { b = here-get(d, v.block); } {
+          # A scope without code has nothing to show.
+          unless(b == dw::NONE) {
+            bind { all = md::printed(d.context, v.node); } {
+              bind { e = local(d, d.blocks[as[i64](b)].entry, v.node, len(md::said(all, "arg")) > 0, contains?(md::said(all, "flags"), "DIFlagArtificial")); } {
+                md::forget(all);
+                locate!(d, e, v, make Moves { rows = rows; count = n / 3; }, at, size);
+              };
+            };
+          };
+        };
+      };
+    };
+  };
+}
+
+# ---------------------------------------------------------------- a function
+
+# Of one that was compiled: its entry, lines, blocks and, if asked for, variables.
+fn function!(d: ref[Debug], f: ref[LLVMOpaqueMetadata], symbol: u32, with-locals: bool) -> void {
+  bind { at = to::symbol-offset(d.h, symbol); size = to::symbol-size(d.h, symbol); } {
+    when(d.apart) { push!(borrow(d.code), make Covered { symbol = symbol; at = at; size = size; }); };
+    when(d.first == dw::NONE or d.apart) { set d.first = symbol; set d.base = at; };
+    set d.end = at + size;
+    unless(md::none?(f)) {
+      unless(with-locals) { here-reset!(d); };
+      clear!(borrow(d.blocks)); clear!(borrow(d.spans));
+      bind { e = subprogram(d, space(d, operand(d, f, SCOPE)), f, false); } {
+        covers!(d, e, symbol, at, at + size);
+        bind { var frame = dw::section(); } {
+          dw::byte!(borrow(frame), dw::OP-reg0 + FRAME-REGISTER);
+          dw::expression!(address(d, tree), e, dw::AT-frame-base, borrow(frame), dw::NONE);
+          dw::free-section!(borrow(frame));
+        };
+        new-block!(d, block-key(scope-number(d, f), dw::NONE), e, 0 - 1);
+        lines!(d, f, symbol, at, size);
+        place-blocks!(d, symbol);
+        when(with-locals) { locals!(d, symbol, at, size); };
+      };
+    };
+  };
+}
+fn lines!(d: ref[Debug], f: ref[LLVMOpaqueMetadata], symbol: u32, at: i64, size: i64) -> void {
+  bind { var n = 0; var pair-count = 0; l = address(d, lines); } {
+    bind { rows = to::debug-data(d.h, symbol, typed[i32](0), borrow(n)); pairs = to::inlined-places(d.h, symbol, borrow(pair-count)); } {
+      clear!(borrow(d.inlined));
+      for _k in range(0, pair-count) { push!(borrow(d.inlined), dw::NONE); };
+      dw::begin-lines!(l, symbol, at);
+      # What comes before a function's own code is at where it begins.
+      when(n == 0 or row-from(rows, 0) != 0) { begins!(d, f); };
+      for k in range(0, n / 2) {
+        bind { from = row-from(rows, k); to = if(2 * k + 2 < n, row-from(rows, k + 1), size); there = marked(d, read(offset(rows, 2 * k + 1)), pairs); } {
+          unless(from == to or there == dw::NONE) {
+            bind { x = d.places[as[i64](there)]; } {
+              when(x.file != 0) { dw::row!(l, from, x.file, x.line, x.column, true); };
+              include!(d, block-of(d, x.scope, x.above), at + from, at + to);
+            };
+          };
+        };
+      };
+      dw::end-lines!(l, size);
+    };
+  };
+}
+fn row-from(rows: ref[u64], k: i64) -> i64 = p::cast(i64, read(offset(rows, 2 * k)));
+fn begins!(d: ref[Debug], f: ref[LLVMOpaqueMetadata]) -> void {
+  bind { where = file(d, llvm::LLVMDIScopeGetFile(f)); } { when(where != 0) { dw::row!(address(d, lines), 0, where, as[i64](llvm::LLVMDISubprogramGetLine(f)), 0, false); }; };
+}
+
+# ---------------------------------------------------------------- the unit
+
+const RUST = 0x1C;
+const UNIT-PRODUCER = 1;
+const UNIT-TYPES = 4;
+const UNIT-KEPT = 5;
+entry compile-unit(d: ref[Debug], u: ref[LLVMOpaqueMetadata], f: ref[LLVMOpaqueMetadata]) under dw::NONE : compile-unit {
+  producer = text(text(d, u, UNIT-PRODUCER));
+  language = half(RUST);
+  name = text(text(d, f, 0));
+  comp-dir = text(text(d, f, 1));
+  then file(d, f);
+  stmt-list = place(0);
+}
+# Begun before any function, if the module has a unit; and whether it has variables
+# in it, and not only lines. Where modules were joined there are several of LLVM's
+# units, and here one that speaks for all: every path in it is whole.
+fn begin!(d: ref[Debug], s: ref[held::State], apart: bool) -> void {
+  set d.apart = apart;
+  set d.unit = md::unit(s.module, 0);
+  to::enable-debug(s.h);
+  compile-unit(d, d.unit, llvm::LLVMDIScopeGetFile(d.unit));
+  for k in range(0, md::units(s.module)) { types-of!(d, md::unit(s.module, k)); };
+}
+fn types-of!(d: ref[Debug], u: ref[LLVMOpaqueMetadata]) -> void {
+  for k in range(0, parts(d, u, UNIT-TYPES)) { type(d, part(d, u, UNIT-TYPES, k)); };
+  for k in range(0, parts(d, u, UNIT-KEPT)) { when(type?(part(d, u, UNIT-KEPT, k))) { type(d, part(d, u, UNIT-KEPT, k)); }; };
+}
+fn full?(d: ref[Debug], s: ref[held::State]) -> bool = any k in range(0, md::units(s.module)): says-all?(d, md::unit(s.module, k));
+fn says-all?(d: ref[Debug], u: ref[LLVMOpaqueMetadata]) -> bool {
+  bind { all = md::printed(d.context, u); } { bind { r = md::said(all, "emissionKind") == "FullDebug"; } { md::forget(all); r; }; };
+}
+
+entry global(d: ref[Debug], of: u32, v: ref[LLVMOpaqueMetadata], how: ref[dw::Section], symbol: u32) under of : variable {
+  name = text(text(d, v, VARIABLE-NAME));
+  linkage-name = text(text(d, v, GLOBAL-LINKAGE-NAME));
+  decl-file = some(file(d, llvm::LLVMDIVariableGetFile(v)));
+  decl-line = some(as[i64](llvm::LLVMDIVariableGetLine(v)));
+  then bind { all = md::printed(d.context, v); } {
+    unless(md::said(all, "isLocal") == "true") { dw::flag!(address(d, tree), self, dw::AT-external); };
+    md::forget(all);
+  };
+  type = refers(type(d, operand(d, v, VARIABLE-TYPE)));
+  location = expression(how, symbol);
+}
+fn globals!(d: ref[Debug], s: ref[held::State]) -> void {
+  bind { var g = llvm::LLVMGetFirstGlobal(s.module); } {
+    while(not(llvm::nothing?(g))) {
+      when(llvm::LLVMIsDeclaration(g) == typed[i32](0)) {
+        bind { var k = 0; var x = md::attached(g, 0); own = llvm::LLVMIsThreadLocal(g) != typed[i32](0); } {
+          while(not(md::none?(x))) {
+            bind { var how = dw::section(); v = operand(d, x, 0); } {
+              dw::byte!(borrow(how), if(own, dw::OP-const8u, dw::OP-addr));
+              dw::put8!(borrow(how), 0);
+              when(own) { dw::byte!(borrow(how), dw::OP-form-tls-address); };
+              global(d, space(d, operand(d, v, 0)), v, borrow(how), held::symbols-get(s, llvm::address-of(g)));
+              dw::free-section!(borrow(how));
+            };
+            set k = k + 1;
+            set x = md::attached(g, k);
+          };
+        };
+      };
+      set g = llvm::LLVMGetNextGlobal(g);
+    };
+  };
+}
+
+# When all is compiled: the sections.
+fn finish!(d: ref[Debug], s: ref[held::State]) -> void {
+  choose {
+    len(d.code) > 0 => do {
+      dw::place!(address(d, tree), dw::UNIT, dw::AT-ranges, dw::size(address(d, ranges)));
+      for c in d.code { dw::count-from!(address(d, ranges), c.symbol, c.at); dw::put8!(address(d, ranges), 0); dw::put8!(address(d, ranges), c.size); };
+      dw::end-list!(address(d, ranges));
+    };
+    d.first != dw::NONE => covers!(d, dw::UNIT, d.first, d.base, d.end);
+    else => do { };
+  };
+  globals!(d, s);
+  dw::finish!(address(d, tree));
+  bind { var table = dw::section(); t = address(d, tree); } {
+    dw::write-lines!(address(d, lines), borrow(table));
+    section!(d, "__debug_info", address(t, info));
+    section!(d, "__debug_abbrev", address(t, abbreviations));
+    section!(d, "__debug_str", address(address(t, strings), all));
+    section!(d, "__debug_line", borrow(table));
+    section!(d, "__debug_ranges", address(d, ranges));
+    section!(d, "__debug_loc", address(d, locations));
+    dw::free-section!(borrow(table));
+  };
+}
+fn section!(d: ref[Debug], name: String, x: ref[dw::Section]) -> void {
+  when(dw::size(x) > 0) {
+    bind { into = to::debug-section(d.h, name, x.bytes.data, dw::size(x)); } {
+      for r in x.relocs { if(r.code, to::debug-reloc(d.h, into, r.at, r.symbol), to::reloc(d.h, into, r.at, r.symbol, 0)); };
+    };
+  };
+}

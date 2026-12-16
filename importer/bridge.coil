@@ -41,6 +41,8 @@
     (when (> level 1) (set! (.exact-floats (.settings (.module unit))) true))
     (unwind/init! (field unit ta))
     (p/cast u64 unit)))
+(defn allow-threads [(h u64) (count (ptr i64))] (-> void)
+  (when (>= (.level (u h)) 2) (set! (.allowed (.module (u h))) count)))
 (defn release [(h u64)] (-> void)
   (if (< (.level (u h)) 2)
       (a64/work-free! (.work (u h)))
@@ -133,8 +135,8 @@
         (a64/module-add! (.module (u h)) saved s (!= never 0) (!= always 0) (!= private 0))
         (push! (mut (field (u h) functions)) (FunctionInfo :text text)))))
 
-;;; rustc already parallelizes units. Compile one wave at a time inside
-;;; this worker, following the actual references left after inlining.
+;;; Compile one wave at a time, on as many threads as rustc has for this unit
+;;; beside its others, following the actual references left after inlining.
 ;;; Nonlocal or address-taken functions (including aliases and data
 ;;; relocations) are roots. Emission order is always the input order.
 (defn finish-module [(h u64)] (-> i64)
@@ -217,40 +219,6 @@
                           (p/cast (ptr (ArrayList u8)) (mut rs)) false)]
       (set! (.imm2 (cir/val (f h) v)) action)
       (free! (mut vs)) (free! (mut fs)) (free! (mut rs)) v)))
-(export-c [create :as "sg_create"])
-(export-c [release :as "sg_release"])
-(export-c [sym :as "sg_sym"])
-(export-c [section :as "sg_section"])
-(export-c [memory-routine :as "sg_memory_routine"])
-(export-c [data :as "sg_data"])
-(export-c [constant :as "sg_constant"])
-(export-c [reloc :as "sg_reloc"])
-(export-c [begin :as "sg_begin"])
-(export-c [finish-function :as "sg_finish_function"])
-(export-c [finish-module :as "sg_finish_module"])
-(export-c [object :as "sg_object"])
-(export-c [bytes :as "sg_bytes"])
-(export-c [block :as "sg_block"])
-(export-c [position :as "sg_position"])
-(export-c [arg :as "sg_arg"])
-(export-c [promises :as "sg_promises"])
-(export-c [vaarea :as "sg_vaarea"])
-(export-c [addr :as "sg_addr"])
-(export-c [slot :as "sg_slot"])
-(export-c [literal :as "sg_literal"])
-(export-c [variable :as "sg_variable"])
-(export-c [varread :as "sg_varread"])
-(export-c [varwrite :as "sg_varwrite"])
-(export-c [offset :as "sg_offset"])
-(export-c [loadmem :as "sg_loadmem"])
-(export-c [storemem :as "sg_storemem"])
-(export-c [emit :as "sg_emit"])
-(export-c [branch :as "sg_branch"])
-(export-c [ifbr :as "sg_ifbr"])
-(export-c [ret :as "sg_ret"])
-(export-c [trap :as "sg_trap"])
-(export-c [switchbr :as "sg_switchbr"])
-(export-c [call :as "sg_call"])
 
 ;;; Machine code where it stands, with each argument in the register `at` names
 ;;; and each result, of CIR type `types`, in the register `from` names. It may
@@ -278,8 +246,6 @@
 ;;; The word `at` bytes into that code names `symbol`, by the assembler's `kind`.
 (defn assembly-fix [(h u64) (call u32) (at u32) (kind u32) (symbol u32)] (-> void)
   (cir/shim-fix! (f h) call at kind symbol))
-(export-c [assembly :as "sg_assembly"])
-(export-c [assembly-fix :as "sg_assembly_fix"])
 
 ;;; A return of several values, each in the next register of its kind.
 (defn returns [(h u64) (n i64) (vals (ptr u32))] (-> void)
@@ -288,12 +254,9 @@
     (cir/ret! (f h) (p/cast (ptr (ArrayList u32)) (mut vs)))
     (free! (mut vs)) (do)))
 (defn result [(h u64) (callv u32) (ordinal i64)] (-> u32) (cir/call-result (f h) callv ordinal))
-(export-c [returns :as "sg_returns"])
-(export-c [result :as "sg_result"])
 
 (defn wide-literal [(h u64) (lo u64) (hi u64)] (-> u32)
   (cir/const! (f h) op/T-I128 lo hi))
-(export-c [wide-literal :as "sg_wide_literal"])
 
 ;;; An LLVM alias of a local definition has its own binding and spelling
 ;;; but shares its target's address. Only plain aliases are admitted.
@@ -302,7 +265,6 @@
     (if (< (.sect t) 0)
         (: 0 i32)
         (do (asm/sym-def! (a h) s (.sect t) (.off t) (.size t)) (: 1 i32)))))
-(export-c [define-alias :as "sg_define_alias"])
 
 ;;; The direct compiler keeps debug rows, frame offsets and tracked values
 ;;; until the next function. The optimizing compiler saves line rows with
@@ -316,12 +278,16 @@
   (cir/set-loc! (f h) token))
 (defn track [(h u64) (value u32)] (-> void)
   (push! (mut (.track (.work (u h)))) value))
+(defn defined? [(h u64) (s u32)] (-> bool) (>= (.sect (asm/sym-at (a h) s)) 0))
 (defn symbol-offset [(h u64) (s u32)] (-> i64) (.off (asm/sym-at (a h) s)))
 (defn symbol-size [(h u64) (s u32)] (-> i64) (.size (asm/sym-at (a h) s)))
 (defn stack-offset [(h u64) (value u32)] (-> i64)
   (let [slot (cir/val (f h) value)]
     (if (= (cast i64 (.op slot)) op/OP-ALLOCA)
         (get (.objects (.out (.work (u h)))) (cast i64 (.next slot))) 0)))
+(defn on-stack? [(h u64) (value u32)] (-> bool) (= (cast i64 (.op (cir/val (f h) value))) op/OP-ALLOCA))
+;;; The low 32 bits of a place, with their sign.
+(defn signed-half [(x u64)] (-> i64) (cast i64 (p/cast i32 (p/cast u32 x))))
 (defn debug-data [(h u64) (symbol u32) (locations i32) (count (ptr i64))] (-> (ptr u64))
   (let [out (if (< (.level (u h)) 2) (field (.work (u h)) out)
                 (elem (mut (.compiled (.module (u h)))) (cast i64 symbol)))
@@ -338,29 +304,17 @@
             n (len (p/load pairs))]
         (p/store! count (/ n 2))
         (if (= n 0) (p/cast (ptr u64) 0) (elem pairs 0)))))
-(export-c [inlined-places :as "sg_inlined_places"])
-(defn debug-section [(h u64) (name (ptr i8)) (data (ptr u8)) (n i64)] (-> i64)
+(defn debug-section [(h u64) (name String) (data (ptr u8)) (n i64)] (-> i64)
   (let [sect (len (.sects (a h)))]
-    (push! (mut (.sects (a h))) (asm/mk-section "__DWARF" (str/from-cstr name) 0 (: 0x02000000 u32)))
+    (push! (mut (.sects (a h))) (asm/mk-section "__DWARF" name 0 (: 0x02000000 u32)))
     (buf/emit-bytes! (asm/sect-buf (a h) sect) data n)
     sect))
 (defn debug-reloc [(h u64) (sect i64) (off i64) (symbol u32)] (-> void)
   (asm/reloc! (a h) sect off symbol unwind/R-TEXT64 0))
-(export-c [enable-debug :as "sg_enable_debug"])
 ;;; Every function of the unit has a frame record, for who walks the stack by them.
 (defn keep-frames [(h u64)] (-> void) (set! (.keep-frame-pointer (a h)) true))
-(export-c [keep-frames :as "sg_keep_frames"])
 ;;; The function begun may be what a library routine is made of.
 (defn no-routines [(h u64)] (-> void) (set! (.no-routines (f h)) true))
-(export-c [no-routines :as "sg_no_routines"])
-(export-c [set-location :as "sg_set_location"])
-(export-c [track :as "sg_track"])
-(export-c [symbol-offset :as "sg_symbol_offset"])
-(export-c [symbol-size :as "sg_symbol_size"])
-(export-c [stack-offset :as "sg_stack_offset"])
-(export-c [debug-data :as "sg_debug_data"])
-(export-c [debug-section :as "sg_debug_section"])
-(export-c [debug-reloc :as "sg_debug_reloc"])
 ;;; The function just read, as text, if `SG_SHOW` is its name.
 (defn show [(h u64)] (-> void)
   (let [name (libc/getenv c"SG_SHOW")]

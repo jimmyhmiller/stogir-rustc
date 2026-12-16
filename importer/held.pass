@@ -136,10 +136,16 @@ record State {
   # The block being filled, and where a function's unnamed arguments are.
   block: u32;
   variadic: u32 = NO-WORD;
+  # Whether the module says what it was made from, and of its variables too.
+  described: bool;
+  variables: bool;
   # The machine whose assembly this may hold, and what the module's own was made.
   cpu: String = "";
   features: String = "";
   embedded: object::Object = object::object();
+  # The module for LTO to read, to be put in the object, if it has a size.
+  bitcode: ref[u8] = as[ref[u8]](typed[u64](0));
+  bitcode-size: i64 = 0;
   # How many names were made here, and how many functions compiled.
   unnamed: i64;
   functions: i64;
