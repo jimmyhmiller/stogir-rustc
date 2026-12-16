@@ -34,9 +34,10 @@ base["SDKROOT"] = subprocess.check_output([root / "tools/sdk.sh"], text=True).st
 sysroot = subprocess.check_output(["rustc", channel, "--print", "sysroot"], text=True).strip()
 # The machine, system and so on that a test may be for or not.
 HERE = {"aarch64", "apple", "macos", "unix", "64bit", "arm64", "stable-host", "endian-little", host}
-SANITIZERS = "needs-sanitizer"
+# The sanitizers there are for it that LLVM's passes and a library are all of.
+SANITIZERS = {f"needs-sanitizer-{x}" for x in ("support", "address", "leak", "thread", "realtime")}
 # What LLVM does for the whole session, as was asked of it by name.
-LLVMS = re.compile(r"-C *passes|-Z *(llvm-plugins|sanitizer|autodiff|offload|instrument-xray)|-C *(instrument-coverage|profile-)|linker-plugin-lto")
+LLVMS = re.compile(r"-Z *(llvm-plugins|autodiff|offload|instrument-xray)|-Z *sanitizer=\S*(cfi|shadow|safestack|memtag)|-C *profile-|linker-plugin-lto")
 
 # The C functions that the tests of calls call, from beside the tests.
 helpers = tempfile.TemporaryDirectory(prefix="ui-helpers-", dir=build)
@@ -67,7 +68,7 @@ def elsewhere(said):
     # A test that the LLVM backend is not given is not given to this one either.
     if any("llvm" in x.split() for x in said.get("ignore-backends", [])):
         return True
-    return any(d.startswith(SANITIZERS) or d in ("needs-profiler-runtime", "needs-enzyme", "needs-offload", "needs-git-hash",
+    return any((d.startswith("needs-sanitizer") and d not in SANITIZERS) or d in ("needs-enzyme", "needs-offload", "needs-git-hash",
                                                  "needs-force-clang-based-tests", "needs-rust-lld") for d in said)
 
 
@@ -161,6 +162,9 @@ def outcome(path, said, native, level, revision):
         for x in said.get("unset-exec-env", []):
             env.pop(x, None)
         done = execute([program, *" ".join(said.get("run-flags", [])).split()], folder, env)
+        # What a sanitizer found is told with addresses and calls: what the test wants of that.
+        if any("sanitizer=" in x for x in said.get("compile-flags", [])):
+            return done.returncode, *([x for x in said.get("error-pattern", []) if x.encode() in t] for t in (done.stdout, done.stderr))
         # Where a program is, which thread it was and where things were in memory are not the same twice.
         shown = [re.sub(rb"0x[0-9a-f]+|\(\d+\)|\b\d+(\.\d+)?(ns|ms|s|\xc2\xb5s)\b", b"#", t.replace(str(folder).encode(), b".")) for t in (done.stdout, done.stderr)]
         # Which calls an optimized program's backtrace still shows is the inliner's choice;
@@ -180,13 +184,13 @@ def check(job):
         return name, "left out", str(e)
     fine = stock[0] == 0 if "run-pass" in said else stock[0] != 0
     if not fine:
-        return name, "left out", f"stock rustc's program ends with {stock[0]}: {stock[2][-300:].decode(errors='replace')}"
+        return name, "left out", f"stock rustc's program ends with {stock[0]}: {stock[2][-300:]}"
     try:
         ours = outcome(path, said, True, level, revision)
     except Wrong as e:
         return name, "WRONG", str(e)
     if ours[0] != stock[0]:
-        return name, "WRONG", f"ends with {ours[0]}, not {stock[0]}: {ours[2][-800:].decode(errors='replace')}"
+        return name, "WRONG", f"ends with {ours[0]}, not {stock[0]}: {ours[2][-800:]}"
     if ours[1:] != stock[1:]:
         # One whose output is never the same says nothing.
         if any(outcome(path, said, False, level, revision)[1:] != stock[1:] for _ in range(10)):
@@ -203,7 +207,7 @@ for path in sorted(ui.rglob("*.rs")):
     revisions = " ".join(said.get("revisions", [])).split() or [None]
     for revision in revisions:
         said = directives(path, revision)
-        if said.keys() & {"run-pass", "run-fail", "run-crash"} and not elsewhere(said):
+        if said.keys() & {"run-pass", "run-fail", "run-crash", "run-fail-or-crash"} and not elsewhere(said):
             jobs += [(path, revision, level) for level in args.level]
 counts = {}
 with ThreadPoolExecutor(args.jobs) as pool:

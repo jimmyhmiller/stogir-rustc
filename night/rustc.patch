@@ -164,20 +164,44 @@
 +}
 --- a/back/write.rs
 +++ b/back/write.rs
-@@ -775,4 +775,6 @@
+@@ -622,5 +622,5 @@
+         sanitize_dataflow_abilist.iter().map(|file| file.as_ptr()).collect();
+     // Sanitizer instrumentation is only inserted during the pre-link optimization stage.
+-    let sanitizer_options = if !is_lto {
++    let sanitizer_options = if !is_lto && !crate::pipeline::asked(module).done {
+         Some(llvm::SanitizerOptions {
+             sanitize_address: config.sanitizer.contains(SanitizerSet::ADDRESS),
+@@ -764,5 +764,5 @@
+         llvm_profiler.as_mut().map(|s| s as *mut _ as *mut c_void).unwrap_or(std::ptr::null_mut());
+ 
+-    let extra_passes = if !is_lto { config.passes.join(",") } else { "".to_string() };
++    let extra_passes = if !is_lto && !crate::pipeline::asked(module).done { config.passes.join(",") } else { "".to_string() };
+ 
+     let llvm_plugins = config.llvm_plugins.join(",");
+@@ -775,4 +775,9 @@
      };
  
-+    crate::pipeline::require_llvm(dcx, c"LLVM optimization");
++    let asked = crate::pipeline::asked(module);
++    if !asked.only {
++        crate::pipeline::require_llvm(dcx, c"LLVM optimization");
++    }
 +    let sg_opt = crate::phases::start(if is_lto { "post" } else { "pre" });
      let result = unsafe {
          llvm::LLVMRustOptimize(
-@@ -815,4 +817,5 @@
+@@ -782,5 +787,5 @@
+             opt_stage,
+             cgcx.use_linker_plugin_lto,
+-            config.no_prepopulate_passes,
++            config.no_prepopulate_passes || asked.only,
+             config.verify_llvm_ir,
+             config.lint_llvm_ir,
+@@ -815,4 +820,5 @@
          )
      };
 +    drop(sg_opt);
  
      if cgcx.target_is_like_gpu
-@@ -902,17 +905,22 @@
+@@ -902,17 +908,22 @@
      config: &ModuleConfig,
  ) {
 -    let _timer = prof.generic_activity_with_arg("LLVM_module_optimize", &*module.name);
@@ -191,14 +215,14 @@
 -
      if module.kind == ModuleKind::Regular {
          save_temp_bitcode(cgcx, module, "no-opt");
-+    }
-+
-+    // Import rustc's original SSA directly. A declined unit remains intact
-+    // for the original optimizer and writer below.
-+    if crate::pipeline::try_native(cgcx, dcx, module, config) {
-+        return;
      }
  
++    // Import rustc's original SSA directly. A declined unit remains intact
++    // for the original optimizer and writer below.
++    if crate::pipeline::try_native(cgcx, prof, dcx, module, config) {
++        return;
++    }
++
 +    let _timer = prof.generic_activity_with_arg("LLVM_module_optimize", &*module.name);
 +
 +    let llcx = &*module.module_llvm.llcx;
@@ -206,7 +230,7 @@
 +        DiagnosticHandlers::new(cgcx, shared_emitter, llcx, module, CodegenDiagnosticsStage::Opt);
      // FIXME(ZuseZ4): support SanitizeHWAddress and prevent illegal/unsupported opts
  
-@@ -1042,5 +1050,7 @@
+@@ -1042,5 +1053,7 @@
              }
  
 -            if config.embed_bitcode() && module.kind == ModuleKind::Regular {
@@ -215,7 +239,16 @@
 +            {
                  let _timer = prof
                      .generic_activity_with_arg("LLVM_module_codegen_embed_bitcode", &*module.name);
-@@ -1124,8 +1134,14 @@
+@@ -1096,5 +1109,7 @@
+         }
+ 
+-        if config.emit_asm {
++        if config.emit_asm
++            && !matches!(module.module_llvm.route, crate::pipeline::Route::Emitted)
++        {
+             let _timer =
+                 prof.generic_activity_with_arg("LLVM_module_codegen_emit_asm", &*module.name);
+@@ -1124,8 +1139,14 @@
  
          match config.emit_obj {
 +            EmitObj::ObjectCode(_) if matches!(module.module_llvm.route, crate::pipeline::Route::Emitted) => {

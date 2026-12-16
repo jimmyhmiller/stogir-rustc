@@ -1,9 +1,10 @@
 ;;; LLVM's assembler, which rustc has with it: text to the bytes of an object
 ;;; file. And what else the importer does with text a piece at a time.
 (module rustc.assembler)
-(import "coil.alloc" :use [malloc-allocator])
+(import "coil.alloc" :as alloc :use [malloc-allocator])
 (import "coil.arraylist" :use [ArrayList])
 (import "coil.cc" :as cc)
+(import "coil.hashmap" :use [HashMap])
 (import "coil.primitive" :as primitive)
 (import "coil.string" :as str)
 (import "rustc.llvm" :as llvm)
@@ -16,6 +17,9 @@
 (cimport "llvm-c/TargetMachine.h" :use [
   LLVMGetTargetFromTriple LLVMCreateTargetMachine LLVMDisposeTargetMachine LLVMTargetMachineEmitToMemoryBuffer
   LLVMCodeGenLevelNone LLVMRelocPIC LLVMCodeModelDefault LLVMObjectFile])
+(cimport "llvm-c/Disassembler.h" :use [
+  LLVMCreateDisasmCPUFeatures LLVMDisasmDispose LLVMDisasmInstruction LLVMOpInfo1 LLVMDisassembler_ReferenceType_In_Branch])
+(extern LLVMInitializeAArch64Disassembler :cc (cc/NativeCc::C) [] (-> void))
 
 (defn text-in [(p (ptr i8)) (n u64)] (-> String)
   (String::copy (malloc-allocator) (slice::new (cast (ptr u8) p) (cast i64 n))))
@@ -29,6 +33,7 @@
 (defn add! [(out (mut (ArrayList u8))) (text String)] (-> void) (for b (cast (slice u8) text) (push! (mut out) b)))
 (defn add-number! [(out (mut (ArrayList u8))) (n i64)] (-> void)
   (let [text (str/format (malloc-allocator) "{}" n)] (add! (mut out) text) (String::free! (malloc-allocator) text)))
+(defn keep! [(out (mut (ArrayList u8))) (from (ptr u8)) (n i64)] (-> void) (extend! (mut out) from n))
 (defn made [(out (mut (ArrayList u8)))] (-> String) (String::copy (malloc-allocator) (slice out)))
 (defn forget [(text String)] (-> void) (String::free! (malloc-allocator) text))
 (defn digit? [(b u8)] (-> bool) (and (>= b #\0) (<= b #\9)))
@@ -86,6 +91,97 @@
   (let [(mut k) 0]
     (while (and (< k most) (!= (at-byte b (+ n k)) 0)) (set! k (+ k 1)))
     (text-in (cast (ptr i8) (primitive/index b n)) (cast u64 k))))
+
+;;; And back: machine code a piece at a time as the assembler's text. What an
+;;; address in it is of is told before each, and where it goes to after.
+(defstruct Reader
+  [(machine (ptr i8))
+   (symbol (ptr i8))           ; whose address the instruction in hand has, or null: that and
+   (plus i64) (kind i64)       ; this many bytes, as LLVM's number for how says (its VariantKind)
+   (label (ptr i8))            ; what is at the place it goes to, or null
+   (to i64)                    ; where it goes to, or -1
+   (line (ArrayList u8))])
+
+(defn tells-symbol :cc (cc/NativeCc::C) [(from (ptr i8)) (pc u64) (offset u64) (size u64) (whole u64) (kind i32) (to (ptr i8))] (-> i32)
+  (let [r (primitive/cast (ptr Reader) from)
+        o (primitive/cast (ptr LLVMOpInfo1) to)]
+    (if (or (= kind 0) (= (.symbol r) (cast (ptr i8) 0)))
+        (: 0 i32)
+        (do (set! (.. o AddSymbol Present) (: 1 u64))
+            (set! (.. o AddSymbol Name) (.symbol r))
+            (set! (.Value o) (cast u64 (.plus r)))
+            (set! (.VariantKind o) (cast u64 (.kind r)))
+            (: 1 i32)))))
+(defn tells-label :cc (cc/NativeCc::C) [(from (ptr i8)) (place u64) (kind (ptr u64)) (pc u64) (name (ptr (ptr i8)))] (-> (ptr i8))
+  (let [r (primitive/cast (ptr Reader) from)
+        branch (= (load kind) (cast u64 LLVMDisassembler_ReferenceType_In_Branch))]
+    (store! kind (: 0 u64))
+    (store! name (cast (ptr i8) 0))
+    (if branch (do (set! (.to r) (cast i64 place)) (.label r)) (cast (ptr i8) 0))))
+
+(defn reader [(triple String) (cpu String) (features String)] (-> (ptr Reader))
+  (LLVMInitializeAArch64Disassembler)
+  (let [r (alloc/box! (malloc-allocator) Reader (zeroed Reader))
+        for-triple (llvm/kept-name triple) for-cpu (llvm/kept-name cpu) for-features (llvm/kept-name features)]
+    (set! (.line r) (ArrayList::new [u8] (malloc-allocator)))
+    (set! (.machine r) (primitive/cast (ptr i8)
+      (LLVMCreateDisasmCPUFeatures for-triple for-cpu for-features (primitive/cast (ptr i8) r) (: 1 i32) (fnptr-of tells-symbol) (fnptr-of tells-label))))
+    (when (= (.machine r) (cast (ptr i8) 0)) (panic "LLVM reads no machine code for {}" triple))
+    (llvm/forget for-triple) (llvm/forget for-cpu) (llvm/forget for-features)
+    r))
+(defn free-reader! [(r (ptr Reader))] (-> void)
+  (LLVMDisasmDispose (.machine r))
+  (free! (mut (.line r)))
+  (alloc/destroy (malloc-allocator) r))
+
+;;; The instruction at `b`, of at most `most` bytes, which is at `place` of what
+;;; `to` and `label` count from: how long it is, 0 if it is none. Its text is the reader's line.
+(defn read-instruction! [(r (ptr Reader)) (b (ptr u8)) (most i64) (place i64)] (-> i64)
+  (set! (.to r) -1)
+  ; One address at most is in it, and names are as long as they like.
+  (let [room (+ 256 (+ (text-length (.symbol r)) (text-length (.label r))))]
+    (while (< (len (.line r)) room) (push! (mut (.line r)) (: 0 u8)))
+    (cast i64 (LLVMDisasmInstruction (.machine r) b (cast u64 most) (cast u64 place)
+                                     (primitive/cast (ptr i8) (elem (mut (.line r)) 0)) (cast u64 (len (.line r)))))))
+(defn line-read [(r (ptr Reader))] (-> String) (str/from-cstr (primitive/cast (ptr i8) (elem (mut (.line r)) 0))))
+(defn text-length [(p (ptr i8))] (-> i64) (if (= p (cast (ptr i8) 0)) 0 (len (str/from-cstr p))))
+
+;;; A name, with its number if that is not -1, or a label by its, as C has text:
+;;; in `room`, until that is used again.
+(defn c-name [(room (mut (ArrayList u8))) (name String) (n i64)] (-> (ptr i8))
+  (clear! (mut room))
+  (add! (mut room) name)
+  (when (>= n 0) (add! (mut room) "..") (add-number! (mut room) n))
+  (push! (mut room) (: 0 u8))
+  (primitive/cast (ptr i8) (elem (mut room) 0)))
+(defn c-label [(room (mut (ArrayList u8))) (what String) (n i64)] (-> (ptr i8))
+  (clear! (mut room))
+  (add! (mut room) what)
+  (add-number! (mut room) n)
+  (push! (mut room) (: 0 u8))
+  (primitive/cast (ptr i8) (elem (mut room) 0)))
+
+;;; The text in `room`, while it is there.
+(defn view [(room (mut (ArrayList u8)))] (-> String) (cast String (slice room)))
+;;; Which of `names` another has too.
+(defn note-repeated! [(names (mut (ArrayList String))) (repeated (mut (ArrayList bool)))] (-> void)
+  (let [(mut first) (HashMap::new [String i64] (malloc-allocator))]
+    (for k (range 0 (len names))
+      (let [slot (get-or-put! (mut first) (get names k))]
+        (push! (mut repeated) (.found slot))
+        (if (.found slot) (set! (mut repeated) (load (.value slot)) true) (store! (.value slot) k))))
+    (free! (mut first))))
+
+;;; A number as DWARF has it, seven bits a byte: how many bytes, and what.
+(defn length-at [(b (ptr u8)) (n i64)] (-> i64)
+  (let [(mut k) 1] (while (>= (at-byte b (+ n (- k 1))) 128) (set! k (+ k 1))) k))
+(defn unsigned-at [(b (ptr u8)) (n i64)] (-> i64)
+  (let [(mut r) 0]
+    (for k (range 0 (min (length-at b n) 9)) (set! r (| r (<< (& (at-byte b (+ n k)) 127) (* 7 k)))))
+    r))
+(defn signed-at [(b (ptr u8)) (n i64)] (-> i64)
+  (let [bits (* 7 (length-at b n)) r (unsigned-at b n)]
+    (if (and (< bits 63) (!= (& r (<< 1 (- bits 1))) 0)) (- r (<< 1 bits)) r)))
 
 ;;; In what order registers are taken for assembly's operands: first those no one
 ;;; else is likely to want, then those that have to be saved, and then what the

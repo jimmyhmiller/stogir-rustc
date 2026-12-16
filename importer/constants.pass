@@ -172,7 +172,11 @@ fn lane-number(s: ref[held::State], c: ref[llvm::LLVMOpaqueValue], t: u32, w: i6
 
 # ---------------------------------------------------------------- data
 
-record Address { at: i64; symbol: u32; plus: i64; }
+# An address in it: so many bytes past a symbol, or how far that is past another.
+record Address { at: i64; symbol: u32; plus: i64; less: u32; size: i64; }
+fn distance?(a: Address) -> bool = a.less != held::NO-WORD;
+# How far one is past the other, if that is all `c` is.
+fn distance(s: ref[held::State], c: ref[llvm::LLVMOpaqueValue]) -> Place = let x = added(s, c) in if(x.known and x.symbol != held::NO-WORD and x.away != held::NO-WORD, x, unknown());
 
 # The bytes of `c` at `at` in `bytes`, which are zero, and the addresses in it.
 fn lay!(s: ref[held::State], c: ref[llvm::LLVMOpaqueValue], at: i64, bytes: mut[list[u8]], addresses: mut[list[Address]]) -> void {
@@ -191,6 +195,9 @@ fn lay!(s: ref[held::State], c: ref[llvm::LLVMOpaqueValue], at: i64, bytes: mut[
         };
       k == held::K-INTEGER and held::width(s, t) < 64 and linear(s, c).known and linear(s, c).symbol == held::NO-WORD =>
         for i in range(0, held::type-of-number(s, t).stored) { put(borrow(bytes), at + i, as[u8]((held::low-bits(as[u64](linear(s, c).offset), held::width(s, t)) >> as[u64](i * 8)) & typed[u64](0xFF))); };
+      k == held::K-INTEGER and held::width(s, t) == 64 and distance(s, c).known => lay-distance!(distance(s, c), at, 8, borrow(bytes), borrow(addresses));
+      k == held::K-INTEGER and held::width(s, t) == 32 and computed?(c, llvm::LLVMTrunc) and distance(s, part(c, 0)).known =>
+        lay-distance!(distance(s, part(c, 0)), at, 4, borrow(bytes), borrow(addresses));
       k == held::K-INTEGER and held::width(s, t) == 64 => lay-address!(s, c, linear(s, c), at, borrow(bytes), borrow(addresses));
       else => held::fault!(s, "constant in data", c);
     };
@@ -200,8 +207,13 @@ fn lay-address!(s: ref[held::State], c: ref[llvm::LLVMOpaqueValue], to: Place, a
   choose {
     not(to.known) => held::fault!(s, "constant address", c);
     to.symbol == held::NO-WORD => for i in range(0, 8) { put(borrow(bytes), at + i, as[u8]((as[u64](to.offset) >> as[u64](i * 8)) & typed[u64](0xFF))); };
-    else => push!(borrow(addresses), make Address { at = at; symbol = to.symbol; plus = to.offset; });
+    else => push!(borrow(addresses), make Address { at = at; symbol = to.symbol; plus = to.offset; less = held::NO-WORD; size = 8; });
   };
+}
+# The number is where the linker adds the distance to it.
+fn lay-distance!(to: Place, at: i64, size: i64, bytes: mut[list[u8]], addresses: mut[list[Address]]) -> void {
+  for i in range(0, size) { put(borrow(bytes), at + i, as[u8]((as[u64](to.offset) >> as[u64](i * 8)) & typed[u64](0xFF))); };
+  push!(borrow(addresses), make Address { at = at; symbol = to.symbol; plus = 0; less = to.away; size = size; });
 }
 fn raw!(c: ref[llvm::LLVMOpaqueValue], at: i64, bytes: mut[list[u8]]) -> void {
   bind { var n = typed[u64](0); } {

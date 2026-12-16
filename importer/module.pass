@@ -42,18 +42,56 @@ fn keep-listed!(s: ref[held::State], name: String, as-what: u32) -> void {
   };
 }
 
+# `llvm.global_ctors` lists what is called before the program is: each with a number,
+# the least of them first, and those of one number in the order they are in.
+const FIRST = "llvm.global_ctors";
+fn first-count(s: ref[held::State], c: ref[llvm::LLVMOpaqueValue]) -> i64 = held::lanes(s, held::llvm-type(s, llvm::LLVMTypeOf(c)));
+fn first-part(c: ref[llvm::LLVMOpaqueValue], k: i64, part: i64) -> ref[llvm::LLVMOpaqueValue] = llvm::LLVMGetAggregateElement(llvm::LLVMGetAggregateElement(c, as[u32](k)), as[u32](part));
+fn first-number(c: ref[llvm::LLVMOpaqueValue], k: i64) -> i64 = as[i64](llvm::LLVMConstIntGetZExtValue(first-part(c, k, 0)));
+fn before?(c: ref[llvm::LLVMOpaqueValue], j: i64, k: i64) -> bool = let a = first-number(c, j), b = first-number(c, k) in a < b or (a == b and j < k);
+fn keep-first!(s: ref[held::State]) -> void {
+  bind { g = llvm::named(s.module, FIRST); } {
+    unless(llvm::nothing?(g)) {
+      held::facts-known-set!(s, llvm::address-of(g), A-LIST);
+      bind { c = llvm::LLVMGetInitializer(g); } {
+        for k in range(0, first-count(s, c)) { held::facts-known-set!(s, llvm::address-of(first-part(c, k, 1)), KEPT); };
+      };
+    };
+  };
+}
+fn list-first!(s: ref[held::State]) -> void {
+  bind { g = llvm::named(s.module, FIRST); } {
+    unless(llvm::nothing?(g)) {
+      bind { c = llvm::LLVMGetInitializer(g); to-section = section(s, "__DATA", "__mod_init_func", as[u32](type-flags("mod_init_funcs"))); } {
+        bind { n = first-count(s, c); var zeros = repeat[u8](8 * n, typed[u8](0)); } {
+          bind { base = to::append(s.h, to-section, element(borrow(zeros), 0), 8 * n, 8); } {
+            for k in range(0, n) {
+              bind { var place = 0; } {
+                for j in range(0, n) { when(before?(c, j, k)) { set place = place + 1; }; };
+                to::reloc(s.h, to-section, base + 8 * place, held::symbols-get(s, llvm::address-of(first-part(c, k, 1))), 0);
+              };
+            };
+          };
+          free!(borrow(zeros));
+        };
+      };
+    };
+  };
+}
+
 # ---------------------------------------------------------------- symbols
 
 const BINDS-LOCALLY = typed[u8](0);
 const BINDS-GLOBALLY = typed[u8](1);
 const BINDS-WEAKLY = typed[u8](2);
 
+# One that several files may each have, of which the linker keeps one. A common one
+# is zero in each of them.
 fn weak?(g: ref[llvm::LLVMOpaqueValue]) -> bool = let l = llvm::LLVMGetLinkage(g) in
   l == llvm::LLVMWeakAnyLinkage or l == llvm::LLVMWeakODRLinkage or l == llvm::LLVMLinkOnceAnyLinkage or l == llvm::LLVMLinkOnceODRLinkage
-    or l == llvm::LLVMExternalWeakLinkage;
+    or l == llvm::LLVMExternalWeakLinkage or l == llvm::LLVMCommonLinkage;
 fn linkage?(g: ref[llvm::LLVMOpaqueValue]) -> bool =
-  walk::local?(g) or weak?(g) or llvm::LLVMGetLinkage(g) == llvm::LLVMExternalLinkage or llvm::LLVMGetLinkage(g) == llvm::LLVMAvailableExternallyLinkage
-    or llvm::LLVMGetLinkage(g) == llvm::LLVMCommonLinkage;
+  walk::local?(g) or weak?(g) or llvm::LLVMGetLinkage(g) == llvm::LLVMExternalLinkage or llvm::LLVMGetLinkage(g) == llvm::LLVMAvailableExternallyLinkage;
 # The names of a section's ends are the linker's own, and are written as they are.
 fn section-end?(name: String) -> bool = llvm::starts?(name, "\x1;section$start$") or llvm::starts?(name, "\x1;section$end$");
 # After \1 a name is as it will be in the file, where all of C's have a line before
@@ -251,8 +289,11 @@ fn contents!(s: ref[held::State], g: ref[llvm::LLVMOpaqueValue], c: ref[llvm::LL
       when(own) { push!(borrow(s.thread-variables), make held::ThreadVariable { descriptor = symbol; storage = storage; }); };
       bind { base = to::data(s.h, storage, to-section, element(borrow(bytes), 0), size, align); } {
         # What the optimizer may read of it: not of one that may be another's.
-        when(fixed and not(own) and not(weak?(g))) { known-contents!(s, g, storage, size, borrow(bytes), borrow(addresses)); };
-        for a in addresses { to::reloc(s.h, to-section, base + a.at, a.symbol, a.plus); };
+        when(fixed and not(own) and not(weak?(g)) and not(any a in addresses : constants::distance?(a))) { known-contents!(s, g, storage, size, borrow(bytes), borrow(addresses)); };
+        for a in addresses {
+          when(constants::distance?(a)) { to::fix(s.h, to-section, base + a.at, a.less, if(a.size == 8, to::LESS-64, to::LESS-32), 0, 0); };
+          if(a.size == 8, to::reloc(s.h, to-section, base + a.at, a.symbol, a.plus), to::fix(s.h, to-section, base + a.at, a.symbol, asm::R-ABS32, 0, 0));
+        };
       };
     };
     free!(borrow(bytes));
@@ -357,6 +398,7 @@ fn describe!(s: ref[held::State], d: ref[debug::Debug]) -> void {
 # Read all of the module: what has no translation is noted, and compiled is only
 # one where nothing is.
 fn import!(s: ref[held::State], d: ref[debug::Debug]) -> void {
+  llvm::last-said-first!(s.module);
   begin!(s);
   when(md::units(s.module) > 0) {
     set s.described = true;
@@ -367,6 +409,7 @@ fn import!(s: ref[held::State], d: ref[debug::Debug]) -> void {
   keep-listed!(s, "llvm.compiler.used", KEPT);
   embedded::read!(s);
   keep-listed!(s, "llvm.used", RETAINED);
+  keep-first!(s);
   bind { var f = llvm::LLVMGetFirstFunction(s.module); } {
     while(not(llvm::nothing?(f))) {
       choose {
@@ -382,6 +425,7 @@ fn import!(s: ref[held::State], d: ref[debug::Debug]) -> void {
   bind { var a = llvm::LLVMGetFirstGlobalAlias(s.module); } { while(not(llvm::nothing?(a))) { declare!(s, a); set a = llvm::LLVMGetNextGlobalAlias(a); }; };
   bind { var g = llvm::LLVMGetFirstGlobal(s.module); } { while(not(llvm::nothing?(g))) { define!(s, g); set g = llvm::LLVMGetNextGlobal(g); }; };
   tell-objective-c!(s);
+  list-first!(s);
   bind { var f = llvm::LLVMGetFirstFunction(s.module); } {
     while(not(llvm::nothing?(f))) {
       unless(true?(llvm::LLVMIsDeclaration(f)) or llvm::LLVMGetLinkage(f) == llvm::LLVMAvailableExternallyLinkage) {

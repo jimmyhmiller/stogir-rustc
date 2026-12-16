@@ -140,9 +140,13 @@ the selected backend. This uses Cargo's separate host flag configuration.
 Prebuilt libraries such as `std` stay as supplied by rustup. Native C and
 assembly build steps still use their own tools. Standalone bitcode and IR
 outputs contain rustc's original IR. A unit that has something Stogir does
-not compile uses LLVM's optimizer and writer on its original IR. Assembly
-output, coverage, profiling, sanitizers, split debugging information and LLVM's
-plugins require LLVM for the session, which is said. `-C llvm-args` has no
+not compile uses LLVM's optimizer and writer on its original IR. `--emit=asm` is
+Stogir's own code, written out from the object ([listing.pass](../adapter/rustc/listing.pass)).
+For `-C instrument-coverage`, `-C passes` and the address, thread and realtime
+sanitizers LLVM's passes add their counters and checks to the IR of each crate,
+and Stogir compiles that. Profile-guided builds, sanitizers that are part of
+LLVM's code generation (CFI, KCFI, SafeStack, ShadowCallStack, MemTag) and
+LLVM's plugins require LLVM for the session, which is said. `-C llvm-args` has no
 effect on Stogir's code, which is said too. `-C linker-plugin-lto` is accepted
 for an rlib, which then holds bitcode and takes part in Stogir's LTO; a linker
 that runs LTO itself needs LLVM.
@@ -245,8 +249,11 @@ register at once, and throwing through it. [simd.py](test/simd.py) calls every N
 [abi.py](test/abi.py) calls C functions both ways between stock code and
 Stogir's with random lists of arguments; each compares all six levels
 with stock. [ui.py](test/ui.py) runs rustc's own tests that run a program, from
-a checkout of its sources at the nightly's commit, and [ecosystem.py](test/ecosystem.py)
-the tests of published crates. The suite verifies the DWARF at all six levels and runs
+a checkout of its sources at the nightly's commit, [covered.py](test/covered.py) its
+tests of coverage, [debuginfo.py](test/debuginfo.py) those of what LLDB shows, and
+[ecosystem.py](test/ecosystem.py) the tests of published crates, if asked with a sanitizer
+or LTO. [listing.py](test/listing.py) assembles what `--emit=asm` gives and compares it with
+the object. The suite verifies the DWARF at all six levels and runs
 the full-featured Tokio example with strict host and target coverage.
 
 Benchmarks run both profiles by default. Use `--level 2` on the Cargo or

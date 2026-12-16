@@ -253,11 +253,23 @@ fn ours?(i: ref[llvm::LLVMOpaqueValue], callee: ref[llvm::LLVMOpaqueValue]) -> b
 # cleans up and goes on, 2 lets none out, 3 catches all.
 fn pad-action(s: ref[held::State], pad: ref[llvm::LLVMOpaqueValue]) -> i64 {
   bind { n = llvm::LLVMGetNumClauses(pad); } { choose {
+    n != typed[u32](0) and not(rusts?(llvm::LLVMGetPersonalityFn(llvm::LLVMGetBasicBlockParent(llvm::LLVMGetInstructionParent(pad))))) =>
+      do { held::fault!(s, "landing pad", pad); 1; };
     n == typed[u32](0) and true?(llvm::LLVMIsCleanup(pad)) => 1;
     n == typed[u32](1) and llvm::LLVMGetTypeKind(llvm::LLVMTypeOf(llvm::LLVMGetClause(pad, typed[u32](0)))) == llvm::LLVMArrayTypeKind => 2;
     n == typed[u32](1) and true?(llvm::LLVMIsNull(llvm::LLVMGetClause(pad, typed[u32](0)))) => 3;
     else => do { held::fault!(s, "landing pad", pad); 1; };
   }; };
+}
+# C's personality, which a sanitizer's pass names, does of a landing pad that cleans
+# up what rustc's does of one. So where there is rustc's, every function names that.
+const RUSTS = "rust_eh_personality";
+fn rusts?(p: ref[llvm::LLVMOpaqueValue]) -> bool = function?(p) and llvm::name-text(p) == RUSTS;
+fn personality(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> u32 {
+  if(not(true?(llvm::LLVMHasPersonalityFn(f))), held::NO-WORD, bind { p = llvm::LLVMGetPersonalityFn(f); known = llvm::named(s.module, RUSTS); } {
+    unless(rusts?(p) or (function?(p) and llvm::name-text(p) == "__gcc_personality_v0")) { held::fault!(s, "personality", f); };
+    held::symbols-get(s, llvm::address-of(if(llvm::nothing?(known), p, known)));
+  });
 }
 fn landing-pad(b: ref[llvm::LLVMOpaqueBasicBlock]) -> ref[llvm::LLVMOpaqueValue] = first-after-merges(llvm::LLVMGetFirstInstruction(b));
 fn first-after-merges(i: ref[llvm::LLVMOpaqueValue]) -> ref[llvm::LLVMOpaqueValue] =
@@ -568,14 +580,8 @@ fn flag(x: bool) -> i32 = if(x, typed[i32](1), typed[i32](0));
 # The function `f`, in a section of its own if `text` is not 0; `kept` if the
 # linker or an assembler has uses of it that are not seen here.
 fn function!(s: ref[held::State], d: ref[debug::Debug], f: ref[llvm::LLVMOpaqueValue], text: i64, kept: bool) -> void {
-  bind { symbol = held::symbols-get(s, llvm::address-of(f)); var personality = held::NO-WORD; } {
+  bind { symbol = held::symbols-get(s, llvm::address-of(f)); handler = personality(s, f); } {
     check-attributes!(s, f);
-    when(true?(llvm::LLVMHasPersonalityFn(f))) {
-      bind { p = llvm::LLVMGetPersonalityFn(f); } {
-        if(function?(p) and llvm::name-text(p) == "rust_eh_personality", set personality = held::symbols-get(s, llvm::address-of(p)),
-           held::fault!(s, "personality", f));
-      };
-    };
     to::begin(s.h, symbol);
     when(llvm::has-text?(f, "no-builtins")) { to::no-routines(s.h); };
     when(llvm::text-of(f, "frame-pointer") == "all") { to::keep-frames(s.h); };
@@ -589,13 +595,13 @@ fn function!(s: ref[held::State], d: ref[debug::Debug], f: ref[llvm::LLVMOpaqueV
     to::show(s.h);
     bind { own-debug = not(md::none?(d.unit)) and s.level < 2; } {
       when(own-debug and s.variables) { debug::prepare!(d, s, f); };
-      when(len(s.faults) == 0) { finish!(s, f, symbol, personality, text, kept); when(own-debug) { debug::function!(d, f, symbol, s.variables, false); }; };
+      when(len(s.faults) == 0) { finish!(s, f, symbol, handler, text, kept); when(own-debug) { debug::function!(d, f, symbol, s.variables, false); }; };
     };
   };
 }
-fn finish!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], symbol: u32, personality: u32, text: i64, kept: bool) -> void {
+fn finish!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], symbol: u32, handler: u32, text: i64, kept: bool) -> void {
   set s.functions = s.functions + 1;
-  to::finish-function(s.h, symbol, personality,
+  to::finish-function(s.h, symbol, handler,
     flag(true?(llvm::LLVMIsFunctionVarArg(llvm::LLVMGlobalGetValueType(f))) or attribute?(f, s.numbers.attributes.noinline, OF-FUNCTION)
          or attribute?(f, s.numbers.attributes.optnone, OF-FUNCTION) or kept-apart?(s, f)),
     flag(attribute?(f, s.numbers.attributes.alwaysinline, OF-FUNCTION)),

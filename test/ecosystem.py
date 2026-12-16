@@ -28,6 +28,7 @@ parser.add_argument("--work", type=Path, default=root.parent / "out/ecosystem")
 parser.add_argument("--limit", type=int, default=900, help="seconds for one crate's tests")
 parser.add_argument("--out", type=Path)
 parser.add_argument("--lto", choices=("fat", "thin"), help="join the crates, on both sides")
+parser.add_argument("--flags", help="more for both compilers, as -Zsanitizer=address, but not for what runs in them")
 parser.add_argument("--strict", action="store_true", help="allow no unit to go to LLVM")
 parser.add_argument("--repository", action="store_true", help="sources from the crates' repositories")
 args = parser.parse_args()
@@ -103,6 +104,9 @@ def run(folder, profile, native, only=None):
     env["RUSTC_BOOTSTRAP"] = "1"
     if args.lto:
         env["CARGO_PROFILE_RELEASE_LTO"] = env["CARGO_PROFILE_DEV_LTO"] = args.lto
+    if args.flags:
+        env["RUSTFLAGS"] = args.flags
+        asked = [*asked, "--target=aarch64-apple-darwin"]
     log = folder / f"{profile}.units"
     log.unlink(missing_ok=True)
     cmd = ["cargo", "+" + channel]

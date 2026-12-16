@@ -32,8 +32,7 @@ fn read!(s: ref[held::State]) -> void {
     text::forget(source);
   };
 }
-fn part-at(o: ref[object::Object], k: i64) -> ref[object::Part] = element(address(o, parts), k);
-fn kind-of(o: ref[object::Object], k: i64) -> i64 = let p = part-at(o, k) in p.flags & 255;
+fn kind-of(o: ref[object::Object], k: i64) -> i64 = let p = object::part-at(o, k) in p.flags & 255;
 fn symbol-seen!(s: ref[held::State], y: ref[object::Symbol]) -> void {
   choose {
     y.part < 0 - 1 => held::fault!(s, "symbol that is a number, in assembly", llvm::nothing());
@@ -64,7 +63,7 @@ fn fix-kind(x: ref[object::Fix]) -> i64 = choose {
 fn embed!(s: ref[held::State]) -> void {
   bind { o = address(s, embedded); var sections = list[i64]; var bases = list[i64]; var starts = list[u32]; var symbols = list[u32]; } {
     for k in range(0, len(o.parts)) {
-      bind { p = part-at(o, k); } {
+      bind { p = object::part-at(o, k); } {
         bind { into = if(kind-of(o, k) == NO-CONTENTS, asm::SEC-BSS, to::section-for(s.h, llvm::kept-name(p.segment), llvm::kept-name(p.name), as[u32](p.flags))); } {
           push!(borrow(sections), into);
           push!(borrow(bases), to::append(s.h, into, if(kind-of(o, k) == NO-CONTENTS, zero[ref[u8]], object::contents(o, p)), p.size, p.align));
@@ -90,5 +89,5 @@ fn embed!(s: ref[held::State]) -> void {
     free!(borrow(sections)); free!(borrow(bases)); free!(borrow(starts)); free!(borrow(symbols));
   };
 }
-fn address-of-part(o: ref[object::Object], k: i64) -> i64 = let p = part-at(o, k) in p.address;
+fn address-of-part(o: ref[object::Object], k: i64) -> i64 = let p = object::part-at(o, k) in p.address;
 fn fix-code(x: object::Fix) -> i64 { bind { var y = x; } { fix-kind(borrow(y)); }; }

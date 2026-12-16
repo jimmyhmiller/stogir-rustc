@@ -20,6 +20,7 @@ record Symbol {
   at: i64;        # from the start of that
   outside: bool;  # known to other files
   weak: bool;
+  optional: bool; # nothing need define it
   hidden: bool;
   kept: bool;     # by the linker, though nothing refers to it
 }
@@ -49,6 +50,8 @@ record Object {
   parts: list[Part];
   symbols: list[Symbol];
   fixes: list[Fix];
+  system: i64;    # which system's linker it is for, and from which version on
+  version: i64;
 }
 construct Object as object();
 release Object as free-lists!(o);
@@ -56,6 +59,7 @@ release Object as free-lists!(o);
 const MAGIC = 0xfeedfacf;
 const COMMAND-PARTS = 0x19;
 const COMMAND-SYMBOLS = 2;
+const COMMAND-SYSTEM = 0x32;
 const OUTSIDE = 1;
 const HIDDEN = 0x10;
 const NOT-DEFINED = 0;
@@ -63,8 +67,10 @@ const TYPE = 0x0E;
 const IN-PART = 0x0E;
 const KEPT = 0x20;
 const WEAK = 0x80;
+const OPTIONAL = 0x40;
 const NO-CONTENTS = 1;
 
+fn part-at(o: ref[Object], k: i64) -> ref[Part] = element(address(o, parts), k);
 fn contents(o: ref[Object], p: ref[Part]) -> ref[u8] = element(address(o, file), p.at);
 fn empty?(p: ref[Part]) -> bool = (p.flags & 255) == NO-CONTENTS;
 
@@ -74,6 +80,7 @@ fn read!(o: ref[Object]) -> void {
     for _c in range(0, bytes::at-word(b, 16)) {
       bind { kind = bytes::at-word(b, at); } {
         when(kind == COMMAND-PARTS) { for k in range(0, bytes::at-word(b, at + 64)) { read-part!(o, b, at + 72 + 80 * k, k); }; };
+        when(kind == COMMAND-SYSTEM) { set o.system = bytes::at-word(b, at + 8); set o.version = bytes::at-word(b, at + 12); };
         when(kind == COMMAND-SYMBOLS) { read-symbols!(o, b, bytes::at-word(b, at + 8), bytes::at-word(b, at + 12), bytes::at-word(b, at + 16)); };
       };
       set at = at + bytes::at-word(b, at + 4);
@@ -115,7 +122,7 @@ fn read-symbols!(o: ref[Object], b: ref[u8], at: i64, count: i64, names: i64) ->
             (kind & TYPE) == NOT-DEFINED and bytes::at-long(b, where + 8) == 0 => 0 - 1;
             else => 0 - 2;
           }; at = bytes::at-long(b, where + 8);
-          outside = (kind & OUTSIDE) != 0; weak = (more & WEAK) != 0; hidden = (kind & HIDDEN) != 0; kept = (more & KEPT) != 0; });
+          outside = (kind & OUTSIDE) != 0; weak = (more & WEAK) != 0; optional = (more & OPTIONAL) != 0; hidden = (kind & HIDDEN) != 0; kept = (more & KEPT) != 0; });
       };
     };
   };

@@ -72,6 +72,8 @@
   LLVMDIBasicTypeMetadataKind LLVMDIDerivedTypeMetadataKind LLVMDICompositeTypeMetadataKind LLVMDISubroutineTypeMetadataKind
   LLVMDIEnumeratorMetadataKind LLVMDISubrangeMetadataKind LLVMDITemplateValueParameterMetadataKind])
 (cimport "llvm-c/BitReader.h" :use [LLVMParseBitcodeInContext2])
+(cimport "llvm-c/Error.h" :use [LLVMOpaqueError LLVMGetErrorMessage LLVMDisposeErrorMessage])
+(cimport "llvm-c/Transforms/PassBuilder.h" :use [LLVMRunPasses LLVMCreatePassBuilderOptions LLVMDisposePassBuilderOptions LLVMOpaqueTargetMachine])
 
 ;;; The interface's own names for what it cannot hold, and values by address.
 (defn nothing [] (-> (ptr LLVMOpaqueValue)) (cast (ptr LLVMOpaqueValue) 0))
@@ -164,13 +166,26 @@
 ;;; other is a promise to its author that would be broken without a word.
 (const UNDERSTOOD ["allockind" "allocsize" "alwaysinline" "cold" "convergent" "hot" "inlinehint" "memory" "minsize" "mustprogress" "nocallback"
                    "nocreateundeforpoison" "nofree" "noinline" "norecurse" "noredzone" "noreturn" "nosync" "nounwind" "nonlazybind" "optsize"
-                   "optnone" "speculatable" "uwtable" "willreturn" "nomerge" "nofpclass" "nodivergencesource"])
+                   "optnone" "speculatable" "uwtable" "willreturn" "nomerge" "nofpclass" "nodivergencesource"
+                   ; What these ask for has been done: calls of a sanitizer's library are in the function already.
+                   "sanitize_address" "sanitize_thread" "sanitize_realtime" "sanitize_realtime_blocking" "sanitize_memory"
+                   "sanitize_hwaddress" "disable_sanitizer_instrumentation" "nosanitize_coverage" "nosanitize_bounds"])
 ;;; And of those that are text, which are read by their names.
 (defn understood? [(name String) (value String)] (-> bool)
   (cond (= name "probe-stack") (= value "inline-asm")
         (= name "frame-pointer") (or (= value "none") (= value "non-leaf") (= value "all"))
         :else (or (= name "target-cpu") (= name "tune-cpu") (= name "target-features") (= name "no-builtins") (= name "alloc-family")
                   (= name "alloc-variant-zeroed") (= name "no-trapping-math"))))
+;;; Mach-O has no list of what is called after the program: LLVM has a pass that says it
+;;; with what is called before it, which asks the system for the call.
+(defn last-said-first! [(m (ptr LLVMOpaqueModule))] (-> void)
+  (unless (nothing? (named m "llvm.global_dtors"))
+    (let [options (LLVMCreatePassBuilderOptions)
+          wrong (LLVMRunPasses m c"lower-global-dtors" (cast (ptr LLVMOpaqueTargetMachine) 0) options)]
+      (LLVMDisposePassBuilderOptions options)
+      (unless (= (cast i64 wrong) 0)
+        (let [text (LLVMGetErrorMessage wrong)]
+          (panic "the functions called after the program: {}" (str/from-cstr text)))))))
 ;;; Attribute `k` of the function `f` itself.
 ;;; Say of the function `f` what `from` says by the same name, if it does.
 (defn same-text! [(f (ptr LLVMOpaqueValue)) (from (ptr LLVMOpaqueValue)) (name String)] (-> void)

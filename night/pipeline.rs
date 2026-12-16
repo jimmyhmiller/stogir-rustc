@@ -24,7 +24,7 @@ use rustc_middle::ty::TyCtxt;
 use rustc_middle::util::Providers;
 use rustc_session::{CodegenUnits, Session};
 use rustc_session::config::{CrateType, Lto, LtoCli, OptLevel, OutputType};
-use rustc_target::spec::SymbolVisibility;
+use rustc_target::spec::{SanitizerSet, SymbolVisibility};
 use std::ffi::{CStr, CString, c_char};
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -49,6 +49,16 @@ pub(crate) fn native() -> bool {
     OWNER.read().unwrap().is_none()
 }
 
+/// The sanitizers that are LLVM passes and a library: what those make of a
+/// module is like any other.
+const BY_PASSES: SanitizerSet = SanitizerSet::ADDRESS
+    .union(SanitizerSet::LEAK)
+    .union(SanitizerSet::MEMORY)
+    .union(SanitizerSet::THREAD)
+    .union(SanitizerSet::HWADDRESS)
+    .union(SanitizerSet::DATAFLOW)
+    .union(SanitizerSet::REALTIME);
+
 // Explicit requests that need LLVM must not silently lose their semantics.
 // Do not use Session::lto() here: rustc enables *implicit* ThinLTO based on
 // the backend's answer to thin_lto_supported(), which it asks after init().
@@ -69,21 +79,17 @@ pub(crate) fn llvm_reason(sess: &Session) -> Option<&'static CStr> {
         || opts.output_types.contains_key(&OutputType::ThinLinkBitcode)
     {
         Some(c"explicit LLVM LTO")
-    } else if opts.output_types.contains_key(&OutputType::Assembly) {
-        Some(c"assembly output")
-    } else if sess.instrument_coverage()
-        || !sess.sanitizers().is_empty()
-        || cg.profile_generate.enabled()
+    } else if !BY_PASSES.contains(sess.sanitizers()) {
+        Some(c"a sanitizer that LLVM's code generation is part of")
+    } else if cg.profile_generate.enabled()
         || cg.profile_use.is_some()
         || cg.profile_sample_use.is_some()
         || unstable.debuginfo_for_profiling
     {
-        Some(c"LLVM instrumentation or profiling")
-    } else if !cg.passes.is_empty()
-        || !unstable.llvm_plugins.is_empty()
+        Some(c"LLVM profiling")
+    } else if !unstable.llvm_plugins.is_empty()
         || !unstable.autodiff.is_empty()
         || !unstable.offload.is_empty()
-        || unstable.lint_llvm_ir
         || unstable.emit_stack_sizes
     {
         Some(c"explicit LLVM passes or extensions")
@@ -191,6 +197,55 @@ pub(crate) enum Route {
     Declined,
 }
 
+/// What of LLVM's passes a module is for: before Stogir compiles it only what
+/// was asked for by name, as coverage, sanitizers and `-C passes` are; and
+/// after it declines one, not those again.
+pub(crate) struct Asked {
+    pub(crate) only: bool,
+    pub(crate) done: bool,
+}
+
+pub(crate) fn asked(module: &ModuleCodegen<ModuleLlvm>) -> Asked {
+    let route = module.module_llvm.route;
+    Asked {
+        only: matches!(route, Route::Pending),
+        done: matches!(route, Route::Declined),
+    }
+}
+
+// Counters, checks and whatever else LLVM's passes add that were asked for:
+// to each module by itself, before LTO joins it with others.
+fn instrument(
+    cgcx: &CodegenContext,
+    prof: &SelfProfilerRef,
+    dcx: DiagCtxtHandle<'_>,
+    module: &ModuleCodegen<ModuleLlvm>,
+    config: &ModuleConfig,
+) {
+    if !config.instrument_coverage
+        && config.sanitizer.is_empty()
+        && config.passes.is_empty()
+        && !config.lint_llvm_ir
+    {
+        return;
+    }
+    let _phase = phases::start("instrument");
+    unsafe {
+        write::llvm_optimize(
+            cgcx,
+            prof,
+            dcx,
+            module,
+            None,
+            None,
+            config,
+            OptLevel::No,
+            llvm::OptStage::PreLinkFatLTO,
+            AutodiffStage::PostAD,
+        )
+    }
+}
+
 impl Route {
     pub(crate) fn new(sess: &Session) -> Self {
         llvm_reason(sess).map_or(Self::Pending, Self::Llvm)
@@ -206,7 +261,8 @@ fn emit(
     dcx: DiagCtxtHandle<'_>,
     module: &ModuleLlvm,
     config: &ModuleConfig,
-    output: &Path,
+    object: Option<&Path>,
+    assembly: Option<&Path>,
     bitcode: &[u8],
     threads: &AtomicI64,
     reason: Option<&CStr>,
@@ -215,7 +271,8 @@ fn emit(
         fn sg_rust_emit(
             module: *const llvm::Module,
             machine: *const llvm::TargetMachine,
-            output: *const c_char,
+            object: *const c_char,
+            assembly: *const c_char,
             bitcode: *const u8,
             bitcode_len: usize,
             threads: *const AtomicI64,
@@ -234,11 +291,14 @@ fn emit(
         Size => c"s",
         SizeMin => c"z",
     };
+    let [object, assembly] = [object, assembly].map(|path| path.map(path_to_c_string));
+    let pointer = |path: &Option<CString>| path.as_ref().map_or(std::ptr::null(), |p| p.as_ptr());
     let result = unsafe {
         sg_rust_emit(
             module.llmod(),
             module.tm.raw(),
-            path_to_c_string(output).as_ptr(),
+            pointer(&object),
+            pointer(&assembly),
             bitcode.as_ptr(),
             bitcode.len(),
             threads,
@@ -268,6 +328,7 @@ fn to_be_joined(cgcx: &CodegenContext) -> bool {
 /// writing of other kinds of output.
 pub(crate) fn try_native(
     cgcx: &CodegenContext,
+    prof: &SelfProfilerRef,
     dcx: DiagCtxtHandle<'_>,
     module: &mut ModuleCodegen<ModuleLlvm>,
     config: &ModuleConfig,
@@ -276,6 +337,7 @@ pub(crate) fn try_native(
         require_llvm(dcx, reason);
         return false;
     }
+    instrument(cgcx, prof, dcx, module, config);
     if config.embed_bitcode() && module.kind == ModuleKind::Regular {
         let _phase = phases::start("serialize");
         let buffer = ModuleBuffer::new(module.module_llvm.llmod(), true);
@@ -321,7 +383,7 @@ fn with_threads<R>(
     result
 }
 
-// The module as an object file, if that is wanted and Stogir can.
+// The module as an object file or as assembly, if that is wanted and Stogir can.
 fn compile(
     cgcx: &CodegenContext,
     dcx: DiagCtxtHandle<'_>,
@@ -330,7 +392,8 @@ fn compile(
 ) -> bool {
     assert!(matches!(module.module_llvm.route, Route::Pending));
     // Bitcode and IR that is asked for is rustc's unoptimized module.
-    if !matches!(config.emit_obj, EmitObj::ObjectCode(_)) {
+    let object = matches!(config.emit_obj, EmitObj::ObjectCode(_));
+    if !object && !config.emit_asm {
         return true;
     }
     let ll = &mut module.module_llvm;
@@ -342,13 +405,16 @@ fn compile(
         ll.route = Route::Llvm(reason);
         return false;
     }
-    let path = cgcx
-        .output_filenames
-        .temp_path_for_cgu(OutputType::Object, &module.name);
+    let at = |kind| cgcx.output_filenames.temp_path_for_cgu(kind, &module.name);
+    let path = at(OutputType::Object);
+    let object = object.then_some(&*path);
+    let assembly = config.emit_asm.then(|| at(OutputType::Assembly));
     let mut phase = phases::start("stogir");
     let mut timer = timing::Emission::start(&path);
     let bitcode = module.thin_lto_buffer.as_deref().unwrap_or(&[]);
-    if with_threads(cgcx, ll, |threads| emit(dcx, ll, config, &path, bitcode, threads, None)) {
+    if with_threads(cgcx, ll, |threads| {
+        emit(dcx, ll, config, object, assembly.as_deref(), bitcode, threads, None)
+    }) {
         ll.route = Route::Emitted;
         true
     } else {
@@ -515,7 +581,7 @@ pub(crate) fn record_llvm(
     match ll.route {
         Route::Llvm(reason) => {
             require_llvm(dcx, reason);
-            assert!(!emit(dcx, ll, config, path, &[], &AtomicI64::new(1), Some(reason)));
+            assert!(!emit(dcx, ll, config, Some(path), None, &[], &AtomicI64::new(1), Some(reason)));
         }
         Route::Declined => {}
         _ => dcx.fatal("unaccounted LLVM object emission"),

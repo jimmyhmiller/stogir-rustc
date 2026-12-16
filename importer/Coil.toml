@@ -25,3 +25,4 @@ native-backend = {path = "../.."}
 "rustc.embedded" = "embedded.pass"
 "rustc.debug" = "debug.pass"
 "rustc.dwarf" = "dwarf.pass"
+"rustc.listing" = "listing.pass"

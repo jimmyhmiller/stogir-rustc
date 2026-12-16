@@ -280,6 +280,36 @@ def check_scale(tmp):
     return results
 
 
+def check_instrumented(tmp):
+    """Programs of several units, with what LLVM's passes put in them when asked."""
+    results = {}
+    # What the address sanitizer puts around scale's table of initializers is called as they are.
+    for source, what in (("vectors", "-Zsanitizer=address"), ("scale", "-Zsanitizer=thread"), ("scale", "-Cinstrument-coverage")):
+        for flags in (["-Copt-level=0"], ["-Copt-level=3"], ["-Copt-level=3", "-Clto=fat"]):
+            name = what.split("=")[-1].strip("-") + "".join(flags)
+            said = []
+            for native in (False, True):
+                program = tmp / f"{name}-{native}"
+                command = ["rustc", channel, "--edition=2021", f"test/{source}.rs", "-Awarnings", "-Ccodegen-units=4", what, *flags,
+                           "-Cunsafe-allow-abi-mismatch=sanitizer", "-o", program]
+                if native:
+                    command.append("-Zcodegen-backend=" + str(build / "night/libstogir.dylib"))
+                log = tmp / (name + ".tsv")
+                execute(command, dict(base, **({"SG_ONLY": "1", "SG_LOG": str(log)} if native else {})))
+                if native and "lto" not in name and len(log.read_text().splitlines()) < 3:
+                    raise SystemExit("Expected several units of " + name)
+                said.append(execute([program], dict(base, LLVM_PROFILE_FILE=str(program) + ".profraw")))
+                if "coverage" in what:
+                    execute(["llvm-profdata", "merge", f"{program}.profraw", "-o", f"{program}.profdata"], base)
+                    report = execute(["llvm-cov", "report", program, f"--instr-profile={program}.profdata"], base)
+                    said[-1] += report.splitlines()[-1]
+            if not said[0].strip() or said[0] != said[1]:
+                raise SystemExit(f"{name} differs from stock:\n{said[1]}\nnot\n{said[0]}")
+            results[name] = said[0].strip()
+            print(name, "the same", flush=True)
+    return results
+
+
 def check_original_ir(directory, objects):
     # Final bitcode carries a module summary and GUIDs which renumber
     # metadata. Compare the instruction lines, including debug records,
@@ -395,6 +425,7 @@ with tempfile.TemporaryDirectory(prefix="rustc-test-", dir=build) as path:
         "corners": check_rustc(tmp, "test/corners.rs"),
         "frames": check_frames(tmp),
         "scale": check_scale(tmp),
+        "instrumented": check_instrumented(tmp),
     }
     for name, crate in [
         ("demo", "cargo-demo"),
