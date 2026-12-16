@@ -129,8 +129,54 @@ def check_decline(folder, level):
     print(f"-O{level} normal decline and strict rejection verified", flush=True)
 
 
+def check_flags(folder):
+    # A flag is kept to or refused, never dropped without a word.
+    source = folder / "flags.rs"
+    source.write_text("""#![crate_type = "lib"]
+#![no_builtins]
+#[unsafe(no_mangle)]
+pub fn leaf(a: &mut [u64; 8], b: u64) -> u64 {
+    for x in a.iter_mut() { *x = x.wrapping_mul(b) ^ b; }
+    a[3]
+}
+#[unsafe(no_mangle)]
+pub unsafe fn clear(p: *mut u8, n: usize) {
+    let mut i = 0;
+    while i < n { unsafe { *p.add(i) = 0 }; i += 1; }
+}
+""")
+    backend = Path(os.environ.get("SG_OUT", root.parent / "out/rustc")) / "night/libstogir.dylib"
+    prefix = Path(os.environ.get("LLVM_PREFIX", "/opt/homebrew/opt/llvm")) / "bin"
+    output = folder / "flags.o"
+
+    def build(level, *flags):
+        output.unlink(missing_ok=True)
+        cmd = ["rustc", "+nightly-2026-08-20", f"-Zcodegen-backend={backend}", "-Cembed-bitcode=no",
+               f"-Copt-level={level}", "--emit=obj", *flags, source, "-o", output]
+        return subprocess.run(cmd, env=dict(base, SG_ONLY="1"), capture_output=True, text=True, check=False)
+
+    for level in (0, 1, 2, 3, "s", "z"):
+        for flag in ("yes", "no"):
+            p = build(level, f"-Cforce-frame-pointers={flag}")
+            if p.returncode:
+                raise SystemExit(f"-O{level} is not native\n{p.stderr}")
+            code = subprocess.check_output([prefix / "llvm-objdump", "-d", output], text=True)
+            records = code.count("x29, sp")
+            if flag == "yes" and records < 2 or flag == "no" and level not in (0, 1) and records:
+                raise SystemExit(f"-O{level} force-frame-pointers={flag}: {records} frame records")
+        if "_memset" in subprocess.check_output([prefix / "llvm-nm", output], text=True):
+            raise SystemExit(f"-O{level} calls memset from a crate with no_builtins")
+    for flag in ("-Zpatchable-function-entry=8", "-Zinstrument-mcount", "-Zinstrument-xray=always",
+                 "-Zstack-protector=all", "-Zemit-stack-sizes", "-Cllvm-args=-fp-contract=off"):
+        p = build(3, flag)
+        if not p.returncode or "Stogir declined" not in p.stderr:
+            raise SystemExit(f"{flag} should have been refused\n{p.stderr}")
+    print("flags kept to or refused", flush=True)
+
+
 with tempfile.TemporaryDirectory(prefix="stogir-launch-") as tmp:
     folder = Path(tmp)
+    check_flags(folder)
     for level in (0, 3):
         check_decline(folder, level)
     verify(run("forced", SG_FORCE_LLVM="1"), "llvm", 3)

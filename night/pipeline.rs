@@ -46,6 +46,8 @@ pub(crate) fn llvm_reason(sess: &Session) -> Option<&'static CStr> {
         || !unstable.autodiff.is_empty()
         || !unstable.offload.is_empty()
         || unstable.lint_llvm_ir
+        || !cg.llvm_args.is_empty()
+        || unstable.emit_stack_sizes
     {
         Some(c"explicit LLVM passes or extensions")
     } else {
@@ -134,8 +136,6 @@ pub(crate) fn try_native(
         Some(c"LLVM LTO")
     } else if config.embed_bitcode() {
         Some(c"embedded bitcode")
-    } else if config.no_builtins {
-        Some(c"no_builtins")
     } else if cgcx.target_can_use_split_dwarf
         && cgcx.split_debuginfo != rustc_target::spec::SplitDebuginfo::Off
     {

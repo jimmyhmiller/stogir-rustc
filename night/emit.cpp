@@ -11,6 +11,7 @@
 
 extern "C" bool sg_try_llvm(LLVMModuleRef, LLVMMemoryBufferRef *, char **, int,
                             int);
+extern "C" char *sg_survey(LLVMModuleRef, int, int);
 
 namespace {
 // Stage next to rustc's destination so a failed write cannot publish a partial
@@ -67,6 +68,27 @@ bool record(const char *result, const char *path, double ms, size_t bytes,
   }
   return true;
 }
+
+// Append all that a declined module lacks, not only what was met first.
+bool survey(const char *path, LLVMModuleRef module, int level, int size) {
+  auto p = getenv("SG_SURVEY");
+  if (!p)
+    return true;
+  char *faults = sg_survey(module, level, size);
+  std::string text;
+  for (char *line = strtok(faults, "\n"); line; line = strtok(nullptr, "\n"))
+    text += std::string(path) + "\t" + line + "\n";
+  LLVMDisposeMessage(faults);
+  // One write for each module: several workers append to the file.
+  auto log = fopen(p, "a");
+  bool ok = log && setvbuf(log, nullptr, _IOFBF, text.size() + 1) == 0 &&
+            fwrite(text.data(), 1, text.size(), log) == text.size();
+  if (!log || fclose(log) || !ok) {
+    perror(p);
+    return false;
+  }
+  return true;
+}
 } // namespace
 
 extern "C" int sg_rust_emit(LLVMModuleRef module, const char *path, bool verify,
@@ -107,6 +129,8 @@ extern "C" int sg_rust_emit(LLVMModuleRef module, const char *path, bool verify,
       fprintf(stderr, "Stogir declined %s: %s\n", path, reason);
     bool logged = record(strict ? "rejected" : "llvm", path, ms, 0, module,
                          level, reason);
+    if (message)
+      logged &= survey(path, module, size ? 2 : *level - '0', size);
     if (message)
       LLVMDisposeMessage(message);
     return strict || !logged ? -1 : 0;

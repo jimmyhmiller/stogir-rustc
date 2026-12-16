@@ -137,6 +137,7 @@ instructions, intrinsics and inline assembly also require fallback.
 | `SG_REPORT=1` | Print per-unit import, machine code and object times, or the reason for declining. |
 | `SG_LOG=/absolute/path.tsv` | Append emitter, object path, Stogir attempt time in ms, bytes, IR instruction count, optimization level and reason. |
 | `SG_TIMINGS=/absolute/path.tsv` | Append path, worker CPU ns and elapsed ns for object output. Stogir includes import and its own optimization. The LLVM writer starts after LLVM IR optimization. |
+| `SG_SURVEY=/absolute/path.tsv` | For a unit that is declined, append its path and each construct it has that Stogir does not compile. [coverage.py](test/coverage.py) sums these over programs, and [ecosystem.py](test/ecosystem.py) runs the tests that published crates come with under both compilers. |
 | `SG_PHASES=/absolute/path.tsv` | Trace one rustc process. The [breakdown tool](bench/breakdown.py) assigns separate files to each target crate. |
 
 Unset a mode variable to turn it off. The launcher keeps distinct backend

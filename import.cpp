@@ -139,6 +139,23 @@ struct Fixup {
 // (cir/cir.ops): it cannot throw; it throws on from a cleanup.
 constexpr unsigned CallQuiet = 8, CallResumes = 16;
 struct Import {
+  // What else is missing from a module that has been declined, for the survey
+  // (SG_SURVEY): each fault is noted, zero stands in for what it should have
+  // made, and nothing is compiled.
+  std::vector<std::string> *faults = nullptr;
+  template <class F> void attempt(F &&work) {
+    if (!faults)
+      return work();
+    try {
+      work();
+    } catch (const std::exception &e) {
+      faults->push_back(e.what());
+    }
+  }
+  // Fixed-size vectors are lists of scalar CIR values. Integer and pointer
+  // lanes use canonical I64. Floating lanes retain their F32/F64 types,
+  // including the bit patterns of NaNs, subnormals and negative zero.
+  using Lanes = SmallVector<Id, 16>;
   const DataLayout &dl;
   uint64_t h;
   int level;
@@ -148,8 +165,10 @@ struct Import {
   std::map<std::pair<std::string, std::string>, std::pair<unsigned, int64_t>>
       sections;
   SmallVector<std::pair<Id, Id>> threadVariables;
-  SmallPtrSet<const GlobalValue *, 32> retained;
-  const GlobalVariable *used = nullptr;
+  // What stays though nothing here refers to it, and what the linker is to
+  // keep as well.
+  SmallPtrSet<const GlobalValue *, 32> kept, retained;
+  SmallPtrSet<const GlobalValue *, 2> lists;
   std::unique_ptr<stogir::DebugWriter> debug;
   DenseMap<const BasicBlock *, Id> blocks;
   DenseMap<const Value *, Id> vals, high;
@@ -269,21 +288,25 @@ struct Import {
   }
   // llvm.used is linker retention metadata. It is not a data table in
   // the output file. Preserve its elements even with -dead_strip.
-  void collectUsed(Module &m) {
-    used = m.getGlobalVariable("llvm.used", true);
+  // llvm.compiler.used asks only the compiler to keep what it names.
+  void collectUsed(Module &m, StringRef name) {
+    auto *used = m.getGlobalVariable(name, true);
     if (!used)
       return;
+    lists.insert(used);
     if (!used->hasAppendingLinkage() || used->getSection() != "llvm.metadata" ||
         !used->hasInitializer() || !used->use_empty())
-      reject("unexpected llvm.used");
+      reject("unexpected " + name);
     auto *list = dyn_cast<ConstantArray>(used->getInitializer());
     if (!list)
-      reject("unexpected llvm.used list");
+      reject("unexpected " + name + " list");
     for (const auto &item : list->operands()) {
       auto *g = dyn_cast<GlobalValue>(item.get());
       if (!g || g->isDeclarationForLinker())
-        reject("unexpected llvm.used element");
-      retained.insert(g);
+        reject("unexpected " + name + " element");
+      kept.insert(g);
+      if (name == "llvm.used")
+        retained.insert(g);
     }
   }
   int64_t dataSection(const GlobalVariable &g) {
@@ -311,12 +334,14 @@ struct Import {
     return section(spec[0], spec[1], flags);
   }
   void declare(GlobalValue &g) {
-    if (&g == used)
+    if (lists.contains(&g))
       return;
     bool startup =
         isa<Function>(g) &&
         g.getSection() == "__TEXT,__text_startup,regular,pure_instructions";
-    if ((!g.hasLocalLinkage() && !g.hasExternalLinkage()) ||
+    // Of a weak definition the linker keeps one, not always this.
+    bool weak = g.isWeakForLinker() && !g.hasCommonLinkage();
+    if ((!g.hasLocalLinkage() && !g.hasExternalLinkage() && !weak) ||
         g.getAddressSpace() ||
         (g.hasSection() &&
          (g.isDeclaration() || (!isa<GlobalVariable>(g) && !startup))) ||
@@ -360,8 +385,11 @@ struct Import {
       }
       visibility |= 4;
     }
-    globals[&g] =
-        sg_sym(h, saveName(name), g.hasLocalLinkage() ? 0 : 1, visibility);
+    globals[&g] = sg_sym(h, saveName(name),
+                         g.hasLocalLinkage() ? 0
+                         : weak              ? 2
+                                             : 1,
+                         visibility);
   }
   // What rustc promises of a function's pointer parameters. A reference is the
   // only way to its memory while the function runs, if anything changes that
@@ -383,7 +411,8 @@ struct Import {
         if (a.onlyReadsMemory())
           unwritten |= bit;
       }
-      auto info = fn.getAttributes().getParamAttrs(a.getArgNo()).getCaptureInfo();
+      auto info =
+          fn.getAttributes().getParamAttrs(a.getArgNo()).getCaptureInfo();
       if (!capturesFullProvenance(info.getOtherComponents()) &&
           !capturesFullProvenance(info.getRetComponents()))
         letsGo |= bit;
@@ -393,6 +422,9 @@ struct Import {
   }
   Id sym(const GlobalValue *g) {
     auto it = globals.find(g);
+    if (it == globals.end() && faults)
+      return globals[g] =
+                 sg_sym(h, saveName(privateName(*g->getParent())), 1, 0);
     if (it == globals.end())
       unsupported("unknown global", g);
     return it->second;
@@ -457,7 +489,7 @@ struct Import {
       unsupported("initializer", c);
   }
   void global(GlobalVariable &g) {
-    if (&g == used)
+    if (lists.contains(&g))
       return;
     if (g.isExternallyInitialized())
       reject("externally initialized data");
@@ -562,11 +594,22 @@ struct Import {
     }
     unsupported("integer constant expression", c);
   }
+  Id standIn(const Value *v) {
+    auto *t = v->getType()->getScalarType();
+    return high[v] = sg_literal(h,
+                                t->isFloatTy()        ? T_F32
+                                : t->isDoubleTy()     ? T_F64
+                                : t->isIntegerTy(128) ? T_I128
+                                                      : T_I64,
+                                0);
+  }
   Id val(const Value *v) {
     auto it = vals.find(v);
     if (it != vals.end())
       return it->second;
     auto *c = dyn_cast<Constant>(v);
+    if (!c && faults)
+      return standIn(v);
     if (!c)
       unsupported("unmapped value", v);
     auto *t = c->getType();
@@ -621,6 +664,8 @@ struct Import {
     if (isa<Constant>(v))
       val(v);
     auto it = high.find(v);
+    if (it == high.end() && faults)
+      return standIn(v);
     if (it == high.end())
       unsupported("pair missing second half", v);
     return it->second;
@@ -809,23 +854,6 @@ struct Import {
   // A tied input/output register in an assembly template consisting
   // solely of a comment preserves the input bits. Preserve the compiler
   // memory barrier too. Reject any executable text or extra operands.
-  static bool tiedBarrier(const CallBase &c) {
-    auto *ia = dyn_cast<InlineAsm>(c.getCalledOperand());
-    if (!ia || c.arg_size() != 1 || c.hasOperandBundles() ||
-        c.getArgOperand(0)->getType() != c.getType() || !ia->hasSideEffects())
-      return false;
-    StringRef text = ia->getAsmString();
-    StringRef constraints = ia->getConstraintString();
-    if (auto *v = dyn_cast<FixedVectorType>(c.getType()))
-      return v->getPrimitiveSizeInBits() == 128 && text == "/*${0}*/" &&
-             constraints == "=&w,0,~{cc},~{memory}";
-    return (c.getType()->isIntegerTy(32) || c.getType()->isIntegerTy(64) ||
-            (c.getType()->isPointerTy() &&
-             !c.getType()->getPointerAddressSpace())) &&
-           (text == "/*${0}*/" || text == "/*${0:w}*/") &&
-           constraints == "=&r,0,~{cc},~{memory}";
-  }
-
   Id current = none;
   void position(Id block) {
     current = block;
@@ -880,17 +908,23 @@ struct Import {
       it->second = sg_sym(h, saveName(name), 1, 0);
     return it->second;
   }
+  // A float as 128 bits, by the runtime's routine, which truncates.
+  Id convertWide(Module &m, Id x, Type *from, bool sign) {
+    bool single = from->isFloatTy();
+    Id target =
+        librarySymbol(m, sign ? (single ? "__fixsfti" : "__fixdfti")
+                              : (single ? "__fixunssfti" : "__fixunsdfti"));
+    Id flags = 0;
+    uint8_t rt = T_I128;
+    return sg_result(h, sg_call(h, target, none, 0, 1, &rt, 1, &x, &flags), 0);
+  }
   Id saturatingCast(CallBase &c) {
     bool sign = c.getIntrinsicID() == Intrinsic::fptosi_sat;
     auto *v = c.getArgOperand(0);
     if (ty(v->getType()) != T_F64 && ty(v->getType()) != T_F32)
       unsupported("saturating conversion source", &c);
     if (c.getType()->isIntegerTy(128)) {
-      bool single = v->getType()->isFloatTy();
-      auto name = sign ? (single ? "__fixsfti" : "__fixdfti")
-                       : (single ? "__fixunssfti" : "__fixunsdfti");
-      Id target = librarySymbol(*c.getModule(), name);
-      Id x = val(v), flags = 0;
+      Id x = val(v);
       auto number = [&](double d) {
         return val(ConstantFP::get(v->getType(), d));
       };
@@ -902,9 +936,7 @@ struct Import {
       Id nan = emit(OP_FCMP, T_I64, x, x, none, 9);
       Id outside = emit(OP_OR, T_I64, emit(OP_OR, T_I64, low, high), nan);
       Id safe = emit(OP_SELECT, ty(v->getType()), outside, number(0), x);
-      uint8_t rt = T_I128;
-      Id r = sg_result(h, sg_call(h, target, none, 0, 1, &rt, 1, &safe, &flags),
-                       0);
+      Id r = convertWide(*c.getModule(), safe, v->getType(), sign);
       Id min = sg_wide_literal(h, 0, sign ? uint64_t(1) << 63 : 0);
       Id max = sg_wide_literal(h, UINT64_MAX, sign ? INT64_MAX : UINT64_MAX);
       return emit(OP_SELECT, T_I128, high, max,
@@ -928,6 +960,74 @@ struct Import {
     }
     return norm(x, w);
   }
+  // Whether an assembly template comes to no code: it is blank but for
+  // comments, as Darwin's assembler knows them.
+  static bool onlyComments(StringRef text) {
+    while (!(text = text.ltrim()).empty()) {
+      size_t stop;
+      if (text.consume_front("/*")) {
+        stop = text.find("*/");
+        if (stop == StringRef::npos)
+          return false;
+        stop += 2;
+      } else if (text.starts_with("//") || text.starts_with(";") ||
+                 text.starts_with("#"))
+        stop = text.find('\n');
+      else
+        return false;
+      text = text.substr(std::min(stop, text.size()));
+    }
+    return true;
+  }
+  // Assembly without code is still all that the program says it may be: it
+  // reads its inputs, and what comes out in their registers is not known to be
+  // what went in. An output that no input is tied to can be anything.
+  Id emptyAssembly(CallBase &c, InlineAsm &ia) {
+    SmallVector<Lanes> made;
+    SmallVector<Type *> types;
+    if (auto *s = dyn_cast<StructType>(c.getType()))
+      types.append(s->element_begin(), s->element_end());
+    else if (!c.getType()->isVoidTy())
+      types.push_back(c.getType());
+    unsigned at = 0;
+    bool memory = false;
+    for (auto &info : ia.ParseConstraints()) {
+      if (info.Type == InlineAsm::isClobber)
+        memory |= info.Codes.front() == "{memory}";
+      else if (info.Type == InlineAsm::isLabel || info.isIndirect)
+        unsupported("assembly operand", &c);
+      else if (info.Type == InlineAsm::isOutput) {
+        auto *t = types[made.size()];
+        made.push_back(lanes(UndefValue::get(t)));
+      } else {
+        Lanes seen;
+        auto *t = c.getArgOperand(at)->getType();
+        for (Id x : lanes(c.getArgOperand(at++)))
+          seen.push_back(emit(OP_OBSERVE, ty(t->getScalarType()), x));
+        // A number in place of a register is that of the output it shares.
+        unsigned with;
+        if (!StringRef(info.Codes.front()).getAsInteger(10, with))
+          made[with] = std::move(seen);
+      }
+    }
+    if (memory)
+      emit(OP_ORDER, T_VOID);
+    return results(c, std::move(made));
+  }
+  // What an instruction with several results, or one, has made.
+  Id results(Instruction &i, SmallVector<Lanes> made) {
+    if (made.empty())
+      return none;
+    if (i.getType()->isStructTy()) {
+      Id first = made.front().front();
+      fields[&i] = std::move(made);
+      return first;
+    }
+    Id first = made.front().front();
+    if (i.getType()->isVectorTy())
+      vectors[&i] = std::move(made.front());
+    return first;
+  }
   // Accept only the operand constraints and instruction forms we can
   // actually lower. Preserve the distinction between pure tied registers,
   // memory barriers, and assembly that changes the machine state.
@@ -944,15 +1044,6 @@ struct Import {
              s->getElementType(0) == a && s->getElementType(1) == b;
     };
     if (ia.hasSideEffects()) {
-      if (text == "/*${0}${1}*/" &&
-          constraints == "=&r,=&r,0,1,~{cc},~{memory}" && c.arg_size() == 2 &&
-          pair(type(0), type(1)) && ty(type(0)) == T_I64 &&
-          ty(type(1)) == T_I64) {
-        Id first = emit(OP_OBSERVE, T_I64, arg(0));
-        high[&c] = emit(OP_OBSERVE, T_I64, arg(1));
-        emit(OP_ORDER, T_VOID);
-        return first;
-      }
       if (text == "mov ${0}, sp" && constraints == "=&r,~{cc}" &&
           c.arg_empty() && t->isIntegerTy(64))
         return sg_stack_pointer(h);
@@ -971,9 +1062,6 @@ struct Import {
       }
       unsupported("assembly", &c);
     }
-    if (text == "/* ${0} */" && constraints == "=&r,0" && c.arg_size() == 1 &&
-        t == type(0) && ty(t) == T_I64)
-      return emit(OP_OBSERVE, T_I64, arg(0));
     if (text == "mov lr, ${0}\nxpaclri\nmov ${0}, lr" &&
         constraints == "=&r,=&{w30},0" && c.arg_size() == 1 &&
         type(0)->isIntegerTy(64) &&
@@ -1011,27 +1099,8 @@ struct Import {
     auto *fn = dyn_cast<Function>(c.getCalledOperand());
     if (c.isInlineAsm()) {
       auto *ia = cast<InlineAsm>(c.getCalledOperand());
-      if (ia->getAsmString().empty() && ia->hasSideEffects() &&
-          c.getType()->isVoidTy() && !c.hasOperandBundles()) {
-        if (ia->getConstraintString() == "~{memory}" && c.arg_empty())
-          return emit(OP_ORDER, T_VOID);
-        // Rust's black_box passes the address of a temporary as the one
-        // register input to an empty assembly template. Keep that value
-        // live at the barrier and invalidate memory forwarding across it.
-        if (ia->getConstraintString() == "r,~{memory}" && c.arg_size() == 1) {
-          auto *input = c.getArgOperand(0);
-          if (input->getType()->isPointerTy() &&
-              !input->getType()->getPointerAddressSpace()) {
-            emit(OP_OBSERVE, T_I64, val(input));
-            return emit(OP_ORDER, T_VOID);
-          }
-        }
-      }
-      if (tiedBarrier(c)) {
-        Id seen = emit(OP_OBSERVE, T_I64, val(c.getArgOperand(0)));
-        emit(OP_ORDER, T_VOID);
-        return seen;
-      }
+      if (!c.hasOperandBundles() && onlyComments(ia->getAsmString()))
+        return emptyAssembly(c, *ia);
       return armAssembly(c, *ia);
     }
     // Assumptions and scope declarations communicate facts to optimizers.
@@ -1541,11 +1610,9 @@ struct Import {
       at += size;
     }
   }
-  // Fixed-size vectors are lists of scalar CIR values. Integer and pointer
-  // lanes use canonical I64. Floating lanes retain their F32/F64 types,
-  // including the bit patterns of NaNs, subnormals and negative zero.
-  using Lanes = SmallVector<Id, 16>;
   DenseMap<const Value *, Lanes> vectors;
+  // Of a value with several fields, what each is made of.
+  DenseMap<const Value *, SmallVector<Lanes>> fields;
   std::pair<unsigned, unsigned> shape(Type *t) {
     auto *v = dyn_cast<FixedVectorType>(t);
     if (!v ||
@@ -1664,8 +1731,8 @@ struct Import {
       if (v.word())
         words.push_back(part);
       else
-        words.append({emit(OP_VLOW64, T_I64, part),
-                      emit(OP_VHIGH64, T_I64, part)});
+        words.append(
+            {emit(OP_VLOW64, T_I64, part), emit(OP_VHIGH64, T_I64, part)});
     for (unsigned k = 0; k < v.n; k++) {
       unsigned at = k * v.lane % 64;
       Id x = words[k * v.lane / 64];
@@ -1722,14 +1789,14 @@ struct Import {
       r = x;
       Id top = emit(OP_AND, T_I64, x.parts[0],
                     icon(repeat(1ull << (x.lane - 1), x.lane, x.size())));
-      r.parts[0] = emit(OP_MUL, T_I64,
-                        emit(OP_LSHR, T_I64, top, icon(x.lane - 1)),
-                        icon(ones(x.lane)));
+      r.parts[0] =
+          emit(OP_MUL, T_I64, emit(OP_LSHR, T_I64, top, icon(x.lane - 1)),
+               icon(ones(x.lane)));
     } else
       r = lanewise(constantWhole(0, x.n, x.lane), x,
-               x.lane == 8    ? OP_VCGT8
-               : x.lane == 16 ? OP_VCGT16
-                              : OP_VCGT32);
+                   x.lane == 8    ? OP_VCGT8
+                   : x.lane == 16 ? OP_VCGT16
+                                  : OP_VCGT32);
     r.mask = true;
     return r;
   }
@@ -1766,9 +1833,8 @@ struct Import {
   static Value *spread(ShuffleVectorInst &s) {
     auto *one = dyn_cast<InsertElementInst>(s.getOperand(0));
     auto *at = one ? dyn_cast<ConstantInt>(one->getOperand(2)) : nullptr;
-    if (!at || !at->isZero() || !all_of(s.getShuffleMask(), [](int k) {
-          return k <= 0;
-        }))
+    if (!at || !at->isZero() ||
+        !all_of(s.getShuffleMask(), [](int k) { return k <= 0; }))
       return nullptr;
     return one->getOperand(1);
   }
@@ -1800,10 +1866,10 @@ struct Import {
       // What will be compared lane by lane is read to where that is done.
       if (r.size() == 64 && any_of(i.users(), [](User *u) {
             auto *cmp = dyn_cast<ICmpInst>(u);
-            return cmp && !(cmp->isSigned() && isa<Constant>(cmp->getOperand(1)));
+            return cmp &&
+                   !(cmp->isSigned() && isa<Constant>(cmp->getOperand(1)));
           }))
-        r.parts.push_back(
-            emit(OP_BITCAST, T_I64, simpleLoad(p, 0, T_F64, 8)));
+        r.parts.push_back(emit(OP_BITCAST, T_I64, simpleLoad(p, 0, T_F64, 8)));
       else if (r.word())
         r.parts.push_back(simpleLoad(p, 0, T_I64, r.size() / 8));
       else
@@ -1890,9 +1956,14 @@ struct Import {
         return std::nullopt;
       // What differs, where the mask is, changes y to x.
       auto apart = bitwise(*x, *y, OP_XOR, OP_VXOR);
-      return bitwise(*y, each(apart, *m, [&](Id a, Id b) {
-        return m->word() ? emit(OP_AND, T_I64, a, b) : packed(OP_VAND, a, b);
-      }), OP_XOR, OP_VXOR).withMask(x->mask);
+      return bitwise(*y,
+                     each(apart, *m,
+                          [&](Id a, Id b) {
+                            return m->word() ? emit(OP_AND, T_I64, a, b)
+                                             : packed(OP_VAND, a, b);
+                          }),
+                     OP_XOR, OP_VXOR)
+          .withMask(x->mask);
     }
     case Instruction::And:
     case Instruction::Or:
@@ -1921,22 +1992,28 @@ struct Import {
         return std::nullopt;
       static const int add[] = {OP_VADD8, OP_VADD16, OP_VADD32, OP_VADD64},
                        sub[] = {OP_VSUB8, OP_VSUB16, OP_VSUB32, OP_VSUB64};
-      return lanewise(*x, *y, (op == Instruction::Add ? add : sub)[Log2_32(w) - 3]);
+      return lanewise(*x, *y,
+                      (op == Instruction::Add ? add : sub)[Log2_32(w) - 3]);
     }
     default:
       return std::nullopt;
     }
   }
+  // The values of a vector's lanes, or the one value of anything else.
   Lanes lanes(Value *v) {
+    if (!v->getType()->isVectorTy())
+      return {val(v)};
     auto it = vectors.find(v);
     if (it != vectors.end())
       return it->second;
     if (auto kept = wholes.find(v); kept != wholes.end())
       return split(kept->second);
     auto *c = dyn_cast<Constant>(v);
+    auto [n, w] = shape(v->getType());
+    if (!c && faults)
+      return Lanes(n, standIn(v));
     if (!c)
       unsupported("vector source", v);
-    auto [n, w] = shape(v->getType());
     Lanes r;
     for (unsigned i = 0; i < n; ++i) {
       auto *e = c->getAggregateElement(i);
@@ -2260,11 +2337,6 @@ struct Import {
       if (call.hasOperandBundles())
         unsupported("vector call bundle", &i);
       auto id = call.getIntrinsicID();
-      if (tiedBarrier(call)) {
-        emit(OP_ORDER, T_VOID);
-        r = lanes(call.getArgOperand(0));
-        break;
-      }
       if (id == Intrinsic::ctpop || id == Intrinsic::bswap) {
         if ((w != 16 && w != 32 && w != 64) &&
             !(w == 8 && id == Intrinsic::ctpop))
@@ -2409,6 +2481,16 @@ struct Import {
     auto a = [&]() { return val(i.getOperand(0)); };
     auto b = [&]() { return val(i.getOperand(1)); };
     auto source = [&]() { return i.getOperand(0)->getType(); };
+    if (auto *call = dyn_cast<CallInst>(&i); call && call->isInlineAsm())
+      return this->call(*call);
+    if (auto *get = dyn_cast<ExtractValueInst>(&i);
+        get && get->getNumIndices() == 1)
+      if (auto it = fields.find(i.getOperand(0)); it != fields.end()) {
+        auto &field = it->second[get->getIndices()[0]];
+        if (t->isVectorTy())
+          vectors[&i] = field;
+        return field.front();
+      }
     if (t->isVectorTy() ||
         (i.getNumOperands() && source()->isVectorTy() && !isa<CallInst>(i)) ||
         (isa<CallInst>(i) && reduction(cast<CallInst>(i).getIntrinsicID())))
@@ -2584,24 +2666,26 @@ struct Import {
         unsupported("atomic operation", &i);
       }
       return emit(OP_ATOMIC_RMW, T_I64, a(), b(), none,
-                  how + 16 * lacks(op.getOrdering()),
-                  atomicWidth(op, t));
+                  how + 16 * lacks(op.getOrdering()), atomicWidth(op, t));
     }
     case Instruction::AtomicCmpXchg: {
       auto &op = cast<AtomicCmpXchgInst>(i);
       auto bytes = atomicWidth(op, op.getCompareOperand()->getType());
       Id expected = b();
-      Id old = emit(OP_CMPXCHG, T_I64, a(), expected,
-                    val(op.getNewValOperand()), lacks(op.getMergedOrdering()), bytes);
+      Id old =
+          emit(OP_CMPXCHG, T_I64, a(), expected, val(op.getNewValOperand()),
+               lacks(op.getMergedOrdering()), bytes);
       high[&i] = emit(OP_ICMP, T_I64, old, expected, none, 0);
       return old;
     }
     case Instruction::Fence: {
       auto &fence = cast<FenceInst>(i);
-      // Between a thread and its own signal handlers the compiler's order is enough.
+      // Between a thread and its own signal handlers the compiler's order is
+      // enough.
       if (fence.getSyncScopeID() == SyncScope::SingleThread)
         return emit(OP_ORDER, T_VOID);
-      return emit(OP_FENCE, T_VOID, none, none, none, lacks(fence.getOrdering()));
+      return emit(OP_FENCE, T_VOID, none, none, none,
+                  lacks(fence.getOrdering()));
     }
     case Instruction::ICmp: {
       static const unsigned pred[] = {0, 1, 8, 9, 6, 7, 4, 5, 2, 3};
@@ -2648,12 +2732,14 @@ struct Import {
       return emit(OP_FNEG, ty(t), a());
     case Instruction::FPToSI:
     case Instruction::FPToUI: {
+      // What does not fit in the result can be anything, so a narrow one is
+      // the low end of a wider one.
+      bool sign = i.getOpcode() == Instruction::FPToSI;
+      if (t->isIntegerTy(128))
+        return convertWide(*i.getModule(), a(), source(), sign);
       auto w = bits(t);
-      if (w != 32 && w != 64)
-        unsupported("float to narrow integer", &i);
-      auto r =
-          emit(i.getOpcode() == Instruction::FPToSI ? OP_FPTOSI : OP_FPTOUI,
-               T_I64, a(), none, none, w);
+      auto r = emit(sign ? OP_FPTOSI : OP_FPTOUI, T_I64, a(), none, none,
+                    w <= 32 ? 32 : 64);
       return norm(r, w);
     }
     case Instruction::SIToFP:
@@ -2833,9 +2919,11 @@ struct Import {
       blocks[b] = sg_block(h);
       if (b->isEHPad()) {
         auto *pad = b->getLandingPadInst();
-        if (!pad || personalityId == none)
-          unsupported("EH pad", b);
-        ehAction(*pad);
+        attempt([&] {
+          if (!pad || personalityId == none)
+            unsupported("EH pad", b);
+          ehAction(*pad);
+        });
         exceptionVars[b] = sg_variable(h, T_I64);
       }
     }
@@ -2861,7 +2949,8 @@ struct Import {
       for (auto &i : *b) {
         ++ninst;
         if (debug)
-          sg_set_location(h, reinterpret_cast<uintptr_t>(i.getDebugLoc().get()));
+          sg_set_location(h,
+                          reinterpret_cast<uintptr_t>(i.getDebugLoc().get()));
         if (auto *call = dyn_cast<IntrinsicInst>(&i);
             call && call->getIntrinsicID() == Intrinsic::trap) {
           // Rust can leave ordinary code after a noreturn intrinsic. The
@@ -2869,33 +2958,37 @@ struct Import {
           sg_trap(h);
           break;
         }
-        if (auto *p = dyn_cast<PHINode>(&i)) {
-          auto *t = p->getType();
-          Lanes vars;
-          auto readVar = [&](unsigned type) {
-            Id var = sg_variable(h, type);
-            vars.push_back(var);
-            return sg_varread(h, var);
-          };
-          if (t->isVectorTy()) {
-            auto [count, width] = shape(t);
-            auto &v = vectors[p];
-            for (unsigned j = 0; j < count; j++)
-              v.push_back(readVar(ty(t->getScalarType())));
-          } else if (resultPair(t)) {
-            vals[p] = readVar(ty(pairElement(t, 0)));
-            high[p] = readVar(ty(pairElement(t, 1)));
-          } else
-            vals[p] = readVar(ty(t));
-          phis.emplace_back(p, std::move(vars));
-        } else {
-          try {
-            auto result = inst(i);
-            if (!i.getType()->isVoidTy() && !i.getType()->isVectorTy())
-              vals[&i] = result;
-          } catch (const UnsupportedType &e) {
-            unsupported(e.what(), &i);
-          }
+        if (auto *p = dyn_cast<PHINode>(&i))
+          attempt([&] {
+            auto *t = p->getType();
+            Lanes vars;
+            auto readVar = [&](unsigned type) {
+              Id var = sg_variable(h, type);
+              vars.push_back(var);
+              return sg_varread(h, var);
+            };
+            if (t->isVectorTy()) {
+              auto [count, width] = shape(t);
+              auto &v = vectors[p];
+              for (unsigned j = 0; j < count; j++)
+                v.push_back(readVar(ty(t->getScalarType())));
+            } else if (resultPair(t)) {
+              vals[p] = readVar(ty(pairElement(t, 0)));
+              high[p] = readVar(ty(pairElement(t, 1)));
+            } else
+              vals[p] = readVar(ty(t));
+            phis.emplace_back(p, std::move(vars));
+          });
+        else {
+          attempt([&] {
+            try {
+              auto result = inst(i);
+              if (!i.getType()->isVoidTy() && !i.getType()->isVectorTy())
+                vals[&i] = result;
+            } catch (const UnsupportedType &e) {
+              unsupported(e.what(), &i);
+            }
+          });
         }
       }
       if (!trapped.contains(b))
@@ -2907,18 +3000,66 @@ struct Import {
         if (found == exits.end())
           continue;
         auto *value = p->getIncomingValue(k);
-        if (p->getType()->isVectorTy()) {
-          auto a = lanes(value);
-          for (unsigned j = 0; j < var.size(); j++)
-            sg_varwrite(h, var[j], found->second, a[j]);
-        } else {
-          sg_varwrite(h, var[0], found->second, val(value));
-          if (var.size() == 2)
-            sg_varwrite(h, var[1], found->second, upper(value));
-        }
+        attempt([&] {
+          if (p->getType()->isVectorTy()) {
+            auto a = lanes(value);
+            for (unsigned j = 0; j < var.size(); j++)
+              sg_varwrite(h, var[j], found->second, a[j]);
+          } else {
+            sg_varwrite(h, var[0], found->second, val(value));
+            if (var.size() == 2)
+              sg_varwrite(h, var[1], found->second, upper(value));
+          }
+        });
       }
   }
-  void function(Function &fn) {
+  // Whether we do what an attribute of a function asks, or it only says what
+  // may be relied on. Any other is a promise to its author that we would break
+  // without a word.
+  static bool understood(Attribute a) {
+    if (a.isStringAttribute()) {
+      StringRef name = a.getKindAsString(), value = a.getValueAsString();
+      if (name == "probe-stack")
+        return value == "inline-asm";
+      if (name == "frame-pointer")
+        return value == "none" || value == "non-leaf" || value == "all";
+      return name == "target-cpu" || name == "tune-cpu" ||
+             name == "target-features" || name == "no-builtins" ||
+             name == "alloc-family" || name == "alloc-variant-zeroed";
+    }
+    switch (a.getKindAsEnum()) {
+    case Attribute::AllocKind:
+    case Attribute::AllocSize:
+    case Attribute::AlwaysInline:
+    case Attribute::Cold:
+    case Attribute::Convergent:
+    case Attribute::Hot:
+    case Attribute::InlineHint:
+    case Attribute::Memory:
+    case Attribute::MinSize:
+    case Attribute::MustProgress:
+    case Attribute::NoCallback:
+    case Attribute::NoCreateUndefOrPoison:
+    case Attribute::NoFree:
+    case Attribute::NoInline:
+    case Attribute::NoRecurse:
+    case Attribute::NoRedZone: // nothing is kept below the stack pointer
+    case Attribute::NoReturn:
+    case Attribute::NoSync:
+    case Attribute::NoUnwind:
+    case Attribute::NonLazyBind:
+    case Attribute::OptimizeForSize:
+    case Attribute::OptimizeNone:
+    case Attribute::Speculatable:
+    case Attribute::UWTable:
+    case Attribute::WillReturn:
+      return true;
+    default:
+      return false;
+    }
+  }
+  // The function's personality, if it has all that we can keep to.
+  Id accept(Function &fn) {
     if (fn.getCallingConv() != CallingConv::C && !darwinFast(&fn))
       reject(Twine("function ABI calling convention: ") + fn.getName());
     Id personalityId = none;
@@ -2937,45 +3078,52 @@ struct Import {
       reject(Twine("missing DWARF compile unit: ") + fn.getName());
     if (fn.getAlign().valueOrOne().value() > 4)
       reject(Twine("function alignment: ") + fn.getName());
-    for (auto k : {Attribute::StackProtect, Attribute::StackProtectReq,
-                   Attribute::StackProtectStrong, Attribute::SafeStack,
-                   Attribute::Naked, Attribute::StrictFP,
-                   Attribute::SanitizeAddress, Attribute::SanitizeMemory,
-                   Attribute::SanitizeThread, Attribute::ShadowCallStack})
-      if (fn.hasFnAttribute(k))
-        reject(Twine("unsupported function attribute ") +
-               fn.getFnAttribute(k).getAsString());
+    for (auto attribute : fn.getAttributes().getFnAttrs())
+      if (!understood(attribute))
+        reject(Twine("function attribute ") + attribute.getAsString());
     checkABI(fn.getAttributes(), fn.arg_size());
     if (!resultPair(fn.getReturnType()))
       ty(fn.getReturnType());
+    return personalityId;
+  }
+  void function(Function &fn) {
+    Id personalityId = none;
+    attempt([&] { personalityId = accept(fn); });
     Id s = sym(&fn);
     sg_begin(h, s);
+    if (fn.hasFnAttribute("no-builtins"))
+      sg_no_routines(h);
+    if (fn.getFnAttribute("frame-pointer").getValueAsString() == "all")
+      sg_keep_frames(h);
     vals.clear();
     directCopies.clear();
     high.clear();
     vectors.clear();
+    fields.clear();
     wholes.clear();
     blocks.clear();
     va = none;
-    for (auto &a : fn.args()) {
-      auto *t = a.getType();
-      if (pairTy(t)) {
-        vals[&a] = sg_arg(h, T_I64, 1 << 16);
-        high[&a] = sg_arg(h, T_I64, 0);
-      } else {
-        bool sx = a.hasAttribute(Attribute::SExt);
-        unsigned flags = abi(t, sx) | (a.hasStructRetAttr() ? 256 : 0);
-        vals[&a] = sg_arg(h, ty(t), flags);
-      }
-    }
+    for (auto &a : fn.args())
+      attempt([&] {
+        auto *t = a.getType();
+        if (pairTy(t)) {
+          vals[&a] = sg_arg(h, T_I64, 1 << 16);
+          high[&a] = sg_arg(h, T_I64, 0);
+        } else {
+          bool sx = a.hasAttribute(Attribute::SExt);
+          unsigned flags = abi(t, sx) | (a.hasStructRetAttr() ? 256 : 0);
+          vals[&a] = sg_arg(h, ty(t), flags);
+        }
+      });
     if (fn.isVarArg())
       va = sg_vaarea(h);
     exceptionVars.clear();
     plainInvokes.clear();
     body(fn, personalityId);
+    if (faults)
+      return;
     ++nfun;
-    bool never = fn.isVarArg() ||
-                 fn.hasFnAttribute(Attribute::NoInline) ||
+    bool never = fn.isVarArg() || fn.hasFnAttribute(Attribute::NoInline) ||
                  fn.hasFnAttribute(Attribute::OptimizeNone);
     for (auto *user : fn.users())
       if (auto *call = dyn_cast<CallBase>(user);
@@ -2986,8 +3134,8 @@ struct Import {
         break;
       }
     bool always = fn.hasFnAttribute(Attribute::AlwaysInline);
-    bool local = fn.hasLocalLinkage() && !fn.hasAddressTaken() &&
-                 !retained.contains(&fn);
+    bool local =
+        fn.hasLocalLinkage() && !fn.hasAddressTaken() && !kept.contains(&fn);
     if (debug && level < 2)
       debug->prepare(fn, vals);
     auto now = Clock::now();
@@ -3002,14 +3150,48 @@ struct Import {
     gen +=
         std::chrono::duration<double, std::milli>(Clock::now() - now).count();
   }
-  LLVMMemoryBufferRef compile(Module &m) {
-    auto start = Clock::now();
+  // Everything the module asks for, up to compiling it.
+  void import(Module &m) {
     if (!m.getTargetTriple().isMacOSX() ||
         m.getTargetTriple().getArch() != Triple::aarch64 ||
         m.getTargetTriple().getArchName() == "arm64e" ||
         dl.getPointerSize() != 8 || !dl.isLittleEndian() ||
         dl.getIndexSizeInBits(0) != 64 || dl.isDefault())
       reject("expected arm64 macOS data layout");
+    attempt([&] { describe(m); });
+    if (!m.ifunc_empty())
+      attempt([] { reject("indirect functions"); });
+    if (!m.getModuleInlineAsm().empty())
+      attempt([] { reject("module assembly"); });
+    attempt([&] { collectUsed(m, "llvm.used"); });
+    attempt([&] { collectUsed(m, "llvm.compiler.used"); });
+    for (auto &fn : m)
+      if (fn.getIntrinsicID() == Intrinsic::trap) {
+        for (auto *u : fn.users())
+          if (auto *call = dyn_cast<IntrinsicInst>(u))
+            trapped.insert(call->getParent());
+      } else if (!fn.isIntrinsic())
+        attempt([&] {
+          declare(fn);
+          promises(fn);
+        });
+    for (auto &g : m.globals())
+      attempt([&] { declare(g); });
+    for (auto &alias : m.aliases())
+      attempt([&] {
+        auto *target = dyn_cast<GlobalObject>(alias.getAliasee());
+        if (!target || target->isDeclarationForLinker() ||
+            target->getAddressSpace() != 0)
+          reject("nonlocal or offset alias");
+        declare(alias);
+      });
+    for (auto &g : m.globals())
+      attempt([&] { global(g); });
+    for (auto &fn : m)
+      if (!fn.isDeclaration())
+        attempt([&] { function(fn); });
+  }
+  void describe(Module &m) {
     if (auto *units = m.getNamedMetadata("llvm.dbg.cu")) {
       if (level >= 2 &&
           (units->getNumOperands() != 1 ||
@@ -3019,34 +3201,10 @@ struct Import {
         reject("optimized DWARF debug info");
       debug = std::make_unique<stogir::DebugWriter>(m, h);
     }
-    if (!m.ifunc_empty())
-      reject("indirect functions");
-    if (!m.getModuleInlineAsm().empty())
-      reject("module assembly");
-    collectUsed(m);
-    for (auto &fn : m)
-      if (fn.getIntrinsicID() == Intrinsic::trap) {
-        for (auto *u : fn.users())
-          if (auto *call = dyn_cast<IntrinsicInst>(u))
-            trapped.insert(call->getParent());
-      } else if (!fn.isIntrinsic()) {
-        declare(fn);
-        promises(fn);
-      }
-    for (auto &g : m.globals())
-      declare(g);
-    for (auto &alias : m.aliases()) {
-      auto *target = dyn_cast<GlobalObject>(alias.getAliasee());
-      if (!target || target->isDeclarationForLinker() ||
-          target->getAddressSpace() != 0)
-        reject("nonlocal or offset alias");
-      declare(alias);
-    }
-    for (auto &g : m.globals())
-      global(g);
-    for (auto &fn : m)
-      if (!fn.isDeclaration())
-        function(fn);
+  }
+  LLVMMemoryBufferRef compile(Module &m) {
+    auto start = Clock::now();
+    import(m);
     auto lowering = Clock::now();
     auto compiled = sg_finish_module(h);
     // Only surviving definitions have addresses after module inlining.
@@ -3100,4 +3258,20 @@ extern "C" bool sg_try_llvm(LLVMModuleRef m, LLVMMemoryBufferRef *out,
     *reason = LLVMCreateMessage(e.what());
     return false;
   }
+}
+// Everything in a declined module that has no translation, one to a line.
+extern "C" char *sg_survey(LLVMModuleRef m, int level, int size) {
+  std::vector<std::string> faults;
+  std::string all;
+  {
+    auto &module = *unwrap(m);
+    Import job(module, level, size);
+    job.faults = &faults;
+    job.import(module);
+  }
+  for (auto &fault : faults) {
+    llvm::replace(fault, '\n', ' ');
+    all += fault + "\n";
+  }
+  return LLVMCreateMessage(all.c_str());
 }

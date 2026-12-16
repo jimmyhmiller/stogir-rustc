@@ -297,7 +297,9 @@
                         pext (if (or (= v (: 1 u8)) (= v (: 2 u8))) (: 0x10 u8) (: 0 u8))
                         n-type (if (not is-def) (: 0x01 u8) (if is-local (: 0x0e u8) (| (: 0x0f u8) pext)))
                         keep (!= (& (sym-flags vis orig) (: 16 u8)) (: 0 u8))
-                        n-desc (| (if (and is-def is-weak) (: 0x0080 u16) (: 0 u16))
+                        n-desc (| (cond (not is-weak) (: 0 u16)
+                                          is-def (: 0x0080 u16)   ; N_WEAK_DEF
+                                          :else (: 0x0040 u16))   ; N_WEAK_REF
                                   (if keep (: 0x0020 u16) (: 0 u16)))
                         n-val (if is-def (+ (get sec-vmaddr (- ord 1)) (.off s)) 0)]
                     (buf/emit32! op (cast u32 (get str-offs i)))

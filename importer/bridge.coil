@@ -329,6 +329,12 @@
 (defn debug-reloc [(h u64) (sect i64) (off i64) (symbol u32)] (-> void)
   (asm/reloc! (a h) sect off symbol unwind/R-TEXT64 0))
 (export-c [enable-debug :as "sg_enable_debug"])
+;;; Every function of the unit has a frame record, for who walks the stack by them.
+(defn keep-frames [(h u64)] (-> void) (set! (.keep-frame-pointer (a h)) true))
+(export-c [keep-frames :as "sg_keep_frames"])
+;;; The function begun may be what a library routine is made of.
+(defn no-routines [(h u64)] (-> void) (set! (.no-routines (f h)) true))
+(export-c [no-routines :as "sg_no_routines"])
 (export-c [set-location :as "sg_set_location"])
 (export-c [track :as "sg_track"])
 (export-c [symbol-offset :as "sg_symbol_offset"])

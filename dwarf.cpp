@@ -108,8 +108,8 @@ struct AttributeValue {
   uint32_t symbol = UINT32_MAX; // of DW_FORM_addr
   union {
     uint64_t value;
-    Entry *ref;             // of DW_FORM_ref4
-    Located *expression;    // of DW_FORM_exprloc
+    Entry *ref;          // of DW_FORM_ref4
+    Located *expression; // of DW_FORM_exprloc
   };
   AttributeValue *next = nullptr;
 };
@@ -138,6 +138,10 @@ struct Entry {
   void text(uint32_t symbol, uint64_t low, uint64_t high) {
     attr(DW_AT_low_pc, DW_FORM_addr, low).symbol = symbol;
     attr(DW_AT_high_pc, DW_FORM_data4, high - low);
+  }
+  void block(unsigned name, ArrayRef<uint8_t> b) {
+    attr(name, DW_FORM_block).expression =
+        new (arena) Located{b.copy(arena), UINT32_MAX};
   }
   void expr(unsigned name, ArrayRef<uint8_t> b, uint32_t symbol = UINT32_MAX) {
     attr(name, DW_FORM_exprloc).expression =
@@ -215,6 +219,7 @@ struct Tree {
       case DW_FORM_udata:
         info.uleb(a->value);
         break;
+      case DW_FORM_block:
       case DW_FORM_exprloc: {
         auto [bytes, symbol] = *a->expression;
         info.uleb(bytes.size());
@@ -404,8 +409,13 @@ struct Types : Tree {
       e->number(field, bits.getZExtValue());
     else if (!isUnsigned && bits.isSignedIntN(64))
       e->attr(field, DW_FORM_sdata, bits.getSExtValue());
-    else
-      throw std::runtime_error("DWARF constant wider than 64 bits");
+    else {
+      SmallVector<uint8_t, 16> bytes;
+      for (unsigned at = 0; at < bits.getBitWidth(); at += 8)
+        bytes.push_back(bits.extractBitsAsZExtValue(
+            std::min(8u, bits.getBitWidth() - at), at));
+      e->block(field, bytes);
+    }
   }
 
   Entry *member(Entry *p, const DIDerivedType *m) {
@@ -742,10 +752,14 @@ struct DebugWriter::Unit : Types {
     auto fragment = [](Place *p) {
       return p->record->getExpression()->getFragmentInfo();
     };
+    // A variable that is whole in more than one place is, as LLVM has it
+    // too, where it was first said to be.
+    if (pieces.size() > 1 && !fragment(pieces.front()))
+      pieces.truncate(1);
     if (pieces.size() > 1) {
       for (auto *piece : pieces)
         if (!fragment(piece))
-          throw std::runtime_error("multiple locations for one Rust variable");
+          throw std::runtime_error("a Rust variable whole and in pieces");
       llvm::sort(pieces, [&](Place *a, Place *b) {
         return fragment(a)->OffsetInBits < fragment(b)->OffsetInBits;
       });
@@ -896,8 +910,7 @@ struct DebugWriter::Unit : Types {
       if (there && call) {
         auto &ctx = fn.getContext();
         DebugLoc at = DebugLoc::appendInlinedAt(
-            DebugLoc(there), const_cast<DILocation *>(call), ctx,
-            chains[call]);
+            DebugLoc(there), const_cast<DILocation *>(call), ctx, chains[call]);
         result = DILocation::get(ctx, there->getLine(), there->getColumn(),
                                  there->getScope(), at.get());
       }
