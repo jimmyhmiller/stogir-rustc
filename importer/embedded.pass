@@ -12,40 +12,38 @@ use "rustc.calls" as calls;
 use "rustc.held" as held;
 use "rustc.llvm" as llvm;
 use "rustc.object" as object;
+use "rustc.objects" as objects;
 
-const NO-CONTENTS = 1;       # zeros, which the file does not have
 const THREAD-ZEROS = 0x12;
 
 # The object, read before the functions are: what it refers to has to be kept.
 fn read!(s: ref[held::State]) -> void {
-  bind { source = text::module-text(s.module); o = address(s, embedded); } {
-    unless(text::blank?(source)) {
-      bind { wrong = text::assemble(source, text::triple(s.module), s.cpu, s.features, address(o, file)); } {
-        if(len(wrong) > 0, held::fault!(s, wrong, llvm::nothing()), do {
-          object::read!(o);
-          for p in range(0, len(o.parts)) { when(kind-of(o, p) == THREAD-ZEROS) { held::fault!(s, "each thread's zeros in assembly", llvm::nothing()); }; };
-          for k in range(0, len(o.symbols)) { symbol-seen!(s, element(address(o, symbols), k)); };
-          for k in range(0, len(o.fixes)) { when(fix-kind(element(address(o, fixes), k)) < 0) { held::fault!(s, "address in a module's assembly", llvm::nothing()); }; };
-        });
-      };
-    };
-    text::forget(source);
+  bind { o = address(s, embedded); wrong = text::module-assembled(s.module, text::triple(s.module), s.cpu, s.features, address(o, file)); } {
+    if(len(wrong) > 0, held::fault!(s, wrong, llvm::nothing()), unless(len(o.file) == 0) {
+      object::read!(o);
+      for p in range(0, len(o.parts)) { when(not(to::elf?(s.h)) and kind-of(o, p) == THREAD-ZEROS) { held::fault!(s, "each thread's zeros in assembly", llvm::nothing()); }; };
+      for k in range(0, len(o.symbols)) { symbol-seen!(s, element(address(o, symbols), k)); };
+      for k in range(0, len(o.fixes)) { when(fix-kind(element(address(o, fixes), k)) < 0) { held::fault!(s, "address in a module's assembly", llvm::nothing()); }; };
+    });
   };
 }
 fn kind-of(o: ref[object::Object], k: i64) -> i64 = let p = object::part-at(o, k) in p.flags & 255;
 fn symbol-seen!(s: ref[held::State], y: ref[object::Symbol]) -> void {
   choose {
     y.part < 0 - 1 => held::fault!(s, "symbol that is a number, in assembly", llvm::nothing());
-    y.part < 0 and starts-plainly?(y) => bind { g = llvm::named(s.module, text::piece(y.name, 1, len(y.name))); } {
+    y.part < 0 and starts-plainly?(s, y) => bind { g = llvm::named(s.module, plain-name(s, y)); } {
       unless(llvm::nothing?(g)) { held::facts-known-set!(s, llvm::address-of(g), typed[u32](1)); };
     };
     else => do { };
   };
 }
-fn starts-plainly?(y: ref[object::Symbol]) -> bool = llvm::starts?(y.name, "_");
+# Whether the name is one C could give, with what the file format puts before those.
+fn starts-plainly?(s: ref[held::State], y: ref[object::Symbol]) -> bool = to::elf?(s.h) or llvm::starts?(y.name, "_");
+fn plain-name(s: ref[held::State], y: ref[object::Symbol]) -> String = if(to::elf?(s.h), y.name, text::piece(y.name, 1, len(y.name)));
 
 # The writer's kind for how a place holds an address, or -1 if it has none.
 fn fix-kind(x: ref[object::Fix]) -> i64 = choose {
+  x.kind >= object::OF-FORMAT => x.kind;
   x.kind == object::FIX-ADDRESS and x.of-part => if(x.size == 8, to::IN-SECTION, 0 - 1);
   x.kind == object::FIX-ADDRESS => if(x.size == 8, asm::R-ABS64, if(x.size == 4, asm::R-ABS32, 0 - 1));
   x.of-part => 0 - 1;
@@ -59,35 +57,72 @@ fn fix-kind(x: ref[object::Fix]) -> i64 = choose {
   else => 0 - 1;
 };
 
+# LLVM's own name on a Mac for where a section begins, which the linker passes over:
+# what is referred to by it has no name.
+fn where-begun?(s: ref[held::State], y: ref[object::Symbol]) -> bool = not(to::elf?(s.h)) and y.part >= 0 and not(y.outside) and llvm::starts?(y.name, "ltmp");
+
+# What foreign.pass writes between two conventions is for this file alone, though the
+# module it is in has to show it.
+fn between-conventions?(s: ref[held::State], y: ref[object::Symbol]) -> bool = starts-plainly?(s, y) and llvm::starts?(plain-name(s, y), "stogir.call.");
+
 # With what is compiled.
-fn embed!(s: ref[held::State]) -> void {
-  bind { o = address(s, embedded); var sections = list[i64]; var bases = list[i64]; var starts = list[u32]; var symbols = list[u32]; } {
+fn embed!(s: ref[held::State], o: ref[object::Object]) -> void {
+  bind { var names = list[u32]; var places = list[i64]; } { embed-part!(s, o, 0 - 1, 0, borrow(names), borrow(places)); free!(borrow(names)); free!(borrow(places)); };
+}
+# If `code` is a section, the first part is there already, at `at`, with its addresses.
+# `names` are the symbols that stand for the object's, of those that are known.
+# `places` gets where each part is: the section, and where in that.
+fn embed-part!(s: ref[held::State], o: ref[object::Object], code: i64, at: i64, names: ref[list[u32]], places: mut[list[i64]]) -> void {
+  bind { var sections = list[i64]; var bases = list[i64]; var starts = list[u32]; var symbols = list[u32]; } {
     for k in range(0, len(o.parts)) {
-      bind { p = object::part-at(o, k); } {
-        bind { into = if(kind-of(o, k) == NO-CONTENTS, asm::SEC-BSS, to::section-for(s.h, llvm::kept-name(p.segment), llvm::kept-name(p.name), as[u32](p.flags))); } {
+      bind { p = object::part-at(o, k); there = code >= 0 and k == 0; } {
+        bind { into = if(there, code, section-of(s, p)); } {
           push!(borrow(sections), into);
-          push!(borrow(bases), to::append(s.h, into, if(kind-of(o, k) == NO-CONTENTS, zero[ref[u8]], object::contents(o, p)), p.size, p.align));
-          push!(borrow(starts), to::mark(s.h, into, bases[k]));
+          push!(borrow(bases), choose {
+            there => at;
+            not(p.zeros) => to::append(s.h, into, object::contents(o, p), p.size, p.align);
+            to::elf?(s.h) => to::append-zeros(s.h, into, p.size, p.align);
+            else => to::append(s.h, into, zero[ref[u8]], p.size, p.align);
+          });
+          push!(borrow(starts), if(there, to::mark-within(s.h, into, bases[k]), to::mark(s.h, into, bases[k])));
+          push!(borrow(places), into); push!(borrow(places), bases[k]);
         };
       };
     };
     for k in range(0, len(o.symbols)) {
       bind { y = element(address(o, symbols), k); } {
-        bind { symbol = if(starts-plainly?(y), calls::routine(s, text::piece(y.name, 1, len(y.name))), to::sym(s.h, llvm::kept-name(y.name), typed[u8](1), typed[u8](8))); } {
+        bind { symbol = choose {
+          k < len(names) and names[min(k, len(names) - 1)] != held::NO-WORD => names[k];
+          where-begun?(s, y) => to::sym(s.h, to::no-name(), typed[u8](0), typed[u8](3));
+          # Its name is this file's, where there may be several of it.
+          code >= 0 and y.part >= 0 and not(y.outside) => to::sym(s.h, llvm::kept-name(y.name), typed[u8](0), typed[u8](8));
+          starts-plainly?(s, y) => calls::routine(s, plain-name(s, y));
+          else => to::sym(s.h, llvm::kept-name(y.name), typed[u8](1), typed[u8](8));
+        }; } {
           push!(borrow(symbols), symbol);
-          if(y.part >= 0,
-             to::define(s.h, symbol, sections[y.part], bases[y.part] + y.at, choose { not(y.outside) => typed[u8](0); y.weak => typed[u8](2); else => typed[u8](1); },
-                        as[u8](if(y.hidden, 2, 0) | if(y.kept, 16, 0))),
-             do { });
+          when(y.part >= 0) {
+             to::define(s.h, symbol, sections[y.part], bases[y.part] + y.at, choose { not(y.outside) or between-conventions?(s, y) => typed[u8](0); y.weak => typed[u8](2); else => typed[u8](1); },
+                        as[u8](if(where-begun?(s, y), 3, 0) | if(code >= 0 and (y.part == 0 or y.at > 0), objects::WITHIN, 0) | if(y.hidden and not(between-conventions?(s, y)), 2, 0) | if(y.kept, 16, 0) | if(y.thread, 4, 0)));
+             to::sized(s.h, symbol, y.size);
+          };
         };
       };
     };
+    for k in range(0, len(o.parts)) {
+      bind { p = object::part-at(o, k); } { when(p.group != 0) { to::group-place(s.h, sections[k], bases[k], symbols[p.group - 1], p.once); }; };
+    };
     for x in o.fixes {
-      to::fix(s.h, sections[x.part], bases[x.part] + x.at, if(x.of-part, starts[x.symbol], symbols[x.symbol]), fix-code(x), x.plus,
-              if(x.of-part, bases[x.symbol] - address-of-part(o, x.symbol), 0));
+      unless(code >= 0 and x.part == 0) { to::fix(s.h, sections[x.part], bases[x.part] + x.at, if(x.of-part, starts[x.symbol], symbols[x.symbol]), fix-code(x), x.plus,
+              if(x.of-part, bases[x.symbol] - address-of-part(o, x.symbol), 0)); };
     };
     free!(borrow(sections)); free!(borrow(bases)); free!(borrow(starts)); free!(borrow(symbols));
   };
 }
+# ELF's are sections of their own: what is in one stays together, as it was written.
+fn section-of(s: ref[held::State], p: ref[object::Part]) -> i64 { choose {
+  to::elf?(s.h) => to::section(s.h, llvm::kept-name(p.segment), llvm::kept-name(p.name), as[u32](p.flags) & typed[u32](0xFFFFFFCF));      # equal ones are not joined
+  p.zeros => asm::SEC-BSS;
+  else => to::section-for(s.h, llvm::kept-name(p.segment), llvm::kept-name(p.name), as[u32](p.flags));
+}; }
 fn address-of-part(o: ref[object::Object], k: i64) -> i64 = let p = object::part-at(o, k) in p.address;
 fn fix-code(x: object::Fix) -> i64 { bind { var y = x; } { fix-kind(borrow(y)); }; }

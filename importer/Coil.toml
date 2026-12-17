@@ -4,10 +4,10 @@ source-roots = ["."]
 [dependencies]
 native-backend = {path = "../.."}
 [readers]
-".ops" = "lang.readers"
-".pass" = "lang.readers"
-".translate" = "lang.readers"
-".layout" = "lang.readers"
+".ops" = "lang.readers/reader"
+".pass" = "lang.readers/reader"
+".translate" = "lang.readers/reader"
+".layout" = "lang.readers/reader"
 [modules]
 "rustc.llvm-ops" = "llvm.ops"
 "rustc.held" = "held.pass"
@@ -26,6 +26,12 @@ native-backend = {path = "../.."}
 "rustc.assembly" = "assembly.pass"
 "rustc.structures" = "structures.pass"
 "rustc.machine" = "machine.pass"
+"rustc.registers" = "registers.pass"
+"rustc.aside" = "aside.pass"
+"rustc.foreign" = "foreign.pass"
+"rustc.beside" = "beside.pass"
+"rustc.variadic" = "variadic.pass"
+"rustc.features" = "features.pass"
 "rustc.embedded" = "embedded.pass"
 "rustc.debug" = "debug.pass"
 "rustc.dwarf" = "dwarf.pass"

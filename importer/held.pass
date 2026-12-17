@@ -17,9 +17,11 @@ use "native.cir" as cir;
 use "native.cir-ops" as cop;
 use "rustc.bridge" as to;
 use "rustc.llvm" as llvm;
+use "rustc.assembler" as text;
 use "rustc.object" as object;
 use "rustc.llvm-ops" as ops;
 use "rustc.rules" as rules;
+use "rustc.aside" as aside;
 use "rustc.constants" as constants;
 
 const K-VOID = 0;
@@ -74,6 +76,8 @@ record Node {
 record Attributes {
   signext: u32 = llvm::attribute("signext");
   sret: u32 = llvm::attribute("sret");
+  byval: u32 = llvm::attribute("byval");
+  align: u32 = llvm::attribute("align");
   noinline: u32 = llvm::attribute("noinline");
   optnone: u32 = llvm::attribute("optnone");
   alwaysinline: u32 = llvm::attribute("alwaysinline");
@@ -92,16 +96,24 @@ record Numbers {
   attributes: Attributes = attributes();
   understood: list[u32];     # what a function may ask for (llvm::UNDERSTOOD)
   intrinsics: list[i64];     # operations by the number of the intrinsic, -1 for others
+  formers: list[Former];     # and by a name that LLVM itself has only for old programs
 }
+record Former { name: String; op: i64; }
 construct Numbers as new-numbers();
 fn numbers() -> ref[Numbers] { if(llvm::shared() != typed[u64](0), as[ref[Numbers]](llvm::shared()), bind { var all = new-numbers(); } {
   for name in llvm::UNDERSTOOD { push!(borrow(all.understood), llvm::attribute(name)); };
   for op in range(0, ops::OPS) {
-    when(len(ops::KNOWN[op]) > 0) {
-      bind { n = as[i64](llvm::intrinsic-number(ops::KNOWN[op])); } {
-        when(n == 0) { panic("LLVM has no intrinsic {}", ops::KNOWN[op]); };
-        while(len(all.intrinsics) <= n) { push!(borrow(all.intrinsics), 0 - 1); };
-        put(borrow(all.intrinsics), n, op);
+    bind { var from = 0; names = ops::KNOWN[op]; } {
+      while(from < len(names)) {
+        bind { to = text::past(names, from, 32); } {
+          bind { name = text::piece(names, from, to); } { bind { n = as[i64](llvm::intrinsic-number(name)); } {
+            if(n == 0, push!(borrow(all.formers), make Former { name = name; op = op; }), do {
+              while(len(all.intrinsics) <= n) { push!(borrow(all.intrinsics), 0 - 1); };
+              put(borrow(all.intrinsics), n, op);
+            });
+          }; };
+          set from = to + 1;
+        };
       };
     };
   };
@@ -111,10 +123,25 @@ record Section { segment: String; name: String; flags: u32; number: i64; }
 record ThreadVariable { descriptor: u32; storage: u32; }
 # Assembly that was assembled: its text and for what machine, and its code with the
 # words that name a symbol.
-record Assembled { source: String; features: String; bytes: list[u8]; fixes: list[CodeFix]; }
+# One of the machine's features: whether the whole program has it, and whether the
+# function at hand says that it does.
+# `bit` is which it is among those that only functions say, or -1.
+record Feature { name: String; always: bool; here: bool; bit: i64 = 0 - 1; }
+construct Feature as feature(name: String, always: bool);
+# A function that LLVM makes for a name of its own (aside.pass), and what declares that.
+record Aside { name: String; body: String; declaration: String; }
+construct Aside as aside(name: String, body: String, declaration: String);
+# A function that was of another convention, what stands for it, and what it was.
+record Turned { of: ref[llvm::LLVMOpaqueValue]; stands: ref[llvm::LLVMOpaqueValue]; how: u32; linkage: i32; seen: i32; }
+# What it has in other sections (beside.pass) is in `whole`, and then bytes from
+# `here` on say where the code is.
+record Assembled { source: String; features: String; bytes: list[u8]; fixes: list[CodeFix]; whole: object::Object = object::object(); here: i64 = 0 - 1; }
 construct Assembled as assembled(source: String, features: String);
 release Assembled as free-code!(c);
-record CodeFix { at: u32; kind: u32; name: String; }
+# By name, or a place in one of those sections.
+record CodeFix { at: u32; kind: u32; name: String; part: i64; place: i64; }
+record Spot { symbol: u32; part: i64; at: i64; }
+record Use { here: u32; code: i64; names: list[u32]; spots: list[Spot]; }
 record Routine { name: String; symbol: u32; }
 record Slot { key: u64; value: u32; gen: u32; }
 record HeldSlot { key: u64; value: Held; gen: u32; }
@@ -146,6 +173,8 @@ record State {
   symbol-gen: u32 = typed[u32](1);
   symbol-count: i64;
   numbers: ref[Numbers] = numbers();
+  in-two: bool;          # debugging information is in a part for the linker and another
+  wide: bool;            # the function in hand has registers of more than 128 bits
   ours-alone: bool;      # a call is made as LLVM would not make it
   folding: bool;         # functions whose code is the same may be one (rustc.same)
   # What is known of the module's functions and variables, by address: which have
@@ -157,13 +186,27 @@ record State {
   # The block being filled, and where a function's unnamed arguments are.
   block: u32;
   variadic: u32 = NO-WORD;
+  unnamed-words: list[u32];     # what came in the registers no named argument took,
+  unnamed-whole: i64;           # and how many of those are integers
+  # Whether others' symbols may take the place of what this defines for them.
+  shared: bool;
   # Whether the module says what it was made from, and of its variables too.
   described: bool;
   variables: bool;
   # The machine whose assembly this may hold, and what the module's own was made.
   cpu: String = "";
   features: String = "";
+  named-features: list[Feature];
+  said-features: String = "";
+  feature-bits: i64;
   embedded: object::Object = object::object();
+  asides: list[Aside];
+  aside: object::Object = object::object();
+  # What goes between conventions (foreign.pass), and whose functions were turned.
+  bridges: ref[llvm::LLVMOpaqueModule] = zero[ref[llvm::LLVMOpaqueModule]];
+  bridge: object::Object = object::object();
+  bridged: i64;
+  turned: list[Turned];
   # The module for LTO to read, to be put in the object, if it has a size.
   bitcode: ref[u8] = as[ref[u8]](typed[u64](0));
   bitcode-size: i64 = 0;
@@ -177,6 +220,7 @@ record State {
   # The runtime's routines that were called, by name.
   routines: list[Routine];
   codes: list[Assembled];
+  uses: list[Use];       # of those with something in other sections, in order
 }
 const NO-WORD = typed[u32](0xFFFFFFFF);
 construct State as state(h: u64, level: i64, module: ref[llvm::LLVMOpaqueModule]);
@@ -235,6 +279,7 @@ fn mask(s: ref[State], t: u32) -> bool = vector(s, t) and width(s, t) == 1;
 fn packed(s: ref[State], t: u32) -> bool =
   let w = width(s, t) in vector(s, t) and (w == 8 or w == 16 or w == 32 or w == 64) and scalar-kind(s, t) != K-OTHER;
 fn held-bits(s: ref[State], t: u32) -> i64 = width(s, t) * lanes(s, t);
+fn lanes-wide(s: ref[State], t: u32) -> i64 = if(vector(s, t), held-bits(s, t), width(s, t));
 
 fn two-to(n: i64) -> i64 = 1 << n;
 fn doubled-from(n: i64, at: i64) -> i64 = if(at >= n, at, doubled-from(n, at * 2));
@@ -437,7 +482,7 @@ fn sign-fill(n: i64) -> u64 = if(n < 0, typed[u64](0xFFFFFFFFFFFFFFFF), typed[u6
 
 # The constant `n` of type `t`, its sign carried up, or one in every lane of it.
 fn number-value(s: ref[State], t: u32, n: i64) -> Held {
-  bind { w = width(s, t); at = as[u32](len(s.words)); lane = repeated(low-bits(as[u64](if(mask(s, t), 0 - (n & 1), n)), lane-bits(s, t)), lane-bits(s, t)); } {
+  bind { w = width(s, t); at = as[u32](len(s.words)); lane = if(vector(s, t), repeated(low-bits(as[u64](if(mask(s, t), 0 - (n & 1), n)), lane-bits(s, t)), lane-bits(s, t)), typed[u64](0)); } {
     for k in range(0, words(s, t)) {
       bind { c = word-type(s, t, k); } {
         push!(borrow(s.words), choose {
@@ -574,16 +619,32 @@ fn apply2(s: ref[State], op: i64, t: u32, a: Held, b: Held, imm: i64) -> Held { 
 
 # Whether a rule may see the node as it is: an operation on lanes is seen when
 # one register holds each vector, all of its lanes side by side.
-fn whole?(s: ref[State], n: ref[Node]) -> bool =
-  not(ops::LANEWISE[n.op]) or (single?(s, n.type) and (all k in range(0, n.count) : single?(s, operand-type(s, n, k))));
+fn whole?(s: ref[State], n: ref[Node]) -> bool = if(ops::PIECEWISE[n.op], not(several?(s, n)), not(ops::LANEWISE[n.op]) or (single?(s, n.type) and (all k in range(0, n.count) : single?(s, operand-type(s, n, k)))));
+# Whether a vector it has anything to do with is in more than one register.
+fn several?(s: ref[State], n: ref[Node]) -> bool = pieces?(s, n.type) or (any k in range(0, n.count) : pieces?(s, operand-type(s, n, k)));
+fn pieces?(s: ref[State], t: u32) -> bool = vector(s, t) and words(s, t) > 1;
 fn single?(s: ref[State], t: u32) -> bool = not(vector(s, t)) or (words(s, t) == 1 and (packed(s, t) or mask(s, t)));
 fn lanes-seen(s: ref[State], n: ref[Node]) -> i64 = if(vector(s, n.type), lanes(s, n.type), lanes(s, operand-type(s, n, 0)));
 fn apart?(s: ref[State], t: u32) -> bool = vector(s, t) and not(packed(s, t)) and not(mask(s, t));
 # The lanes the first of two halves has: as many whole registers as it can.
 fn first-half(s: ref[State], n: ref[Node], all: i64) -> i64 = doubled-from(all, 1) / 2;
 
-fn in-pieces(s: ref[State], n: ref[Node]) -> Held =
-  if(apart?(s, n.type) or (any k in range(0, n.count) : apart?(s, operand-type(s, n, k))) or lanes-seen(s, n) == 1, lane-by-lane(s, n), by-halves(s, n));
+fn in-pieces(s: ref[State], n: ref[Node]) -> Held = if(ops::PIECEWISE[n.op], by-registers(s, n),
+  if(apart?(s, n.type) or (any k in range(0, n.count) : apart?(s, operand-type(s, n, k))) or lanes-seen(s, n) == 1, lane-by-lane(s, n), by-halves(s, n)));
+
+# Half of the result, of half of each operand that is in several registers; one that
+# is in a single one is for both.
+fn by-registers(s: ref[State], n: ref[Node]) -> Held {
+  bind { low = piece-node(s, n, 0); high = piece-node(s, n, 1); } { if(none?(low), none(), joined(s, n.type, low, high)); };
+}
+fn piece-node(s: ref[State], n: ref[Node], which: i64) -> Held {
+  bind { var m = make-node(s, n.op, if(vector(s, n.type), with-lanes(s, n.type, lanes(s, n.type) / 2), n.type), n.count,
+                           piece-operand(s, n, 0, which), piece-operand(s, n, 1, which), piece-operand(s, n, 2, which), piece-operand(s, n, 3, which), n.imm, n.imm2); } {
+    rules::translate(s, borrow(m));
+  };
+}
+fn piece-operand(s: ref[State], n: ref[Node], k: i64, which: i64) -> Held =
+  if(k >= n.count, none(), let x = operand(s, n, k) in if(pieces?(s, x.type), lanes-from(s, x, which * (lanes(s, x.type) / 2), lanes(s, x.type) / 2), x));
 
 fn by-halves(s: ref[State], n: ref[Node]) -> Held {
   bind { all = lanes-seen(s, n); half = first-half(s, n, all); low = half-node(s, n, 0, half); high = half-node(s, n, half, all - half); } {
@@ -673,8 +734,8 @@ fn packed-lanes(s: ref[State], t: u32, from: mut[list[Held]]) -> Held {
 fn fault!(s: ref[State], why: String, v: ref[llvm::LLVMOpaqueValue]) -> void { push!(borrow(s.faults), llvm::described(why, v)); }
 fn unhandled(s: ref[State], n: ref[Node]) -> Held {
   if(ops::LANEWISE[n.op] and (vector(s, n.type) or (n.count > 0 and vector(s, operand-type(s, n, 0)))),
-     lane-by-lane(s, n),
-     do { fault!(s, ops::name(n.op), n.inst); if(words(s, n.type) == 0, none(), number-value(s, n.type, 0)); });
+     lane-by-lane(s, n), if(aside::may?(s, n.inst), aside::called(s, n.inst),
+     do { fault!(s, ops::name(n.op), n.inst); if(words(s, n.type) == 0, none(), number-value(s, n.type, 0)); }));
 }
 
 # Give back all that reading a module took; the unit it made is given back by itself.
@@ -683,7 +744,11 @@ fn release!(s: mut[State]) -> void {
   free!(borrow(s.words)); free!(borrow(s.value-slots)); free!(borrow(s.block-slots)); free!(borrow(s.symbol-slots));
   free!(borrow(s.fact-slots));
   free!(borrow(s.sections)); free!(borrow(s.thread-variables)); free!(borrow(s.routines));
-  for k in range(0, len(s.codes)) { free-code!(element(address(s, codes), k)); };
+  for k in range(0, len(s.codes)) { bind { c = element(address(s, codes), k); } { object::release!(address(c, whole)); free-code!(c); }; };
+  for k in range(0, len(s.uses)) { bind { u = element(address(s, uses), k); } { free!(address(u, names)); free!(address(u, spots)); }; };
+  free!(borrow(s.uses));
   free!(borrow(s.codes));
-  object::release!(borrow(s.embedded));
+  for k in range(0, len(s.asides)) { bind { x = element(address(s, asides), k); } { text::forget(x.name); text::forget(x.body); text::forget(x.declaration); }; };
+  free!(borrow(s.asides)); free!(borrow(s.named-features)); free!(borrow(s.unnamed-words));
+  object::release!(borrow(s.embedded)); object::release!(borrow(s.aside)); object::release!(borrow(s.bridge)); free!(borrow(s.turned));
 }

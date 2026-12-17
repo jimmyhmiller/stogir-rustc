@@ -1,7 +1,8 @@
-# Stogir for rustc on Apple silicon
+# Stogir for rustc
 
 This experimental backend lets Cargo build Rust packages with Stogir on
-`aarch64-apple-darwin`. Both Cargo's default dev profile with debug symbols
+Apple silicon (`aarch64-apple-darwin`) and on Linux (`x86_64-unknown-linux-gnu`
+and `aarch64-unknown-linux-gnu`). Both Cargo's default dev profile with debug symbols
 and the release profile can run without LLVM optimization or object
 generation for the Rust crates Cargo builds, including host tools.
 
@@ -12,27 +13,42 @@ generation for the Rust crates Cargo builds, including host tools.
 ## Build and run
 
 Run these commands from the repository root. The build uses Coil, rustup,
-Python 3.11 or newer, patch, the macOS Command Line Tools and LLVM 23.1.4
-headers and tools. Use Coil 0.2.1 and its standard library at
-`f3fc6ce614c7`. Later revisions of 0.2.1 changed the reader and loop
-syntax. Set `COIL` to the absolute path of that compiler if you have
-several builds. A compiler in a changing checkout can pick up newer
-macros even when the executable stays the same. Check both
-`"$COIL" -V` and `"$COIL" --print-stdlib-path`. Use a matching
-installation outside this repository so Coil's namespace search sees
-only one copy of the backend.
-Set `LLVM_PREFIX` if LLVM lives outside
-`/opt/homebrew/opt/llvm`. The scripts select the Command Line Tools SDK
-when installed. The tested SDK was macOS 26.5.
+Python 3.11 or newer, patch, clang, and on a Mac the Command Line Tools,
+whose SDK the scripts select when installed. [coil](coil) names the
+commit of Coil this is written for, with its standard library: an older one
+does not read it. Set `COIL` to the absolute path of that compiler if you
+have several builds. A compiler in a changing checkout can pick up newer
+macros even when the executable stays the same. Check both `"$COIL" -V` and
+`"$COIL" --print-stdlib-path`. Use a matching installation outside this
+repository so Coil's namespace search sees only one copy of the backend.
+What Coil compiles can be made on another machine than it is for, by
+`./rustc/build.sh backend aarch64-unknown-linux-gnu` say, and `libstogir_backend.a`
+copied to `out/rustc` there, where `./rustc/build.sh rustc` does the rest.
+
+[nightly](nightly) names the one rustc this is for. The headers and tools of the LLVM
+that rustc is linked with come from Rust's own builds: the first build has
+[llvm.sh](tools/llvm.sh) put them in `out/llvm`. Set `LLVM_PREFIX` to use another copy of that version.
 
 ```sh
-rustup toolchain install nightly-2026-08-20 --component rustc-dev --component rust-src
+rustup toolchain install "$(cat rustc/nightly)" --component rustc-dev --component rust-src --component llvm-tools
+./rustc/build.sh toolchain
+rustup toolchain link stogir "$PWD/out/rustc/toolchain"
+cargo +stogir build --release
+```
+
+That is a whole toolchain: the nightly's Cargo, rustc, Clippy, rustdoc and rustfmt, with
+Stogir as the backend of every compilation and `std` compiled by it. `rustc +stogir -vV`
+says which Stogir it has, and `-Zcodegen-backend=llvm` still asks for LLVM. What is the
+same as the nightly's shares its room on disk.
+
+`./rustc/build.sh` alone builds the backend for the nightly as it is installed, and the
+launcher `cargo-stogir` runs Cargo with that.
+
+```sh
 ./rustc/build.sh
 SG_ONLY=1 ./rustc/cargo-stogir run --locked --manifest-path rustc/examples/brotli/Cargo.toml
 SG_ONLY=1 ./rustc/cargo-stogir run --release --locked --manifest-path rustc/examples/brotli/Cargo.toml
-SG_ONLY=1 SG_HOST=1 ./rustc/cargo-stogir run --locked --manifest-path rustc/examples/tokio/Cargo.toml
 SG_ONLY=1 SG_HOST=1 ./rustc/cargo-stogir run --release --locked --manifest-path rustc/examples/tokio/Cargo.toml
-SG_ONLY=1 ./rustc/cargo-stogir test --locked --manifest-path rustc/examples/rustc-unwind/Cargo.toml
 SG_ONLY=1 ./rustc/cargo-stogir test --release --locked --manifest-path rustc/examples/rustc-unwind/Cargo.toml
 ```
 
@@ -52,18 +68,27 @@ You can also select the [codegen backend](https://doc.rust-lang.org/unstable-boo
 for a single compiler invocation.
 
 ```sh
-SG_ONLY=1 rustc +nightly-2026-08-20 -O \
+SG_ONLY=1 rustc "+$(cat rustc/nightly)" -O \
     -Zcodegen-backend="$PWD/out/rustc/night/libstogir.dylib" \
     rustc/examples/demo.rs -o out/demo
 ./out/demo
 ```
 
-The build patches a copy of the pinned `rustc_codegen_llvm` source and
-builds a loadable backend in `out/rustc`. It checks hashes of the patched
-sources. Both the importer and the Rust compiler wrappers link to the
+The build patches a copy of the nightly's `rustc_codegen_llvm` source and
+builds a loadable backend in `out/rustc`. It stops if [the patch](night/rustc.patch)
+does not fit that source exactly. Both the importer and the Rust compiler wrappers link to the
 nightly's own LLVM. The private compiler ABI is specific to this nightly.
 The installed compiler, global Cargo settings and application sources stay
 unchanged. Run `./rustc/build.sh` again after changing the backend.
+
+[follow.py](tools/follow.py) moves to another nightly, the newest if none is named: it
+installs it, builds, runs the tests, and changes [nightly](nightly) only if they all pass.
+[CI](../.github/workflows/rustc.yml) builds and tests on all three machines, and tries the
+newest nightly each week.
+
+A build compiles code for the machine it is of: AArch64 or x86-64. The one on a
+Mac also compiles for AArch64 Linux, given a linker for that. Code for any other
+target is left to LLVM, which is said, or an error with `SG_ONLY=1`.
 
 ## What gets compiled
 
@@ -113,9 +138,14 @@ binds LLVM's C interface.
 * The [DWARF writer](../adapter/rustc/debug.pass) uses Rust's source metadata
   and Stogir's instruction offsets, frame layout and variable locations. It
   emits source lines, types, lexical and inlined scopes, globals and locals.
-  Above level 1 it does not say yet where variables are.
+  It says where variables are at every level, in DWARF 2 to 5, whole or split
+  from the object (`-C split-debuginfo`), as rustc is asked.
 * Inline assembly, naked functions and `global_asm!` are assembled by LLVM's
   assembler, which rustc has with it, and placed as Stogir's own code is.
+* The object is written from a description of the file format:
+  [macho.layout](../adapter/rustc/macho.layout) or [elf.layout](../adapter/rustc/elf.layout).
+* Of the machine Stogir uses what `-C target-cpu` and `-C target-feature` say it
+  has, and functions with features of their own use those.
 
 The [adapter](../adapter/rustc/) emits compact unwind entries for frameless
 functions, DWARF frame records for stack frames, and exception tables for
@@ -126,15 +156,16 @@ The Mach-O writer uses the [Darwin linker-private prefix](https://github.com/llv
 for LLVM private definitions. This lets the linker discard their names
 while keeping the data they reference.
 
-Naturally aligned atomic operations on 1, 2, 4 and 8 bytes use Arm64
-acquire/release instructions. Compare-and-exchange returns both the
-previous value and a success flag. The adapter also emits Darwin
+On AArch64 atomic operations on 1, 2, 4 and 8 bytes use acquire/release
+instructions, and where the target may lack those that update memory (as Linux's
+does, unless told of a newer machine) an exclusive load and store in a loop. LLVM
+calls a routine there that asks the machine which it has. The adapter also emits Darwin
 thread-local initialization data and descriptors. It calls the descriptor's
 resolver on each thread-local address request. Regular custom data
 sections, linker retention and section boundary symbols support the
 distributed registration tables used by Turbopack.
 
-The launcher configures the Apple silicon target. Set `SG_HOST=1` to also
+The launcher configures the target of the machine it runs on. Set `SG_HOST=1` to also
 route build scripts, procedural macros and their Rust dependencies through
 the selected backend. This uses Cargo's separate host flag configuration.
 Prebuilt libraries such as `std` stay as supplied by rustup. Native C and
@@ -146,7 +177,9 @@ For `-C instrument-coverage`, `-C passes` and the address, thread and realtime
 sanitizers LLVM's passes add their counters and checks to the IR of each crate,
 and Stogir compiles that. Profile-guided builds, sanitizers that are part of
 LLVM's code generation (CFI, KCFI, SafeStack, ShadowCallStack, MemTag) and
-LLVM's plugins require LLVM for the session, which is said. `-C llvm-args` has no
+LLVM's plugins require LLVM for the session, which is said; so do
+`-C code-model=medium` and `large`, and `-Z stack-protector`, `patchable-function-entry`,
+`instrument-mcount`, `instrument-xray`, `emit-stack-sizes`, `cf-protection` and `llvm-tpde`. `-C llvm-args` has no
 effect on Stogir's code, which is said too. `-C linker-plugin-lto` is accepted
 for an rlib, which then holds bitcode and takes part in Stogir's LTO; a linker
 that runs LTO itself needs LLVM.
@@ -185,13 +218,15 @@ checks every byte of the decoded records. The regex application runs
 lengths. It also verifies rejection of invalid patterns.
 
 ```sh
-cargo +nightly-2026-08-20 fetch --locked --manifest-path rustc/bench/survey/Cargo.toml
+cargo "+$(cat rustc/nightly)" fetch --locked --manifest-path rustc/bench/survey/Cargo.toml
 ./rustc/bench/profile.py rustc/bench/survey/Cargo.toml --sort share --out out/survey.json
 ./rustc/bench/profile.py rustc/examples/brotli/Cargo.toml --out out/profile.json
 ./rustc/bench/profile.py rustc/examples/brotli/Cargo.toml --level 2 --sort share --out out/profile-O2.json
 ```
 
 ## Tests and benchmarks
+
+`python3 rustc/tools/gates.py` runs the tests every build has to pass.
 
 The Python checks and timed builds run locked and offline. Fetch the
 examples once if needed. The differential test also needs the `brotli`
@@ -200,7 +235,7 @@ local test records by [generate.py](examples/brotli/generate.py).
 
 ```sh
 for app in cargo-demo rustc-unwind brotli corpus regex tokio; do
-    cargo +nightly-2026-08-20 fetch --locked --manifest-path "rustc/examples/$app/Cargo.toml"
+    cargo "+$(cat rustc/nightly)" fetch --locked --manifest-path "rustc/examples/$app/Cargo.toml"
 done
 python3 rustc/test/rustc.py --strict --out out/rustc-tests.json
 python3 rustc/test/debug.py
@@ -209,6 +244,8 @@ python3 rustc/test/launcher.py
 python3 rustc/test/simd.py --no-half
 python3 rustc/test/abi.py
 python3 rustc/test/ranges.py
+python3 rustc/test/entries.py
+python3 rustc/test/toolchain.py
 python3 rustc/test/ecosystem.py --strict
 python3 rustc/test/ecosystem.py --strict --profile release --lto fat
 python3 rustc/test/ui.py /path/to/rust/tests/ui
@@ -248,11 +285,15 @@ register at once, and throwing through it. [simd.py](test/simd.py) calls every N
 `std::arch` and the operations of `std::simd` on random operands, and
 [abi.py](test/abi.py) calls C functions both ways between stock code and
 Stogir's with random lists of arguments; each compares all six levels
-with stock. [ui.py](test/ui.py) runs rustc's own tests that run a program, from
+with stock. Where the suites name a machine's instructions or an object format's words,
+they have those of all three targets, and `SG_TARGET=aarch64-unknown-linux-gnu` runs them
+for that one with a `rustc` found first that links for it and an emulator. [ui.py](test/ui.py) runs rustc's own tests that run a program, from
 a checkout of its sources at the nightly's commit, [covered.py](test/covered.py) its
 tests of coverage, [debuginfo.py](test/debuginfo.py) those of what LLDB shows, and
 [ecosystem.py](test/ecosystem.py) the tests of published crates, if asked with a sanitizer
-or LTO. [listing.py](test/listing.py) assembles what `--emit=asm` gives and compares it with
+or LTO. [entries.py](test/entries.py) compares all that debugging
+information says of types, variables and functions with stock's, attribute by attribute.
+[toolchain.py](test/toolchain.py) uses the linked toolchain as anyone would. [listing.py](test/listing.py) assembles what `--emit=asm` gives and compares it with
 the object. The suite verifies the DWARF at all six levels and runs
 the full-featured Tokio example with strict host and target coverage.
 

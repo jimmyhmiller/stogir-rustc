@@ -1,4 +1,4 @@
-"""Verify DWARF sections, linked dSYMs and live variables in native Rust frames."""
+"""Verify DWARF sections, also linked, and live variables in native Rust frames, in LLDB on a Mac and elsewhere in GDB."""
 
 import os
 import re
@@ -11,7 +11,7 @@ import host
 root = Path(__file__).resolve().parents[1]
 build = Path(os.environ.get("SG_OUT", root.parent / "out/rustc"))
 env = {k: v for k, v in os.environ.items() if not k.startswith(("SG_", "DECLARATIVE_"))}
-env["PATH"] = env.get("LLVM_PREFIX", "/opt/homebrew/opt/llvm") + "/bin:" + env["PATH"]
+env["PATH"] = str(host.LLVM / "bin") + ":" + env["PATH"]
 env = host.settings(env)
 env["SG_ONLY"] = "1"
 source = root / "test/locals.rs"
@@ -39,14 +39,14 @@ def check(folder, level, *how):
     env.update(SG_LOG=str(log), SG_PHASES=str(phases))
     run(
         "rustc",
-        "+nightly-2026-08-20",
+        host.CHANNEL,
         "-Zcodegen-backend=" + str(host.plugin(build)),
         f"-Copt-level={level}",
         "-Ccodegen-units=1",
         *(how or ["-Cembed-bitcode=no"]),
         "-Csave-temps",
         "-g",
-        "-Csplit-debuginfo=unpacked",
+        *(["-Csplit-debuginfo=unpacked"] if host.MAC else []),
         "--edition=2021",
         source,
         "--out-dir",
@@ -63,11 +63,14 @@ def check(folder, level, *how):
         raise SystemExit(f"Unexpected debug pipeline {names}")
     if not objects or any(not l.startswith("stogir\t") for l in log.read_text().splitlines()):
         raise SystemExit("Missing native objects")
-    run("llvm-dwarfdump", "--verify", *objects)
-    dsym = folder / "check.dSYM"
-    run("dsymutil", binary, "-o", dsym)
-    run("llvm-dwarfdump", "--verify", dsym)
+    run("llvm-dwarfdump", "--verify", *objects, *folder.glob("*.rcgu.dwo"))
+    if host.MAC:
+        dsym = folder / "check.dSYM"
+        run("dsymutil", binary, "-o", dsym)
+        run("llvm-dwarfdump", "--verify", dsym)
     session = run(
+        "gdb", "-batch", "-nx", "-iex", "set auto-load python-scripts off", "-ex", f"break locals.rs:{line}", "-ex", "run", "-ex", "info locals", "-ex", "info args", "-ex", "bt 3", "-ex", "continue", binary,
+    ) if not host.MAC else run(
         "lldb",
         "-b",
         "-o",
@@ -92,11 +95,17 @@ def check(folder, level, *how):
         rf"frame #{inside}:.*measure.*locals.rs:{line}:",
         rf"frame #{inside + 1}:.*main.*locals.rs:",
         r"exited with status = 0",
+    ] if host.MAC else [
+        *([r"input = 29\b", r"Position \{x: 11, y: 31\}", r"total = 42\b"] if level < 1 else []),
+        # GDB stops at no line that is only a call put in place of itself, but at the next.
+        rf"(?m)^#0 .*measure.*locals.rs:({line if level < 1 else f'{line}|{line + 1}'})$",
+        r"(?m)^#1 .*main.*locals.rs:",
+        r"exited normally",
     ]
     if any(not re.search(pattern, session) for pattern in expected):
         raise SystemExit("Invalid Rust frame or values\n" + session)
-    print(" ".join([f"-O{level}", "-g", *how]) + ": verified object and linked DWARF, LLDB source line, "
-          + ("values and caller" if level < 2 else "and caller"))
+    print(" ".join([f"-O{level}", "-g", *how]) + ": verified object and linked DWARF, source line, "
+          + ("values and caller" if level < (2 if host.MAC else 1) else "and caller"))
 
 
 for opt, *lto in ((0,), (1,), (2,), (3,), (3, "-Clto=fat"), (3, "-Clto=thin")):
@@ -104,19 +113,31 @@ for opt, *lto in ((0,), (1,), (2,), (3,), (3, "-Clto=fat"), (3, "-Clto=thin")):
         check(Path(tmp), opt, *lto)
 
 
+# Every version of the format, and, where a unit may be in two parts, in both ways of
+# keeping the other.
+for version in (2, 3, 4, 5):
+    for parts in ([] if host.MAC else ["unpacked", "packed"]) + ([] if version == 4 else ["off" if not host.MAC else "unpacked"]):
+        if version == 5 and parts == "packed":
+            continue  # GDB 15 ends by a signal, of what LLVM makes too
+        for opt in (0, 2):
+            with tempfile.TemporaryDirectory(prefix="rustc-debug-", dir=build) as tmp:
+                check(Path(tmp), opt, f"-Cdwarf-version={version}", f"-Csplit-debuginfo={parts}")
+
+
 def shown(folder, name, *how):
-    """What LLDB shows of each variable of variables.rs, at every line it stops on."""
+    """What the debugger shows of each variable of variables.rs, at every line it stops on."""
     binary, out = folder / name, folder / f"{name}.tsv"
     program = root / "test/variables.rs"
-    run("rustc", "+nightly-2026-08-20", "-g", "-Csplit-debuginfo=packed", "--edition=2021", *how, program, "-o", binary)
+    run("rustc", host.CHANNEL, "-g", *(["-Csplit-debuginfo=packed"] if host.MAC else []), "--edition=2021", *how, program, "-o", binary)
     env.update(VARIABLES_OF=str(binary), VARIABLES_IN=str(program), VARIABLES_TO=str(out))
     subprocess.run(
-        ["lldb", "-b", "-o", f"command script import {root / 'test/variables.py'}"],
+        ["lldb", "-b", "-o", f"command script import {root / 'test/variables.py'}"] if host.MAC
+        else ["gdb", "-batch", "-nx", "-iex", "set auto-load python-scripts off", "-x", root / "test/variables_gdb.py", binary],
         env=env, check=True, capture_output=True, text=True,
     )
     (stops, asked, absent, status), *rows = (line.split("\t") for line in out.read_text().splitlines())
-    if status != "0" or int(stops) < 100:
-        raise SystemExit(f"LLDB did not go through {name}: {stops} stops, exit {status}")
+    if status != "0" or int(stops) < (100 if host.MAC else 80):  # GDB stops at fewer lines
+        raise SystemExit(f"The debugger did not go through {name}: {stops} stops, exit {status}")
     values = {}
     for _, line, path, raw, _ in rows:
         # A part that is nowhere is shown as 0, and all of an enum's variants are shown.

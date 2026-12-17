@@ -59,6 +59,10 @@ rule copysign(x, y) when real   => or(and(x as bits-of(x), sub(sign-of(x), 1)), 
 rule sqrt(x) when native-real(out) => FSQRT(x)
 # To even, up, down, toward zero, away from zero; the mode is never changed, so
 # what asks for the current one has the first.
+rule [o S in roundeven "roundevenf", rint "rintf", nearbyint "nearbyintf", ceil "ceilf", floor "floorf", ftrunc "truncf", round "roundf"] :
+  o(x) when single(out) and lacks("sse4.1") => routine1(S, out, x)
+rule [o D in roundeven "roundeven", rint "rint", nearbyint "nearbyint", ceil "ceil", floor "floor", ftrunc "trunc", round "round"] :
+  o(x) when double(out) and lacks("sse4.1") => routine1(D, out, x)
 rule [o M in roundeven 0, rint 0, nearbyint 0, ceil 1, floor 2, ftrunc 3, round 4] : o(x) when native-real(out) => FRINT(x, M)
 rule [o in sqrt, roundeven, rint, nearbyint, ceil, floor, ftrunc, round, sin, cos, tan, exp, exp2, log, log2, log10] : o(x) when half(out) => down(o(up(x)), out)
 rule [o N in sqrt "sqrtf128", roundeven "roundevenf128", rint "rintf128", nearbyint "rintf128", ceil "ceilf128", floor "floorf128", ftrunc "truncf128", round "roundf128",
@@ -67,6 +71,9 @@ rule [o S D in sin "sinf" "sin", cos "cosf" "cos", tan "tanf" "tan", exp "expf" 
       log "logf" "log", log2 "log2f" "log2", log10 "log10f" "log10"] : o(x) when single(out) => routine1(S, out, x)
 rule [o S D in sin "sinf" "sin", cos "cosf" "cos", tan "tanf" "tan", exp "expf" "exp", exp2 "exp2f" "exp2",
       log "logf" "log", log2 "log2f" "log2", log10 "log10f" "log10"] : o(x) when double(out) => routine1(D, out, x)
+rule fmuladd(x, y, z) when native-real(out) and lacks("fma") => fadd(fmul(x, y), z)
+rule fma(x, y, z) when single(out) and lacks("fma")          => routine3("fmaf", out, x, y, z)
+rule fma(x, y, z) when double(out) and lacks("fma")          => routine3("fma", out, x, y, z)
 rule [o in fma, fmuladd] : o(x, y, z) when native-real(out) => FMA(x, y, z)
 rule [o in fma, fmuladd] : o(x, y, z) when quad(out)        => routine3("fmaf128", out, x, y, z)
 # A product of halves is exact as a double, and so is its sum with a third but for

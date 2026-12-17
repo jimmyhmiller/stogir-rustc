@@ -1,6 +1,11 @@
-# Debugging information, DWARF 4: a unit's tree of entries, the program that makes
-# its table of lines, and lists of where code and variables are. What an entry says
-# is written with `entry` (lang/entries.coil), of which this is the kind of tree.
+# Debugging information, DWARF 2 to 5: a unit's tree of entries, the program that
+# makes its table of lines, and lists of where code and variables are. What an entry
+# says is written with `entry` (lang/entries.coil), of which this is the kind of tree:
+# there it is as DWARF 4 has it, and how the version asked for says that is told here.
+#
+# A unit may be in two parts. In the object is a stub with what the linker has to see:
+# addresses, lines and where code is. The rest is in a file of its own (`.dwo`) that no
+# linker reads: what is in it names addresses and texts by their numbers.
 
 library
 
@@ -12,9 +17,17 @@ const NONE = typed[u32](0xFFFFFFFF);
 
 # ---------------------------------------------------------------- what is written
 
-# Where the linker puts an address: of what `symbol` names, or of code, by its
-# place in the section of code.
-record Reloc { at: i64; symbol: u32; code: bool; }
+# Where the linker puts an address: of what `symbol` names, of code, by its place in
+# the section of code, or of what is at a place in section `into` of these.
+record Reloc { at: i64; symbol: u32; code: bool; into: i64; }
+const INFO = 0;
+const ABBREVIATIONS = 1;
+const STRINGS = 2;
+const LINES = 3;
+const RANGES = 4;
+const LOCATIONS = 5;
+const ADDRESSES = 6;
+const STRETCHES = 7;
 record Section { bytes: Buf = invoke Buf.new() drop buf::buf-free!; relocs: list[Reloc]; }
 construct Section as section();
 release Section as free-section!(s);
@@ -34,13 +47,19 @@ fn empty!(s: ref[Section]) -> void { buf::buf-clear!(into(s)); clear!(borrow(s.r
 fn copied!(s: ref[Section], from: ref[Section], at: i64, n: i64) -> void { when(n > 0) { buf::emit-bytes!(into(s), offset(from.bytes.data, at), n); }; }
 fn patch4!(s: ref[Section], at: i64, n: i64) -> void { buf::patch32!(into(s), at, as[u32](n)); }
 fn code-address!(s: ref[Section], symbol: u32, at: i64) -> void {
-  push!(borrow(s.relocs), make Reloc { at = size(s); symbol = symbol; code = true; });
+  push!(borrow(s.relocs), make Reloc { at = size(s); symbol = symbol; code = true; into = 0 - 1; });
   put8!(s, at);
 }
-fn end-list!(s: ref[Section]) -> void { put8!(s, 0); put8!(s, 0); }
-# A pair that says where the places after it in a list count from: sections of code
-# move apart when they are linked.
-fn count-from!(s: ref[Section], symbol: u32, at: i64) -> void { put8!(s, 0 - 1); code-address!(s, symbol, at); }
+# A place in another section, which is joined to other files' of its name.
+fn place-in!(s: ref[Section], part: i64, at: i64) -> void {
+  push!(borrow(s.relocs), make Reloc { at = size(s); symbol = NONE; code = false; into = part; });
+  put4!(s, at);
+}
+# All of another, with the addresses in it.
+fn joined!(s: ref[Section], from: ref[Section]) -> void {
+  for r in from.relocs { push!(borrow(s.relocs), make Reloc { at = r.at + size(s); symbol = r.symbol; code = r.code; into = r.into; }); };
+  copied!(s, from, 0, size(from));
+}
 
 # ---------------------------------------------------------------- texts, each once
 
@@ -93,6 +112,20 @@ fn settled!(t: ref[Texts], at: i64) -> i64 {
 fn text-number!(t: ref[Texts], x: String) -> i64 { bind { at = size(address(t, all)); } { named!(address(t, all), x); settled!(t, at); }; }
 fn text-at(t: ref[Texts], k: i64) -> i64 { t.rows[k].at; }
 
+# ---------------------------------------------------------------- lists
+
+# Of where code is, or where variables are: each begins at one of `starts`, and the
+# places in it count from `at` in the code of `symbol`.
+record Lists {
+  of: i64 = of;
+  all: Section = section() drop free-section!;
+  starts: list[i64];
+  symbol: u32 = NONE;
+  at: i64;
+}
+construct Lists as lists(of: i64);
+release Lists as free-lists!(l);
+
 # ---------------------------------------------------------------- entries
 
 # What an entry says is in a chain, and so are the entries under it, as they came.
@@ -113,6 +146,7 @@ record Entry {
   under: u32 = NONE;
   last-under: u32 = NONE;
   next: u32 = NONE;
+  left-out: bool;        # and not written, with what is under it
 }
 construct Entry as new-entry(tag: i64);
 record Reference { at: i64; entry: u32; }
@@ -125,7 +159,23 @@ record Tree {
   info: Section = section() drop free-section!;
   abbreviations: Section = section() drop free-section!;
   references: list[Reference];
+  version: i64 = 4;
+  part: i64 = WHOLE;
+  addresses: Texts = texts() drop free-texts!;    # each a symbol, how far on, and if that is code
+  ranges: Lists = lists(RANGES) drop free-lists!;
+  locations: Lists = lists(LOCATIONS) drop free-lists!;
+  id: u64;                                        # the same in both parts of a unit
+  id-at: i64;
 }
+# What part of a unit it is, by the numbers DWARF 5 has for that.
+const WHOLE = 1;
+const STUB = 4;
+const APART = 5;
+fn apart?(t: ref[Tree]) -> bool = t.part == APART;
+fn lists?(t: ref[Tree]) -> bool = t.version >= 5;
+# Whether it says an address by its number in a table of them. A whole unit of version 5
+# need not, but Apple's dsymutil finds no list of places in one that does not.
+fn numbered?(t: ref[Tree]) -> bool = apart?(t) or (t.version >= 5 and t.part == WHOLE);
 construct Tree as tree();
 release Tree as free-tree!(t);
 
@@ -160,10 +210,15 @@ fn place!(t: ref[Tree], e: u32, name: i64, n: i64) -> void { says!(t, e, said(na
 fn flag!(t: ref[Tree], e: u32, name: i64) -> void { says!(t, e, said(name, FORM-flag-present, 0)); }
 fn refers!(t: ref[Tree], e: u32, name: i64, entry: u32) -> void { unless(entry == NONE) { says!(t, e, said(name, FORM-ref4, as[i64](entry))); }; }
 fn text!(t: ref[Tree], e: u32, name: i64, x: String) -> void {
-  when(len(x) > 0) { says!(t, e, said(name, FORM-strp, text-at(address(t, strings), text-number!(address(t, strings), x)))); };
+  when(len(x) > 0) { says!(t, e, said(name, FORM-strp, text-number!(address(t, strings), x))); };
 }
 fn code!(t: ref[Tree], e: u32, name: i64, symbol: u32, at-code: i64) -> void {
   bind { var x = said(name, FORM-addr, at-code); } { set x.symbol = symbol; says!(t, e, x); };
+}
+# Code from one place to another, which a list may say too, by its number.
+fn covers!(t: ref[Tree], e: u32, symbol: u32, from: i64, to: i64) -> void {
+  code!(t, e, AT-low-pc, symbol, from);
+  if(t.version < 4, code!(t, e, AT-high-pc, symbol, to), word!(t, e, AT-high-pc, to - from));
 }
 # Bytes, and how to find something: with the address of `symbol` in it after its
 # first, unless there is none.
@@ -185,7 +240,7 @@ fn shape(t: ref[Tree], e: u32) -> i64 {
       unsigned!(all, bits(at(t, e).tag));
       byte!(all, if(at(t, e).under == NONE, 0, 1));
       while(k != NONE) {
-        bind { x = element(address(t, all-said), as[i64](k)); } { unsigned!(all, bits(x.name)); unsigned!(all, bits(x.form)); set k = x.next; };
+        bind { x = element(address(t, all-said), as[i64](k)); } { unsigned!(all, bits(name-here(t, x))); unsigned!(all, bits(form-here(t, x))); set k = x.next; };
       };
       bind { size-of = size(all) - from; number = settled!(address(t, shapes), from); } {
         when(number == known) {
@@ -198,8 +253,10 @@ fn shape(t: ref[Tree], e: u32) -> i64 {
     };
   };
 }
+fn leave-out!(t: ref[Tree], e: u32) -> void { set at(t, e).left-out = true; }
+fn bare?(t: ref[Tree], e: u32) -> bool = at(t, e).under == NONE;
 fn write!(t: ref[Tree], e: u32) -> void {
-  bind { info = address(t, info); } {
+  unless(at(t, e).left-out) { bind { info = address(t, info); } {
     set at(t, e).at = size(info);
     unsigned!(info, bits(shape(t, e)));
     bind { var k = at(t, e).said; } {
@@ -209,19 +266,75 @@ fn write!(t: ref[Tree], e: u32) -> void {
       bind { var c = at(t, e).under; } { while(c != NONE) { write!(t, c); set c = at(t, c).next; }; };
       byte!(info, 0);
     };
+  }; };
+}
+# What an attribute and a form are called in the version this is.
+fn name-here(t: ref[Tree], x: Said) -> i64 = if(t.version < 4 and x.name == AT-linkage-name, AT-MIPS-linkage-name, x.name);
+fn form-here(t: ref[Tree], x: Said) -> i64 = choose {
+  t.version < 4 and x.form == FORM-flag-present => FORM-flag;
+  t.version < 4 and x.form == FORM-exprloc => FORM-block;
+  t.version < 4 and x.form == FORM-sec-offset => FORM-data4;
+  t.version < 3 and x.name == AT-data-member-location => FORM-block;
+  x.form == FORM-addr and numbered?(t) => if(t.version < 5, FORM-GNU-addr-index, FORM-addrx);
+  not(apart?(t)) => x.form;
+  x.form == FORM-strp => if(t.version < 5, FORM-GNU-str-index, FORM-strx);
+  x.form == FORM-sec-offset and t.version >= 5 => if(x.name == AT-ranges, FORM-rnglistx, FORM-loclistx);
+  else => x.form;
+};
+# The number of an address: of the place `at` in code that `symbol` is in, or of what
+# that names.
+fn address-number!(t: ref[Tree], symbol: u32, at: i64, code: bool) -> i64 {
+  bind { all = address(address(t, addresses), all); } { bind { from = size(all); } {
+    put4!(all, as[i64](symbol)); put8!(all, at); byte!(all, if(code, 1, 0));
+    settled!(address(t, addresses), from);
+  }; };
+}
+# Where a list is, or which it is.
+fn write-list-place!(t: ref[Tree], info: ref[Section], l: ref[Lists], k: i64) -> void { choose {
+  apart?(t) and lists?(t) => unsigned!(info, bits(k));
+  apart?(t) => put4!(info, l.starts[k]);
+  else => place-in!(info, l.of, l.starts[k] + if(lists?(t), LIST-HEADER, 0));
+}; }
+fn write-place!(t: ref[Tree], info: ref[Section], x: Said) -> void { choose {
+  x.name == AT-stmt-list => place-in!(info, LINES, x.value);
+  x.name == AT-ranges => write-list-place!(t, info, address(t, ranges), x.value);
+  x.name == AT-location => write-list-place!(t, info, address(t, locations), x.value);
+  x.name == AT-addr-base or x.name == AT-GNU-addr-base => place-in!(info, ADDRESSES, x.value);
+  x.name == AT-GNU-ranges-base => place-in!(info, RANGES, x.value);
+  else => panic("a debugging entry has attribute {} somewhere else", x.name);
+}; }
+# An expression that begins with an address: here by its number, and the operation is
+# another.
+fn write-numbered!(t: ref[Tree], info: ref[Section], x: Said) -> void {
+  bind { var b = section(); thread = as[i64](read(offset(t.blocks.bytes.data, x.value))) != OP-addr; } {
+    byte!(borrow(b), choose { t.version >= 5 => if(thread, OP-constx, OP-addrx); else => if(thread, OP-GNU-const-index, OP-GNU-addr-index); });
+    unsigned!(borrow(b), bits(address-number!(t, x.symbol, 0, false)));
+    copied!(borrow(b), address(t, blocks), x.value + 9, x.size - 9);
+    unsigned!(info, bits(size(borrow(b))));
+    copied!(info, borrow(b), 0, size(borrow(b)));
+    free-section!(borrow(b));
   };
 }
 fn write-said!(t: ref[Tree], info: ref[Section], x: Said) -> void { choose {
-  x.form == FORM-flag-present => do { };
-  x.form == FORM-addr => code-address!(info, x.symbol, x.value);
+  x.form == FORM-flag-present => when(t.version < 4) { byte!(info, 1); };
+  x.form == FORM-addr => if(numbered?(t), unsigned!(info, bits(address-number!(t, x.symbol, x.value, true))), code-address!(info, x.symbol, x.value));
+  t.version < 3 and x.name == AT-data-member-location => bind { var b = section(); } {
+    byte!(borrow(b), OP-plus-uconst); unsigned!(borrow(b), bits(x.value));
+    unsigned!(info, bits(size(borrow(b)))); copied!(info, borrow(b), 0, size(borrow(b)));
+    free-section!(borrow(b));
+  };
   x.form == FORM-ref4 => do { push!(borrow(t.references), make Reference { at = size(info); entry = as[u32](x.value); }); put4!(info, 0); };
-  x.form == FORM-strp or x.form == FORM-sec-offset or x.form == FORM-data4 => put4!(info, x.value);
+  x.form == FORM-strp => if(apart?(t), unsigned!(info, bits(x.value)), place-in!(info, STRINGS, text-at(address(t, strings), x.value)));
+  x.form == FORM-sec-offset => write-place!(t, info, x);
+  x.form == FORM-data8 => do { set t.id-at = size(info); put8!(info, x.value); };
+  x.form == FORM-data4 => put4!(info, x.value);
   x.form == FORM-data2 => put2!(info, x.value);
   x.form == FORM-sdata => signed!(info, x.value);
   x.form == FORM-udata => unsigned!(info, bits(x.value));
+  x.symbol != NONE and apart?(t) => write-numbered!(t, info, x);
   x.form == FORM-block or x.form == FORM-exprloc => do {
     unsigned!(info, bits(x.size));
-    unless(x.symbol == NONE) { push!(borrow(info.relocs), make Reloc { at = size(info) + 1; symbol = x.symbol; code = false; }); };
+    unless(x.symbol == NONE) { push!(borrow(info.relocs), make Reloc { at = size(info) + 1; symbol = x.symbol; code = false; into = 0 - 1; }); };
     copied!(info, address(t, blocks), x.value, x.size);
   };
   else => panic("a debugging entry says something in form {}", x.form);
@@ -229,7 +342,10 @@ fn write-said!(t: ref[Tree], info: ref[Section], x: Said) -> void { choose {
 # The whole unit, whose names are then in `strings` and shapes in `abbreviations`.
 fn finish!(t: ref[Tree]) -> void {
   bind { info = address(t, info); } {
-    put4!(info, 0); put2!(info, VERSION); put4!(info, 0); byte!(info, 8);
+    put4!(info, 0); put2!(info, t.version);
+    when(t.version >= 5) { byte!(info, t.part); byte!(info, 8); };
+    if(apart?(t), put4!(info, 0), place-in!(info, ABBREVIATIONS, 0));
+    if(t.version < 5, byte!(info, 8), when(t.part != WHOLE) { set t.id-at = size(info); put8!(info, p::cast(i64, t.id)); });
     write!(t, UNIT);
     for r in t.references {
       when(at(t, r.entry).at == 0) { panic("a debugging entry refers to one that is not under the unit"); };
@@ -237,9 +353,100 @@ fn finish!(t: ref[Tree]) -> void {
     };
     patch4!(info, 0, size(info) - 4);
     byte!(address(t, abbreviations), 0);
+    # What this says is what it is known by.
+    when(apart?(t)) {
+      set t.id = mixed(hash(into(info), 0, size(info)), hash(into(address(address(t, strings), all)), 0, size(address(address(t, strings), all))));
+      patch4!(info, t.id-at, p::cast(i64, t.id & typed[u64](0xFFFFFFFF))); patch4!(info, t.id-at + 4, p::cast(i64, t.id >> typed[u64](32)));
+    };
   };
 }
-const VERSION = 4;
+
+# The stub of `t`, which is written: `directory` is where the paths are from, and the
+# other file's is `path`. Version 4 has the lists of where code is here, those of
+# the other part too.
+fn stub!(t: ref[Tree], stub: ref[Tree], directory: String, path: String) -> void {
+  bind { new = t.version >= 5; e = UNIT; } {
+    set stub.id = t.id;
+    place!(stub, e, AT-stmt-list, 0);
+    text!(stub, e, AT-comp-dir, directory);
+    text!(stub, e, if(new, AT-dwo-name, AT-GNU-dwo-name), path);
+    unless(new) { says!(stub, e, said(AT-GNU-dwo-id, FORM-data8, p::cast(i64, t.id))); };
+    when(len(t.addresses.rows) > 0) { place!(stub, e, if(new, AT-addr-base, AT-GNU-addr-base), if(new, ADDRESS-HEADER, 0)); };
+    when(not(new) and len(t.ranges.starts) > 0) { place!(stub, e, AT-GNU-ranges-base, 0); };
+    finish!(stub);
+  };
+}
+# Every address that has a number.
+const ADDRESS-HEADER = 8;
+fn write-addresses!(t: ref[Tree], out: ref[Section]) -> void {
+  when(len(t.addresses.rows) > 0 or not(apart?(t))) {
+    when(t.version >= 5) { put4!(out, 4 + 8 * len(t.addresses.rows)); put2!(out, 5); byte!(out, 8); byte!(out, 0); };
+    for r in t.addresses.rows {
+      bind { b = into(address(address(t, addresses), all)); } { bind { symbol = buf::read32(b, r.at); at = p::cast(i64, buf::read64(b, r.at + 4)); } {
+        if(read(offset(b.data, r.at + 12)) != typed[u8](0), code-address!(out, symbol, at), do {
+          push!(borrow(out.relocs), make Reloc { at = size(out); symbol = symbol; code = false; into = 0 - 1; });
+          put8!(out, 0);
+        });
+      }; };
+    };
+  };
+}
+# Where the text of each number is.
+fn write-text-places!(t: ref[Tree], out: ref[Section]) -> void {
+  when(t.version >= 5) { put4!(out, 4 + 4 * len(t.strings.rows)); put2!(out, 5); put2!(out, 0); };
+  for r in t.strings.rows { put4!(out, r.at); };
+}
+
+# ---------------------------------------------------------------- writing lists
+
+# Until version 5 a list is of pairs, in which -1 says that the places after it count
+# from the other, and none ends it; since then of a byte that says what comes. Apart,
+# where a variable is has had such a byte before, and each place is an address there:
+# in version 5 it need not be, but GDB 15 does not find the others.
+const LIST-HEADER = 12;
+const END-OF-LIST = 0;
+const BASE-NUMBER = 1;
+const START-LENGTH = 3;
+const OFFSETS = 4;
+const BASE-OF-CODE = 5;
+const BASE-OF-VARIABLE = 6;
+fn singly?(t: ref[Tree], l: ref[Lists]) -> bool = apart?(t) and l.of == LOCATIONS;
+fn begin-list!(t: ref[Tree], l: ref[Lists]) -> i64 { push!(borrow(l.starts), size(address(l, all))); len(l.starts) - 1; }
+fn forget-list!(l: ref[Lists]) -> void { pop!(borrow(l.starts)); }
+# The places after this count from there, which is `said` unless it is where the unit begins.
+fn count-from!(t: ref[Tree], l: ref[Lists], symbol: u32, at: i64, said: bool) -> void {
+  set l.symbol = symbol; set l.at = at;
+  when(said and not(singly?(t, l))) { bind { out = address(l, all); } { choose {
+    t.version >= 5 and numbered?(t) => do { byte!(out, BASE-NUMBER); unsigned!(out, bits(address-number!(t, symbol, at, true))); };
+    t.version >= 5 => do { byte!(out, if(l.of == RANGES, BASE-OF-CODE, BASE-OF-VARIABLE)); code-address!(out, symbol, at); };
+    else => do { put8!(out, 0 - 1); code-address!(out, symbol, at); };
+  }; }; };
+}
+fn stretch!(t: ref[Tree], l: ref[Lists], from: i64, to: i64) -> void { bind { out = address(l, all); } { choose {
+  singly?(t, l) => do {
+    byte!(out, START-LENGTH); unsigned!(out, bits(address-number!(t, l.symbol, l.at + from, true)));
+    if(t.version >= 5, unsigned!(out, bits(to - from)), put4!(out, to - from));
+  };
+  t.version >= 5 => do { byte!(out, OFFSETS); unsigned!(out, bits(from)); unsigned!(out, bits(to)); };
+  else => do { put8!(out, from); put8!(out, to); };
+}; }; }
+# And how what is there then is found.
+fn found!(t: ref[Tree], l: ref[Lists], from: i64, to: i64, how: ref[Section]) -> void {
+  stretch!(t, l, from, to);
+  if(t.version >= 5, unsigned!(address(l, all), bits(size(how))), put2!(address(l, all), size(how)));
+  copied!(address(l, all), how, 0, size(how));
+}
+fn end-list!(t: ref[Tree], l: ref[Lists]) -> void { bind { out = address(l, all); } { if(t.version >= 5 or singly?(t, l), byte!(out, END-OF-LIST), do { put8!(out, 0); put8!(out, 0); }); }; }
+# All of one kind, as a file has them.
+fn write-lists!(t: ref[Tree], l: ref[Lists], out: ref[Section]) -> void {
+  when(size(address(l, all)) > 0) {
+    when(lists?(t)) { bind { n = if(apart?(t), len(l.starts), 0); } {
+      put4!(out, LIST-HEADER - 4 + 4 * n + size(address(l, all))); put2!(out, 5); byte!(out, 8); byte!(out, 0); put4!(out, n);
+      for k in range(0, n) { put4!(out, l.starts[k] + 4 * n); };
+    }; };
+    joined!(out, address(l, all));
+  };
+}
 
 # ---------------------------------------------------------------- lines
 
@@ -287,21 +494,37 @@ fn end-lines!(l: ref[Lines], at-code: i64) -> void {
   go-on!(l, at-code - l.pc);
   byte!(address(l, program), 0); byte!(address(l, program), 1); byte!(address(l, program), LNE-end-sequence);
 }
-# The table as a file has it.
-fn write-lines!(l: ref[Lines], out: ref[Section]) -> void {
-  put4!(out, 0); put2!(out, VERSION); put4!(out, 0);
+# The table as a file has it, of the unit `name`, where paths are from `directory`.
+fn write-lines!(l: ref[Lines], version: i64, name: String, directory: String, out: ref[Section]) -> void {
+  put4!(out, 0); put2!(out, version);
+  when(version >= 5) { byte!(out, 8); byte!(out, 0); };
+  bind { header = size(out); } {
+  put4!(out, 0);
   # The least length of an instruction, and operations in one; each row is a place
   # to stop at; and then how many operands each operation has.
-  byte!(out, 1); byte!(out, 1); byte!(out, 1); byte!(out, LINE-BASE); byte!(out, LINE-RANGE); byte!(out, OPCODE-BASE);
+  byte!(out, 1); when(version >= 4) { byte!(out, 1); }; byte!(out, 1); byte!(out, LINE-BASE); byte!(out, LINE-RANGE); byte!(out, OPCODE-BASE);
   for k in range(1, OPCODE-BASE) { byte!(out, operands-of(k)); };
-  byte!(out, 0);
-  for f in l.files.rows { copied!(out, address(address(l, files), all), f.at, f.size); byte!(out, 0); byte!(out, 0); byte!(out, 0); };
-  byte!(out, 0);
-  patch4!(out, 6, size(out) - 10);
-  for r in l.program.relocs { push!(borrow(out.relocs), make Reloc { at = r.at + size(out); symbol = r.symbol; code = r.code; }); };
-  copied!(out, address(l, program), 0, size(address(l, program)));
+  if(version >= 5, do {
+    # What is said of directories, and of files, the first of which is the unit's: a
+    # path, and for a file the number of its directory.
+    byte!(out, 1); byte!(out, LNCT-path); byte!(out, FORM-string);
+    byte!(out, 1); named!(out, directory);
+    byte!(out, 2); byte!(out, LNCT-path); byte!(out, FORM-string); byte!(out, LNCT-directory-index); byte!(out, FORM-udata);
+    unsigned!(out, bits(len(l.files.rows) + 1));
+    named!(out, name); byte!(out, 0);
+    for f in l.files.rows { copied!(out, address(address(l, files), all), f.at, f.size); byte!(out, 0); };
+  }, do {
+    byte!(out, 0);
+    for f in l.files.rows { copied!(out, address(address(l, files), all), f.at, f.size); byte!(out, 0); byte!(out, 0); byte!(out, 0); };
+    byte!(out, 0);
+  });
+  patch4!(out, header, size(out) - header - 4);
+  };
+  joined!(out, address(l, program));
   patch4!(out, 0, size(out) - 4);
 }
+const LNCT-path = 1;
+const LNCT-directory-index = 2;
 const LNS-copy = 1;
 const LNS-advance-pc = 2;
 const LNS-advance-line = 3;
@@ -314,19 +537,23 @@ fn operands-of(k: i64) -> i64 = choose { (k >= 2 and k <= 5) or k == 9 or k == 1
 
 # ---------------------------------------------------------------- the numbers of things
 
+const TAG-array-type = 0x01;
 const TAG-formal-parameter = 0x05;
 const TAG-lexical-block = 0x0B;
 const TAG-member = 0x0D;
+const TAG-pointer-type = 0x0F;
 const TAG-compile-unit = 0x11;
 const TAG-unspecified-parameters = 0x18;
 const TAG-variant = 0x19;
 const TAG-inlined-subroutine = 0x1D;
 const TAG-subrange-type = 0x21;
+const TAG-base-type = 0x24;
 const TAG-enumerator = 0x28;
 const TAG-subprogram = 0x2E;
 const TAG-variant-part = 0x33;
 const TAG-variable = 0x34;
 const TAG-namespace = 0x39;
+const TAG-skeleton-unit = 0x4A;
 
 const AT-location = 0x02;
 const AT-name = 0x03;
@@ -339,11 +566,15 @@ const AT-discr = 0x15;
 const AT-discr-value = 0x16;
 const AT-comp-dir = 0x1B;
 const AT-const-value = 0x1C;
+const AT-containing-type = 0x1D;
 const AT-inline = 0x20;
 const AT-lower-bound = 0x22;
 const AT-producer = 0x25;
 const AT-abstract-origin = 0x31;
+const AT-accessibility = 0x32;
+const AT-address-class = 0x33;
 const AT-artificial = 0x34;
+const AT-noreturn = 0x87;
 const AT-count = 0x37;
 const AT-data-member-location = 0x38;
 const AT-decl-file = 0x3A;
@@ -357,12 +588,25 @@ const AT-ranges = 0x55;
 const AT-call-column = 0x57;
 const AT-call-file = 0x58;
 const AT-call-line = 0x59;
+const AT-main-subprogram = 0x6A;
+const AT-enum-class = 0x6D;
+const AT-addr-base = 0x73;
+const AT-dwo-name = 0x76;
 const AT-linkage-name = 0x6E;
+const AT-alignment = 0x88;
+const AT-MIPS-linkage-name = 0x2007;
+const AT-GNU-dwo-name = 0x2130;
+const AT-GNU-dwo-id = 0x2131;
+const AT-GNU-ranges-base = 0x2132;
+const AT-GNU-addr-base = 0x2133;
 
 const FORM-addr = 0x01;
 const FORM-data2 = 0x05;
 const FORM-data4 = 0x06;
+const FORM-data8 = 0x07;
+const FORM-string = 0x08;
 const FORM-block = 0x09;
+const FORM-flag = 0x0C;
 const FORM-sdata = 0x0D;
 const FORM-strp = 0x0E;
 const FORM-udata = 0x0F;
@@ -370,8 +614,18 @@ const FORM-ref4 = 0x13;
 const FORM-sec-offset = 0x17;
 const FORM-exprloc = 0x18;
 const FORM-flag-present = 0x19;
+const FORM-strx = 0x1A;
+const FORM-addrx = 0x1B;
+const FORM-loclistx = 0x22;
+const FORM-rnglistx = 0x23;
+const FORM-GNU-addr-index = 0x1F01;
+const FORM-GNU-str-index = 0x1F02;
 
 const OP-addr = 0x03;
+const OP-addrx = 0xA1;
+const OP-constx = 0xA2;
+const OP-GNU-addr-index = 0xFB;
+const OP-GNU-const-index = 0xFC;
 const OP-deref = 0x06;
 const OP-const8u = 0x0E;
 const OP-constu = 0x10;
@@ -398,3 +652,4 @@ const OP-fbreg = 0x91;
 const OP-piece = 0x93;
 const OP-form-tls-address = 0x9B;
 const OP-stack-value = 0x9F;
+const OP-push-tls-address = 0xE0;      # as GNU has it

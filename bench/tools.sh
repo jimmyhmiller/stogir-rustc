@@ -4,6 +4,7 @@
 #   trace    Cargo's RUSTC_WRAPPER, which takes each rustc's time (tests/rustc-bench/src/trace.coil)
 set -euo pipefail
 source "$(dirname "$0")/../env.sh"
+use_llvm
 [[ $# == 2 ]] || { echo "usage: $0 replay|trace OUT" >&2; exit 2; }
 mkdir -p "$(dirname "$2")"; out="$(cd "$(dirname "$2")" && pwd)/$(basename "$2")"
 SDKROOT="$("$root/tools/sdk.sh")"; export SDKROOT

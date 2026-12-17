@@ -22,7 +22,7 @@ if args.pairs < 1:
     parser.error("pairs must be positive")
 sysroot = Path(
     subprocess.check_output(
-        ["rustc", "+nightly-2026-08-20", "--print", "sysroot"], text=True
+        ["rustc", "+" + (root / "nightly").read_text().strip(), "--print", "sysroot"], text=True
     ).strip()
 )
 compiler = str(sysroot / "bin/rustc")

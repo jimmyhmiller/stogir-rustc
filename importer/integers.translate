@@ -108,18 +108,41 @@ rule [o P Q in scmp sgt slt, ucmp ugt ult] : o(x, y) when not vector => sub(zext
 # Bits counted and put in another order. CIR's do it within 8, 16, 32 or 64; what
 # is between has zeros above it, or is moved down from the top.
 form native(w: number): test                               => w == 8 or w == 16 or w == 32 or w == 64
+# What x86-64 has only of late is asked for by its name there. TZCNT is another
+# instruction to a machine without it, which says nothing of zero.
+given lacks(feature: name): test in rustc.features
+form lowest(x: word): word when lacks("bmi")               => SELECT(x, CTZ(x, 64), 64)
+form lowest(x: word): word                                 => CTZ(x, 64)
+form popcount(x: word): word when lacks("popcnt") =>
+  a = SUB(x, AND(LSHR(x, 1), 0x5555555555555555)) ; b = ADD(AND(a, 0x3333333333333333), AND(LSHR(a, 2), 0x3333333333333333)) ;
+  LSHR(MUL(AND(ADD(b, LSHR(b, 4)), 0x0F0F0F0F0F0F0F0F), 0x0101010101010101), 56)
+form popcount(x: word): word                               => POPCNT(x, 64)
+rule cttz(x, const z) when small and width == 64 and z == 0 => lowest(x)
+rule cttz(x, _) when small and width < 64 and lacks("bmi") => CTZ(OR(x, 1 << width), 64)
 rule [o O in ctlz CLZ, cttz CTZ] : o(x, _) when small and native(width) => O(x, width)
 rule ctlz(x, _) when small                                 => SUB(CLZ(x, 64), 64 - width)
 rule cttz(x, _) when small                                 => CTZ(OR(x, 1 << width), 64)
-rule ctpop(x) when small                                   => POPCNT(x, 64)
+rule ctpop(x) when small                                   => popcount(x)
 rule [o O in bswap BSWAP, bitreverse BITREV] : o(x) when small and native(width) => O(x, width)
 rule [o O in bswap BSWAP, bitreverse BITREV] : o(x) when small   => LSHR(O(x, 64), 64 - width)
 rule ctlz(x, _) when scalar => ZEXT:I128(SUB(SELECT(HI(x), CLZ(HI(x), 64), ADD(CLZ(LO(x), 64), 64)), 128 - width), 64)
-rule cttz(x, _) when scalar and width == 128 => ZEXT:I128(SELECT(LO(x), CTZ(LO(x), 64), ADD(CTZ(HI(x), 64), 64)), 64)
+rule cttz(x, _) when scalar and width == 128 => ZEXT:I128(SELECT(LO(x), CTZ(LO(x), 64), ADD(lowest(HI(x)), 64)), 64)
 rule cttz(x, _) when scalar => ZEXT:I128(SELECT(LO(x), CTZ(LO(x), 64), ADD(CTZ(OR(HI(x), 1 << (width - 64)), 64), 64)), 64)
-rule ctpop(x) when scalar   => ZEXT:I128(ADD(POPCNT(LO(x), 64), POPCNT(HI(x), 64)), 64)
+rule ctpop(x) when scalar   => ZEXT:I128(ADD(popcount(LO(x)), popcount(HI(x))), 64)
 rule [o O in bswap BSWAP, bitreverse BITREV] : o(x) when scalar and width == 128 => PAIR(O(HI(x), 64), O(LO(x), 64))
 rule [o O in bswap BSWAP, bitreverse BITREV] : o(x) when scalar => LSHR(PAIR(O(HI(x), 64), O(LO(x), 64)), 128 - width)
+
+# A product without carries, of a machine that has none: its low 64 bits are made of
+# products with carries of every fourth bit, of which none comes as far as the next
+# that counts. The high 64 are the low of both turned round.
+form fourth(x: word, k: number): word                      => AND(x, 0x1111111111111111 << k)
+form without-carries(a: word, b: word, c: word, d: word, e: word, f: word, g: word, h: word): word =>
+  XOR(XOR(MUL(a, e), MUL(b, f)), XOR(MUL(c, g), MUL(d, h)))
+form carryless-low(x: word, y: word): word =>
+  a = fourth(x, 0) ; b = fourth(x, 1) ; c = fourth(x, 2) ; d = fourth(x, 3) ; e = fourth(y, 0) ; f = fourth(y, 1) ; g = fourth(y, 2) ; h = fourth(y, 3) ;
+  OR(OR(fourth(without-carries(a, b, c, d, e, h, g, f), 0), fourth(without-carries(a, b, c, d, f, e, h, g), 1)),
+     OR(fourth(without-carries(a, b, c, d, g, f, e, h), 2), fourth(without-carries(a, b, c, d, h, g, f, e), 3)))
+form carryless-high(x: word, y: word): word                => LSHR(BITREV(carryless-low(BITREV(x, 64), BITREV(y, 64)), 64), 1)
 
 # The top or the bottom of two values end to end, shifted: one of them twice is a
 # rotation. The shift the other way is in two steps, as it can be all of a word.

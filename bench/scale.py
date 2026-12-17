@@ -19,7 +19,7 @@ from scale_phases import binary_sizes, summarize
 ROOT = Path(__file__).resolve().parents[1]
 BENCH = ROOT / "bench"
 BUILD = Path(os.environ.get("SG_OUT", ROOT.parent / "out/rustc")).resolve()
-CHANNEL = "nightly-2026-08-20"
+CHANNEL = (ROOT / "nightly").read_text().strip()
 TARGET = "aarch64-apple-darwin"
 NEXT = "2b87c1306e8b275e20b2325361c85e266a23c5a4"
 PROFILES = ["debug", "release", "release-off", "release-off-z"]
@@ -357,7 +357,7 @@ def coverage(out, name, bin_dir, log, env, work):
         raise RuntimeError("No emission records")
     objects = set()
     for root in (host_dir, bin_dir):
-        found = set((root / "build").glob("*/*/out/*.rcgu.o"))
+        found = {p for p in (root / "build").glob("*/*/out/*.rcgu.o") if "rustc_link_symbols" not in p.name}
         if not found:
             raise ValueError(f"No saved objects under {root}")
         objects.update(found)

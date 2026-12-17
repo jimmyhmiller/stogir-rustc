@@ -8,8 +8,9 @@ given integer(t: type): test
 given memory-bytes(t: type): number
 given indexed(n: node): value in rustc.memory
 given room(n: node): value in rustc.memory
-given variadic-area(): word in rustc.memory
-given next-variadic(list: word, t: type): value in rustc.memory
+given unnamed-list(): word in rustc.variadic
+given list-bytes(): number in rustc.variadic
+given next-unnamed(list: word, t: type): value in rustc.variadic
 given thread-address(n: node): value in rustc.memory
 given pattern-fill(to: word, x: value, n: value): nothing in rustc.memory
 given last(n: node): test in rustc.memory
@@ -76,10 +77,17 @@ rule memset-pattern(to, x, n, const v) when v == 0         => pattern-fill(to, x
 rule prefetch(p, const write, const locality, const data) when data == 1 => PREFETCH(p, locality + 4 * write)
 rule prefetch(_, _, _, _)                                  => nothing
 
-# Arm's and Apple's variable arguments: the list is the address of the next.
-rule va-start(list)                                        => STORE(list, variadic-area, 0, 8)
-rule va-copy(to, from)                                     => STORE(to, LOAD:I64(from, 0, 8), 0, 8)
-rule va-arg(list)                                          => next-variadic(list, out)
+# From the table of a trait's methods, with which trait's it is: that is for leaving out
+# methods nobody asks for, and is so wherever Rust says it.
+rule checked-load(p, const at, _)                          => {LOAD:I64(p, at, 8), 1}
+
+# Variable arguments. The list is the address of the next one, as Apple has it, or
+# a record that the function made as it began (variadic.pass).
+rule va-start(list) when list-bytes == 8                   => STORE(list, unnamed-list, 0, 8)
+rule va-copy(to, from) when list-bytes == 8                => STORE(to, LOAD:I64(from, 0, 8), 0, 8)
+rule va-start(list)                                        => MEMCPY(list, unnamed-list, list-bytes)
+rule va-copy(to, from)                                     => MEMCPY(to, from, list-bytes)
+rule va-arg(list)                                          => next-unnamed(list, out)
 
 # What an optimizer would have answered, and did not. Zero bytes, or all there
 # are, is what is said of an object nothing is known of.

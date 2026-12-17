@@ -1,0 +1,131 @@
+# What LLVM has a name for and nothing here says in other words: an instruction of one
+# kind of machine, of which there are thousands. Each becomes a function of its own,
+# which LLVM makes, and which is put with what is compiled here as a module's assembly
+# is (embedded.pass). Its operands and what it gives are passed in memory, as no
+# convention has registers for all of them; a constant is said in it, as it may have to
+# be one. What is used often deserves a rule.
+
+library
+
+use "rustc.assembler" as text;
+use "rustc.bridge" as to;
+use "rustc.calls" as calls;
+use "rustc.embedded" as embedded;
+use "rustc.held" as held;
+use "rustc.llvm" as llvm;
+use "rustc.memory" as memory;
+use "rustc.object" as object;
+
+const NAME = "stogir.aside.";
+
+# Whether `i` is such a call, all of whose operands and results can be in memory.
+fn may?(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue]) -> bool {
+  if(llvm::nothing?(i) or llvm::LLVMGetInstructionOpcode(i) != llvm::LLVMCall, false, bind { name = llvm::name-text(llvm::LLVMGetCalledValue(i)); } {
+    (llvm::starts?(name, "llvm.x86.") or llvm::starts?(name, "llvm.aarch64.")) and stored?(s, llvm::LLVMTypeOf(i))
+      and (all k in range(0, as[i64](llvm::LLVMGetNumArgOperands(i))) : llvm::LLVMTypeOf(llvm::LLVMGetOperand(i, as[u32](k))) != llvm::LLVMVoidTypeInContext(llvm::LLVMGetModuleContext(s.module)) and stored?(s, llvm::LLVMTypeOf(llvm::LLVMGetOperand(i, as[u32](k)))));
+  });
+}
+fn stored?(s: ref[held::State], t: ref[llvm::LLVMOpaqueType]) -> bool { bind { x = held::llvm-type(s, t); } { x == held::VOID or (plain?(s, x) and held::type-of-number(s, x).bytes > 0); }; }
+fn plain?(s: ref[held::State], t: u32) -> bool = let k = held::kind(s, t) in choose {
+  k == held::K-OTHER => false;
+  k == held::K-RECORD => let x = held::type-of-number(s, t) in (all j in range(0, x.count) : plain?(s, held::field-of(s, t, j).type));
+  else => true;
+};
+
+fn called(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue]) -> held::Held {
+  bind { t = held::llvm-type(s, llvm::LLVMTypeOf(i)); symbol = function-for(s, i); var c = calls::new-call(); } {
+    bind { to = if(t == held::VOID, held::number-word(s, 0), slot-of(s, t)); } {
+      calls::plainly!(borrow(c), to);
+      for k in range(0, as[i64](llvm::LLVMGetNumArgOperands(i))) {
+        bind { v = llvm::LLVMGetOperand(i, as[u32](k)); } {
+          unless(said-in-it?(v)) {
+            bind { x = held::value(s, v); } { bind { at = slot-of(s, x.type); } { memory::stored(s, at, x, 0); calls::plainly!(borrow(c), at); }; };
+          };
+        };
+      };
+      calls::made!(s, borrow(c), symbol, held::NO-WORD, 0);
+      calls::release!(borrow(c));
+      if(t == held::VOID, held::none(), memory::loaded(s, t, to, 0));
+    };
+  };
+}
+fn slot-of(s: ref[held::State], t: u32) -> u32 = let x = held::type-of-number(s, t) in memory::slot(s, max(1, x.bytes), max(1, x.align));
+fn said-in-it?(v: ref[llvm::LLVMOpaqueValue]) -> bool =
+  llvm::LLVMIsConstant(v) != typed[i32](0) and llvm::LLVMGetTypeKind(llvm::LLVMTypeOf(v)) != llvm::LLVMPointerTypeKind;
+
+# The symbol of the function that does it: one for all that say the same.
+fn function-for(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue]) -> u32 {
+  bind { var out = list[u8]; var found = 0 - 1; } {
+    body!(s, i, borrow(out));
+    bind { body = text::made(borrow(out)); } {
+      for k in range(0, len(s.asides)) { when(element(address(s, asides), k).body == body) { set found = k; }; };
+      if(found >= 0, text::forget(body), do {
+        set found = len(s.asides);
+        push!(address(s, asides), held::aside(text::numbered(NAME, found), body, declaration(i)));
+      });
+      free!(borrow(out));
+      calls::routine(s, element(address(s, asides), found).name);
+    };
+  };
+}
+fn body!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], out: mut[list[u8]]) -> void {
+  bind { n = as[i64](llvm::LLVMGetNumArgOperands(i)); f = llvm::LLVMGetBasicBlockParent(llvm::LLVMGetInstructionParent(i)); gives = held::llvm-type(s, llvm::LLVMTypeOf(i)) != held::VOID; } {
+    text::add!(borrow(out), "(ptr %to");
+    for k in range(0, n) { unless(said-in-it?(llvm::LLVMGetOperand(i, as[u32](k)))) { numbered!(", ptr %a", k, borrow(out)); }; };
+    text::add!(borrow(out), ") nounwind \"target-cpu\"=\""); text::add!(borrow(out), llvm::text-of(f, "target-cpu"));
+    text::add!(borrow(out), "\" \"target-features\"=\""); text::add!(borrow(out), llvm::text-of(f, "target-features"));
+    text::add!(borrow(out), "\" {\n");
+    for k in range(0, n) {
+      bind { v = llvm::LLVMGetOperand(i, as[u32](k)); } {
+        unless(said-in-it?(v)) {
+          numbered!("  %v", k, borrow(out)); text::add!(borrow(out), " = load "); type!(v, borrow(out)); numbered!(", ptr %a", k, borrow(out)); text::add!(borrow(out), ", align 1\n");
+        };
+      };
+    };
+    text::add!(borrow(out), if(gives, "  %r = call ", "  call ")); type!(i, borrow(out)); text::add!(borrow(out), " @");
+    text::add!(borrow(out), llvm::name-text(llvm::LLVMGetCalledValue(i))); text::add!(borrow(out), "(");
+    for k in range(0, n) {
+      bind { v = llvm::LLVMGetOperand(i, as[u32](k)); } {
+        when(k > 0) { text::add!(borrow(out), ", "); };
+        if(said-in-it?(v), text::take!(borrow(out), llvm::LLVMPrintValueToString(v)), do { type!(v, borrow(out)); numbered!(" %v", k, borrow(out)); });
+      };
+    };
+    text::add!(borrow(out), ")\n");
+    when(gives) { text::add!(borrow(out), "  store "); type!(i, borrow(out)); text::add!(borrow(out), " %r, ptr %to, align 1\n"); };
+    text::add!(borrow(out), "  ret void\n}\n");
+  };
+}
+fn numbered!(what: String, k: i64, out: mut[list[u8]]) -> void { text::add!(borrow(out), what); text::add-number!(borrow(out), k); }
+fn type!(v: ref[llvm::LLVMOpaqueValue], out: mut[list[u8]]) -> void { text::take!(borrow(out), llvm::LLVMPrintTypeToString(llvm::LLVMTypeOf(v))); }
+fn declaration(i: ref[llvm::LLVMOpaqueValue]) -> String {
+  bind { var out = list[u8]; } {
+    text::add!(borrow(out), "declare "); type!(i, borrow(out)); text::add!(borrow(out), " @"); text::add!(borrow(out), llvm::name-text(llvm::LLVMGetCalledValue(i))); text::add!(borrow(out), "(");
+    for k in range(0, as[i64](llvm::LLVMGetNumArgOperands(i))) { when(k > 0) { text::add!(borrow(out), ", "); }; type!(llvm::LLVMGetOperand(i, as[u32](k)), borrow(out)); };
+    text::add!(borrow(out), ")\n");
+    bind { made = text::made(borrow(out)); } { free!(borrow(out)); made; };
+  };
+}
+
+# All of them as one module, once every function was read.
+fn make!(s: ref[held::State]) -> void {
+  when(len(s.asides) > 0) {
+    bind { var out = list[u8]; o = address(s, aside); } {
+      text::add!(borrow(out), "target datalayout = \""); text::add!(borrow(out), llvm::layout-text(s.module));
+      text::add!(borrow(out), "\"\ntarget triple = \""); text::add!(borrow(out), text::triple(s.module)); text::add!(borrow(out), "\"\n");
+      for k in range(0, len(s.asides)) {
+        bind { x = element(address(s, asides), k); } {
+          unless(any j in range(0, k) : s.asides[j].declaration == x.declaration) { text::add!(borrow(out), x.declaration); };
+          text::add!(borrow(out), "define void @"); text::add!(borrow(out), x.name); text::add!(borrow(out), x.body);
+        };
+      };
+      bind { wrong = text::compile(span-of(out), text::triple(s.module), s.cpu, s.features, address(o, file)); } {
+        if(len(wrong) > 0, held::fault!(s, wrong, llvm::nothing()), do {
+          object::read!(o);
+          # Each module has its own, which others are not to see.
+          for k in range(0, len(o.symbols)) { bind { y = element(address(o, symbols), k); } { when(y.part >= 0) { set y.outside = false; }; }; };
+        });
+      };
+      free!(borrow(out));
+    };
+  };
+}

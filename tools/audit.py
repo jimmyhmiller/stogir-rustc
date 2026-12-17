@@ -5,7 +5,8 @@ import sys
 from pathlib import Path
 
 root, log = map(Path, sys.argv[1:])
-objects = {p.resolve() for p in root.glob("*/*/out/*.rcgu.o")}
+# rustc writes one itself, of the names the linker is to keep.
+objects = {p.resolve() for p in root.glob("*/*/out/*.rcgu.o") if "rustc_link_symbols" not in p.name}
 inputs = {p.with_suffix(".o").resolve() for p in root.glob("*/*/out/*.rcgu.bc")}
 if not objects or inputs != objects:
     raise SystemExit("Missing target units or mismatch between final bitcode and objects")

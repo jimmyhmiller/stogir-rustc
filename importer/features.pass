@@ -1,0 +1,74 @@
+# What the machine can do beside what every one of its kind can. rustc says it for
+# the whole program, and a function can say more of its own, which it is called only
+# where that was asked for. So its body never goes where not all of that is said: what
+# it does could then be done before the question.
+
+library
+
+use "native-backend.target" as target;
+use "rustc.assembler" as text;
+use "rustc.bridge" as to;
+use "rustc.held" as held;
+use "rustc.llvm" as llvm;
+
+# A function says it has 128 of them at most that the machine is not said to have.
+const MOST = 128;
+
+# The names are x86-64's: a rule for every machine may ask of them, and gets no elsewhere.
+fn lacks(s: ref[held::State], name: String) -> bool = target::x64?() and not-said?(s, name);
+fn not-said?(s: ref[held::State], name: String) -> bool {
+  bind { k = number!(s, name, false); } { bind { f = element(address(s, named-features), k); } { not(f.always or f.here); }; };
+}
+
+# What the function `f` is of, before its body is read.
+fn begin!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {
+  bind { said = llvm::text-of(f, "target-features"); } {
+    # What the program says, its functions say as well: those are not asked for.
+    when(len(s.named-features) == 0) {
+      read!(s, s.features, true);
+      for k in range(0, len(s.named-features)) { bind { x = element(address(s, named-features), k); } { set x.always = x.here; }; };
+    };
+    when(not(said == s.said-features)) { read!(s, said, false); };
+    bind { var low = typed[u64](0); var high = typed[u64](0); } {
+      for k in range(0, len(s.named-features)) {
+        bind { x = element(address(s, named-features), k); } {
+          when(x.here and not(x.always)) {
+            when(x.bit < 0) {
+              set x.bit = s.feature-bits;
+              set s.feature-bits = s.feature-bits + 1;
+              when(x.bit >= MOST) { panic("functions of one module ask for over {} features that the machine is not said to have", MOST); };
+            };
+            if(x.bit < 64, do { set low = low | (typed[u64](1) << as[u64](x.bit)); }, do { set high = high | (typed[u64](1) << as[u64](x.bit - 64)); });
+          };
+        };
+      };
+      set s.wide = target::x64?() and not(lacks(s, "avx"));
+      to::needs(s.h, low, high, lacks(s, "lzcnt"), not(target::x64?()) and not-said?(s, "lse"));
+    };
+  };
+}
+# Each that is said: `all` if it is for the whole program.
+fn read!(s: ref[held::State], said: String, all: bool) -> void {
+  for k in range(0, len(s.named-features)) { bind { x = element(address(s, named-features), k); } { set x.here = false; }; };
+  bind { var from = 0; } {
+    while(from < len(said)) {
+      bind { to = text::past(said, from, 44); } {
+        when(text::at(said, from) == 43) {
+          bind { x = element(address(s, named-features), number!(s, text::piece(said, from + 1, to), all)); } { set x.here = true; };
+        };
+        set from = to + 1;
+      };
+    };
+  };
+  set s.said-features = said;
+}
+
+fn number!(s: ref[held::State], name: String, always: bool) -> i64 {
+  bind { var found = 0 - 1; } {
+    for k in range(0, len(s.named-features)) { when(element(address(s, named-features), k).name == name) { set found = k; }; };
+    if(found >= 0, found, do {
+      push!(address(s, named-features), held::feature(name, always or to::machine-has?(s.h, name)));
+      len(s.named-features) - 1;
+    });
+  };
+}

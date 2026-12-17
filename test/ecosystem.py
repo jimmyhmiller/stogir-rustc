@@ -21,7 +21,7 @@ from pathlib import Path
 import host
 
 root = Path(__file__).resolve().parents[1]
-channel = "nightly-2026-08-20"
+channel = host.NIGHTLY
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("crates", nargs="*", help="only these")
 parser.add_argument("--project", type=Path, default=root / "test/coverage/popular")

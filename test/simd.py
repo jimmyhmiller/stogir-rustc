@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Call every NEON function in std::arch, by each constant it may be given at
+"""Call every vector function of the machine in std::arch, by each constant it may be given at
 the ends and in the middle of what it takes, and the operations of std::simd on
 every type in several sizes, on random and special operands, compiled by stock
 rustc and by Stogir, and compare what they make.
 """
 import argparse
+import itertools
 import os
 from pathlib import Path
 
@@ -14,11 +15,11 @@ import subprocess
 import tempfile
 
 root = Path(__file__).resolve().parent.parent
-TOOLCHAIN = "+nightly-2026-08-20"
+TOOLCHAIN = host.CHANNEL
 MISSING = {"sm4", "faminmax", "lut", "fp8", "rcpc3"}  # what this machine has not
 
 PRELUDE = """
-use std::arch::aarch64::*;
+use std::arch::ARCH::*;
 pub struct Random(pub u64, pub bool);
 impl Random {
     fn next(&mut self) -> u64 {
@@ -61,6 +62,14 @@ impl Random {
         self.say("in", &x, bits);
         x
     }
+    #[inline(never)]
+    pub fn place<T: Copy>(&mut self, bits: u32) -> T {
+        let mut to = std::mem::MaybeUninit::<T>::zeroed();
+        for k in 0..size_of::<T>() / (bits as usize / 8) {
+            unsafe { *to.as_mut_ptr().cast::<u8>().add(k * bits as usize / 8) = (self.next() >> 40) as u8 % 8 }
+        }
+        unsafe { to.assume_init() }
+    }
     fn say<T>(&self, what: &str, x: &T, bits: u32) {
         if self.1 {
             let p = (x as *const T).cast::<u8>();
@@ -99,8 +108,16 @@ pub struct Memory(pub [u8; 64]);
 
 def kind(t):
     """How wide the lanes of a type are, and whether they are real."""
-    t = t.lstrip("[")
-    if t == "bool":
+    t = t.lstrip("[&").removeprefix("mut ")
+    if m := re.match(r"(__m\d+)(i|d|h|bh)?$", t):
+        return {"i": (32, False), "d": (64, True), "h": (16, True), "bh": (16, False), None: (32, True)}[m[2]]
+    if t in ("_MM_CMPINT_ENUM", "_MM_MANTISSA_NORM_ENUM", "_MM_MANTISSA_SIGN_ENUM", "_MM_PERM_ENUM"):
+        return 32, False
+    if t.endswith("f16b") or t == "bf16" or t.startswith("bfloat16"):
+        return 16, False
+    if m := re.match(r"__mmask(\d+)", t):
+        return int(m[1]), False
+    if t in ("bool", "c_void"):
         return 8, False
     m = re.match(r"(?:int|uint|float|poly|[iufp])(\d+)", t)
     if not m:
@@ -125,6 +142,85 @@ def constants(body, name):
     return sorted({low, low + (high - low + 1) // 3, high})
 
 
+def x86_constants(body, name):
+    """The same for x86, whose functions say it in ways of their own."""
+    if m := re.search(rf"static_assert_uimm_bits!\({name}, (\d+)\)", body):
+        top = 2 ** int(m[1]) - 1
+        return sorted({0, 1, top // 3, 2 * top // 3, top})
+    # (Some take one and do not say that it has to be.)
+    if re.search(rf"static_assert_(?:extended_)?rounding!\({name}\)", body) or name == "ROUNDING" and "static_assert" not in body:
+        return [4, 8, 9, 10, 11]
+    if re.search(rf"static_assert_sae!\({name}\)", body):
+        return [4, 8]
+    if re.search(rf"static_assert_mantissas_sae!\({name}\)", body):
+        return [4, 8, 12]
+    if re.search(rf"static_assert_round_mode!\({name}\)", body):
+        return [0, 1, 2, 3, 4]
+    if name == "SCALE":
+        return [1, 2, 4, 8]
+    return None
+
+
+# What gives another answer each time, changes the machine's state, ends the program
+# or leaves part of its result to chance.
+X86_NOT = re.compile("|".join("""
+_mm_pause eflags _mm_[sg]etcsr _MM_ _rdrand _rdseed rdtsc cpuid xgetbv xsetbv _f?x?save _xrstor _fxrstor _xbegin _xend _xabort _xtest flags_u undefined
+_tile _bittest maskmoveu loadiwkey _aes.*kl encodekey cmpxchg16b ud2 _mm_malloc _mm_free
+_cast\\w+(128|256)_\\w+(256|512)
+""".split()))
+
+
+# The features of the machine that are to be asked for by name.
+UNSTABLE = {"clflushopt"}
+
+
+def x86_files(wanted):
+    lib = Path(subprocess.check_output(["rustc", TOOLCHAIN, "--print", "sysroot"], text=True).strip())
+    arch = lib / "lib/rustlib/src/rust/library/stdarch/crates/core_arch/src"
+    return [f"{p.parent.name}/{p.stem}" for p in sorted([*arch.glob("x86/*.rs"), *arch.glob("x86_64/*.rs")]) if p.stem not in ("test", "macros") and re.search(wanted, f"{p.parent.name}/{p.stem}")]
+
+
+def x86_functions(wanted):
+    """Every function of std::arch for x86-64 that the machine has."""
+    lib = Path(subprocess.check_output(["rustc", TOOLCHAIN, "--print", "sysroot"], text=True).strip())
+    arch = lib / "lib/rustlib/src/rust/library/stdarch/crates/core_arch/src"
+    has = set(re.findall(r'target_feature="([^"]+)"', subprocess.check_output(["rustc", TOOLCHAIN, "-Ctarget-cpu=native", "--print", "cfg"], text=True)))
+    features, out, skipped = set(), {}, {}
+    for path in [arch / f"{wanted}.rs"]:
+        for m in re.finditer(r"((?:^#\[(?:[^\n]*\]\n|[^\n]*\n(?: [^\n]*\n)*\)\]\n))+)^pub (?:const )?(?:unsafe )?fn (_\w+)(?:<([^>]*)>)?\(([^)]*)\)(?: -> ([^{]+?))? \{(.*?)^\}", path.read_text(), re.M | re.S):
+            attributes, name, generics, args, result, body = m.groups()
+            enabled = set(",".join(re.findall(r'target_feature\(\s*enable = "([^"]+)"', attributes)).split(",")) - {""}
+            if X86_NOT.search(name):
+                skipped[name] = "a feature of memory, time or state"
+                continue
+            if not enabled <= has:
+                skipped[name] = f"a feature this machine has not: {' '.join(enabled - has)}"
+                continue
+            args = [a.split(":") for a in args.replace("\n", " ").split(",") if a.strip()]
+            choices, generic = [], [g for g in (generics or "").split(",") if g.strip()]
+            for g in generic:
+                g = re.search(r"const (\w+):", g)[1]
+                values = x86_constants(body, g)
+                if values is None:
+                    # (One that hands it on says nothing of it.)
+                    values = [0, 1, 3] if "NORM" not in g else [0, 1, 2, 3]
+                choices.append(values)
+            types = [re.sub(r"\s+", " ", t.strip()) for t in [*(t for _, t in args), result or ""]]
+            features |= set(re.findall(r'unstable\(\s*feature = "([^"]+)"', attributes)) | {f"{x}_target_feature" for x in enabled & UNSTABLE}
+            choices = list(itertools.product(*choices))
+            # What several of them have to be together.
+            named = [re.search(r"const (\w+):", g)[1] for g in generic]
+            for together in re.findall(r"static_assert!\((.+?)\);", body, re.S):
+                if sum(n in re.findall(r"\w+", together) for n in named) > 1:
+                    rule = together.replace("&&", " and ").replace("||", " or ")
+                    choices = [c for c in choices if eval(rule, {}, dict(zip(named, c)))]
+            # Enough of them, where there are several: each value somewhere.
+            if len(choices) > 12:
+                choices = choices[:: len(choices) // 12]
+            out[name] = (enabled, types[:-1], types[-1], [list(c) for c in choices])
+    return features, out, skipped
+
+
 def functions(half):
     lib = Path(subprocess.check_output(["rustc", TOOLCHAIN, "--print", "sysroot"], text=True).strip())
     arch = lib / "lib/rustlib/src/rust/library/stdarch/crates/core_arch/src"
@@ -141,7 +237,8 @@ def functions(half):
                 continue
             args = [a.split(":") for a in args.replace("\n", " ").split(",") if a.strip()]
             # (The names std::arch has for a polynomial's bits are its own.)
-            types = [re.sub(r"\bp(\d+)\b", r"u\1", t.strip()) for t in [*(t for _, t in args), result or ""]]
+            # And the one for a brain float.
+            types = [re.sub(r"\bp(\d+)\b", r"u\1", t.strip()).replace("bfloat16_t", "core::num::f16b") for t in [*(t for _, t in args), result or ""]]
             # LLVM cannot select what these are in LLVM's IR, so stock does not build.
             if re.match(r"vcvth_n_f16_[su]\d", name):
                 skipped[name] = "a feature LLVM has no instruction for"
@@ -236,8 +333,10 @@ def portable(half):
                 add("to_bits", [V], f"[u{w}; {n}]", "a.to_bits().to_array()", t, n)
                 for op in ("is_nan", "is_sign_negative", "is_normal", "is_subnormal", "is_finite"):
                     add(op, [V], I, f"a.{op}().to_simd().to_array()", t, n)
-                add("simd_min", [V, V], V, "a.simd_min(b).to_array()", t, n)
-                add("simd_max", [V, V], V, "a.simd_max(b).to_array()", t, n)
+                # Of zeros of either sign either may be it: LLVM's choice for these is by how it widens them.
+                zero = " + Simd::splat(0.0)" if t == "f16" else ""
+                add("simd_min", [V, V], V, f"(a.simd_min(b){zero}).to_array()", t, n)
+                add("simd_max", [V, V], V, f"(a.simd_max(b){zero}).to_array()", t, n)
                 add("copysign", [V, V], V, "a.copysign(b).to_array()", t, n)
                 for op in ("reduce_sum", "reduce_product", "reduce_min", "reduce_max"):
                     add(op, [V], t, f"a.{op}()", t, n)
@@ -272,16 +371,33 @@ def portable(half):
     return "\n".join(source), out
 
 
+def index_of(name, args):
+    """Which operand of a gather or a scatter says where."""
+    if "scatter" in name:
+        return 2 if "mask" in name else 1
+    return next(k for k, t in enumerate(args) if k >= (2 if "mask" in name and "512" in name or "mmask" in name else 1 if "mask" in name else 0) and t.startswith("__m") and t.endswith("i"))
+
+
 def program(features, found, portable_source):
-    lines = [f"#![feature(f16, portable_simd, {', '.join(sorted(features))})]", "#![allow(internal_features, unused)]", PRELUDE, portable_source]
+    lines = [f"#![feature(f16, f16b, portable_simd, {', '.join(sorted(features))})]", "#![allow(internal_features, unused)]",
+             PRELUDE.replace("ARCH", "x86_64" if host.X64 else "aarch64"), portable_source]
     cases = []
     for name, (enabled, args, result, choices) in sorted(found.items()):
         for choice in choices:
             given = f"::<{', '.join(map(str, choice))}>" if choice else ""
-            lines.append(f'#[target_feature(enable = "{",".join(sorted(enabled | {"neon"}))}")]\n#[inline(never)]\nunsafe fn c{len(cases)}(r: &mut Random, d: &mut Digest) {{')
+            lines.append(f'#[target_feature(enable = "{",".join(sorted(enabled | ({"sse2"} if host.X64 else {"neon"})))}")]\n#[inline(never)]\nunsafe fn c{len(cases)}(r: &mut Random, d: &mut Digest) {{')
             values, after = [], []
             for k, t in enumerate(args):
-                if t.startswith("*"):
+                if t.startswith("&"):
+                    bits, real = kind(t)
+                    lines.append(f"    let mut a{k}: {t.removeprefix('&').removeprefix('mut ')} = r.get({bits}, {str(real).lower()});")
+                    values.append(f"{'&mut ' if 'mut' in t else '&'}a{k}")
+                    after.append(f"    d.put(r, a{k}, {bits}, {str(real).lower()});")
+                elif (m := re.search(r"i(32|64)(?:ext\w+)?(?:lo)?(?:gather|scatter)", name)) and t.startswith("__m") and t.endswith("i") and k == index_of(name, args):
+                    # A place in the memory there is.
+                    lines.append(f"    let a{k}: {t} = r.place({m[1]});")
+                    values.append(f"a{k}")
+                elif t.startswith("*"):
                     bits, real = kind(t.split()[-1])
                     lines.append(f"    let mut a{k}: Memory = r.get({bits}, {str(real).lower()});")
                     values.append(f"a{k}.0.as_mut_ptr().cast()")
@@ -322,16 +438,38 @@ def main():
     parser.add_argument("--arch", action="store_true", help="only std::arch")
     parser.add_argument("--portable", action="store_true", help="only std::simd")
     parser.add_argument("--no-half", action="store_true", help="leave out those of 16-bit floats")
+    parser.add_argument("--files", default="", help="on x86-64, a regular expression for the files of std::arch wanted")
+    parser.add_argument("--stock", default="3", help="the level stock is at")
+    parser.add_argument("--much", type=int, default=3000, help="how much to say of what does not build")
     opts = parser.parse_args()
-    features, found, skipped = functions(not opts.no_half)
-    source, ours = portable(not opts.no_half)
-    found = {} if opts.portable else found
-    found.update(ours if not opts.arch else {})
+    if not host.X64:
+        features, found, skipped = functions(not opts.no_half)
+        source, ours = portable(not opts.no_half)
+        found = {} if opts.portable else found
+        found.update(ours if not opts.arch else {})
+        return run(opts, "", features, found, skipped, source)
+    # A file of them at a time: there are thousands.
+    bad = []
+    for name in [] if opts.portable else x86_files(opts.files):
+        features, found, skipped = x86_functions(name)
+        if found and not run(opts, name, features, found, skipped, "", False):
+            bad.append(name)
+    if not opts.arch:
+        source, found = portable(not opts.no_half)
+        if not run(opts, "std::simd", set(), found, {}, source, False):
+            bad.append("std::simd")
+    if bad:
+        raise SystemExit(f"vectors differ: {' '.join(bad)}")
+
+
+def run(opts, title, features, found, skipped, source, stop=True):
     if opts.only:
         found = {n: f for n, f in found.items() if re.search(opts.only, n)}
+    if not found:
+        return True
     text, cases = program(features, found, source)
     backend = host.plugin(host.build_folder())
-    print(f"{len(found)} functions, {len(cases)} cases; {len(skipped)} left out", flush=True)
+    print(f"{title} {len(found)} functions, {len(cases)} cases; {len(skipped)} left out".lstrip(), flush=True)
     for name, why in skipped.items():
         if not why.startswith("a feature"):
             raise SystemExit(f"{name}: {why}")
@@ -349,22 +487,35 @@ def main():
             p = subprocess.run(["rustc", TOOLCHAIN, "-Awarnings", "-Ctarget-cpu=native", f"-Copt-level={level}", "-Ccodegen-units=16", *flags, source, "-o", path],
                                env=host.settings(dict(os.environ, **env)), capture_output=True, text=True, check=False)
             if p.returncode:
-                raise SystemExit(f"{name} does not build\n{p.stderr[:6000]}")
+                if stop:
+                    raise SystemExit(f"{name} does not build\n{p.stderr[:6000]}")
+                print(f"{name} does not build\n{p.stderr[:opts.much]}", flush=True)
+                return None
             p = subprocess.run([path], capture_output=True, text=True, check=False)
             lines = dict(line.rsplit(" ", 1) for line in p.stdout.splitlines())
             if p.returncode or len(lines) != len(cases):
-                raise SystemExit(f"{name} stops after {len(lines)} of {len(cases)}: {p.returncode} {cases[len(lines)] if len(lines) < len(cases) else ''}\n{p.stderr[:1000]}")
+                said = (f"{name} stops after {len(lines)} of {len(cases)}: {p.returncode} {cases[len(lines)] if len(lines) < len(cases) else ''}\n{p.stderr[:1000]}")
+                if stop:
+                    raise SystemExit(said)
+                print(said, flush=True)
+                return None
             return lines
 
-        stock = outcome("stock", 3)
+        stock = outcome("stock", opts.stock)
+        if stock is None:
+            return False
         bad = False
         for level in opts.levels.split(","):
             got = outcome(f"stogir-{level}", level, f"-Zcodegen-backend={backend}", SG_ONLY="1")
+            if got is None:
+                bad = True
+                continue
             wrong = [c for c in cases if got[c] != stock[c]]
             bad |= bool(wrong)
             print(f"-O{level}: {len(cases) - len(wrong)} of {len(cases)} the same", *[f"  {c}" for c in wrong[:60]], sep="\n" if wrong else "", flush=True)
-        if bad:
+        if bad and stop:
             raise SystemExit("vectors differ")
+        return not bad
 
 
 main()

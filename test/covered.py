@@ -28,7 +28,7 @@ args = parser.parse_args()
 tests = args.sources.resolve()
 base = {k: v for k, v in os.environ.items() if not k.startswith(("SG_", "DECLARATIVE_", "RUST", "CARGO", "LLVM_"))}
 base = host.settings(base)
-rustc = ["rustc", "+nightly-2026-08-20", "-Awarnings", *args.flags.split()]
+rustc = ["rustc", host.CHANNEL, "-Awarnings", *args.flags.split()]
 backend = "-Zcodegen-backend=" + str(host.plugin(build))
 
 

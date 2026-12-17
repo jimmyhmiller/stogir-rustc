@@ -255,7 +255,7 @@ export NEXT=/path/to/next.js
 export REV=2b87c1306e8b275e20b2325361c85e266a23c5a4
 export CHANNEL=nightly-2026-08-20
 export TARGET=aarch64-apple-darwin
-export PATH="${LLVM_PREFIX:-/opt/homebrew/opt/llvm}/bin:$PATH"
+export PATH="${LLVM_PREFIX:-$PWD/out/llvm/$(<rustc/nightly)}/bin:$PATH"
 cargo +"$CHANNEL" fetch --locked --target "$TARGET" --manifest-path rustc/examples/tokio/Cargo.toml
 git clone --local --no-checkout "$NEXT" out/scale-source
 git -C out/scale-source sparse-checkout set --cone .cargo crates turbopack scripts/send-trace-to-jaeger

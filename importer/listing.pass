@@ -8,13 +8,16 @@
 
 library
 
+use "native-backend.target" as target;
 use "rustc.assembler" as text;
 use "rustc.object" as object;
+use "rustc.objects" as objects;
 
 # What is at a place of a section, besides its bytes.
 const NAMED = 0;      # symbol `which`
 const FIXED = 1;      # an address that the linker fills in, as fix `which` says
 const LINE = 2;       # code of row `which` begins
+const WHAT = 3;       # code begins, or what is none, as symbol `which` says
 record Event {
   kind: i64;
   which: i64;
@@ -31,6 +34,8 @@ record Listing {
   events: list[Event];
   rows: list[Row];
   repeated: list[bool]; # of the symbols here: whether another has its name
+  twins: list[bool];    # and of the sections
+  more: bool;           # a mark was made where there was none
 }
 construct Listing as listing(reader: ref[text::Reader]);
 release Listing as free-listing!(l);
@@ -43,8 +48,9 @@ fn fix-at(l: ref[Listing], k: i64) -> ref[object::Fix] = element(address(address
 fn size-of(l: ref[Listing], p: i64) -> i64 = let x = part-at(l, p) in x.size;
 fn bytes-of(l: ref[Listing], p: i64) -> ref[u8] = object::contents(address(l, file), part-at(l, p));
 fn type-of(l: ref[Listing], p: i64) -> i64 = let x = part-at(l, p) in x.flags & 255;
-fn code?(l: ref[Listing], p: i64) -> bool = let x = part-at(l, p) in (x.flags & (PURE | SOME-CODE)) != 0;
-fn lines?(l: ref[Listing], p: i64) -> bool = let x = part-at(l, p) in x.name == "__debug_line";
+fn code?(l: ref[Listing], p: i64) -> bool = let x = part-at(l, p) in (x.flags & if(elf?(l), objects::CODE, PURE | SOME-CODE)) != 0;
+fn lines?(l: ref[Listing], p: i64) -> bool = let x = part-at(l, p) in x.name == "__debug_line" or x.name == ".debug_line";
+fn elf?(l: ref[Listing]) -> bool = l.file.elf;
 
 fn note!(l: ref[Listing], p: i64, at: i64, kind: i64, which: i64) -> void {
   bind { place = l.bases[p] + at; } {
@@ -60,9 +66,13 @@ fn event(l: ref[Listing], k: i64, kind: i64) -> i64 = choose {
 };
 fn event-at(l: ref[Listing], p: i64, at: i64, kind: i64) -> i64 = event(l, l.first[l.bases[p] + at], kind);
 
+# An assembler makes these names itself, of where in code there is none and where there is again.
+fn says-what?(name: String) -> bool = not(target::x64?()) and (name == "$d" or name == "$x");
 # Of a name an assembler would make the linker's business what is not: a way within
 # a function to where it begins goes to a label there too.
-fn mark!(l: ref[Listing], p: i64, at: i64, anyway: bool) -> void { when(anyway or event-at(l, p, at, NAMED) == 0) { put(borrow(l.marks), l.bases[p] + at, 1); }; }
+fn mark!(l: ref[Listing], p: i64, at: i64, anyway: bool) -> void {
+  when((anyway or event-at(l, p, at, NAMED) == 0) and l.marks[l.bases[p] + at] == 0) { put(borrow(l.marks), l.bases[p] + at, 1); set l.more = true; };
+}
 # Which section the address `to` is in: a section's end is its own, if none begins there.
 fn part-of(l: ref[Listing], to: i64) -> i64 {
   bind { var r = 0 - 1; } {
@@ -74,6 +84,7 @@ fn part-of(l: ref[Listing], to: i64) -> i64 {
 fn place-in(l: ref[Listing], p: i64, to: i64) -> i64 = let x = part-at(l, p) in to - x.address;
 
 fn gather!(l: ref[Listing]) -> void {
+  when(elf?(l)) { settle!(l); };
   bind { var n = 0; } {
     for p in range(0, len(l.file.parts)) { push!(borrow(l.bases), n); set n = n + size-of(l, p) + 1; };
     for _k in range(0, n) { push!(borrow(l.first), 0); push!(borrow(l.marks), 0); };
@@ -81,18 +92,22 @@ fn gather!(l: ref[Listing]) -> void {
   bind { var names = list[String]; } {
     for y in l.file.symbols { push!(borrow(names), y.name); };
     text::note-repeated!(borrow(names), borrow(l.repeated));
+    clear!(borrow(names));
+    for x in l.file.parts { push!(borrow(names), x.name); };
+    text::note-repeated!(borrow(names), borrow(l.twins));
     free!(borrow(names));
   };
   for k in range(0, len(l.file.symbols)) {
     bind { y = symbol-at(l, k); } {
       when(y.part < 0 - 1) { panic("a symbol that is a number, as assembly"); };
-      when(y.part >= 0) { note!(l, y.part, y.at, NAMED, k); };
+      when(y.part >= 0 and len(y.name) > 0) { note!(l, y.part, y.at, if(elf?(l) and says-what?(y.name), WHAT, NAMED), k); };
     };
   };
   for k in range(0, len(l.file.fixes)) { bind { x = fix-at(l, k); } { note!(l, x.part, x.at, FIXED, k); }; };
   for k in range(0, len(l.file.fixes)) {
     bind { x = fix-at(l, k); } {
-      when(x.of-part) {
+      when(x.of-part and elf?(l)) { unless(code?(l, x.part) or lines?(l, x.part)) { mark-part!(l, x, 0); }; };
+      when(x.of-part and not(elf?(l))) {
         when(x.kind != object::FIX-ADDRESS or x.size != 8) { panic("how a section refers to another, as assembly"); };
         mark!(l, x.symbol, place-in(l, x.symbol, text::at-long(bytes-of(l, x.part), x.at)), false);
       };
@@ -100,7 +115,8 @@ fn gather!(l: ref[Listing]) -> void {
   };
   for p in range(0, len(l.file.parts)) {
     when(lines?(l, p)) { read-lines!(l, p); };
-    when(code?(l, p)) { go-through!(l, p, false); };
+    # What code goes to may be in the middle of what was read as an instruction there.
+    when(code?(l, p)) { set l.more = true; while(l.more) { set l.more = false; code!(l, p, false); }; };
   };
   # The labels have numbers in the order they are met in.
   bind { var n = 0; } {
@@ -131,11 +147,14 @@ fn character!(l: ref[Listing], c: i64) -> void {
     else => do { say!(l, "\\"); number!(l, (c >> 6) & 7); number!(l, (c >> 3) & 7); number!(l, c & 7); };
   };
 }
-fn label!(l: ref[Listing], n: i64) -> void { say!(l, "LBB"); number!(l, n); }
-# What is at a place: by a name, if it has one.
+# A label of the file's own, which it has no symbol for.
+fn own(l: ref[Listing]) -> String = if(elf?(l), ".LBB", "LBB");
+fn label!(l: ref[Listing], n: i64) -> void { say!(l, own(l)); number!(l, n); }
+# What is at a place: by a name, if it has one. In ELF a name may be another's in the
+# end, and what is said of a place in a section is not.
 fn named!(l: ref[Listing], p: i64, at: i64) -> void {
   bind { k = event-at(l, p, at, NAMED); } {
-    if(k != 0, symbol-name!(l, l.events[k - 1].which), label!(l, l.marks[l.bases[p] + at]));
+    if(k != 0 and not(elf?(l)), symbol-name!(l, l.events[k - 1].which), label!(l, l.marks[l.bases[p] + at]));
   };
 }
 # Symbol `k`. Several that no other file knows may have one name in a file, as each
@@ -178,6 +197,7 @@ fn also-said!(l: ref[Listing], flags: i64, bit: i64, what: String, first: bool) 
 }
 fn section!(l: ref[Listing], p: i64) -> void {
   bind { x = part-at(l, p); var first = true; } {
+    if(elf?(l), elf-section!(l, p), do {
     say!(l, "\t.section\t"); say!(l, x.segment); say!(l, ","); say!(l, x.name); say!(l, ","); say!(l, type-said(x.flags & 255));
     set first = also-said!(l, x.flags, PURE, "pure_instructions", first);
     set first = also-said!(l, x.flags, 0x40000000, "no_toc", first);
@@ -186,6 +206,7 @@ fn section!(l: ref[Listing], p: i64) -> void {
     set first = also-said!(l, x.flags, 0x08000000, "live_support", first);
     set first = also-said!(l, x.flags, 0x04000000, "self_modifying_code", first);
     set first = also-said!(l, x.flags, 0x02000000, "debug", first);
+    });
     say!(l, "\n\t.p2align\t"); number!(l, log-2(x.align)); say!(l, "\n");
   };
 }
@@ -193,12 +214,13 @@ fn log-2(n: i64) -> i64 = if(n <= 1, 0, 1 + log-2(n >> 1));
 
 fn told!(l: ref[Listing], what: String, name: String) -> void { say!(l, "\t."); say!(l, what); say!(l, "\t"); name!(l, name); say!(l, "\n"); }
 fn symbol!(l: ref[Listing], k: i64) -> void {
-  bind { y = symbol-at(l, k); } {
+  bind { y = symbol-at(l, k); } { if(elf?(l), elf-symbol!(l, k), do {
     when(y.outside) { told!(l, "globl", y.name); };
     when(y.hidden) { told!(l, "private_extern", y.name); };
     when(y.weak) { told!(l, "weak_definition", y.name); };
     when(y.kept) { told!(l, "no_dead_strip", y.name); };
-    symbol-name!(l, k); say!(l, ":\n");
+    when(y.within) { say!(l, "\t.alt_entry\t"); symbol-name!(l, k); say!(l, "\n"); };
+    }); symbol-name!(l, k); say!(l, ":\n");
   };
 }
 # What is said before the byte at a place.
@@ -232,15 +254,25 @@ fn variant(kind: i64) -> i64 = choose {
   else => 0 - 1;
 };
 # The instructions of a section: where they go to is marked, or their text is said.
+fn code!(l: ref[Listing], p: i64, saying: bool) -> void { if(target::x64?(), go-through-x64!(l, p, saying), go-through!(l, p, saying)); }
 fn go-through!(l: ref[Listing], p: i64, saying: bool) -> void {
-  bind { r = l.reader; b = bytes-of(l, p); size = size-of(l, p); var at = 0; var label = list[u8]; } {
+  bind { r = l.reader; b = bytes-of(l, p); size = size-of(l, p); var at = 0; var is-code = true; var label = list[u8]; } {
     while(at < size) {
       when(saying) { before!(l, p, at); };
-      bind { k = event-at(l, p, at, FIXED); whole = at + WORD <= size; } {
-        if(not(whole) or (k != 0 and variant(fix-of(l, k).kind) < 0), do {
+      bind { what = event-at(l, p, at, WHAT); } { when(what != 0) { set is-code = symbol-at(l, l.events[what - 1].which).name == "$x"; }; };
+      bind { k = event-at(l, p, at, FIXED); whole = at + WORD <= size; } { choose {
+        elf?(l) and k != 0 and whole and way-before(fix-of(l, k).kind) != IN-DATA => do {
+          bind { x = fix-of(l, k); } {
+            when(x.of-part and not(saying)) { mark-part!(l, x, 0); };
+            when(saying) { addressed!(l, x, offset(b, at), at, borrow(label)); };
+          };
+          set at = at + WORD;
+        };
+        not(whole) or not(is-code) or (k != 0 and (elf?(l) or variant(fix-of(l, k).kind) < 0)) => do {
           when(saying) { data!(l, p, at, next-event(l, p, at)); };
           set at = next-event(l, p, at);
-        }, do {
+        };
+        else => do {
           set r.symbol = as[ref[i8]](typed[u64](0));
           set r.label = as[ref[i8]](typed[u64](0));
           when(k != 0) {
@@ -259,17 +291,277 @@ fn go-through!(l: ref[Listing], p: i64, saying: bool) -> void {
                when(n == WORD and k == 0 and r.to >= 0 and r.to <= size) { mark!(l, p, r.to, true); });
           };
           set at = at + WORD;
-        });
-      };
+        };
+      }; };
     };
     when(saying) { before!(l, p, size); };
     free!(borrow(label));
   };
 }
+# An instruction with an address as ELF has them: the assembler is given that in its
+# own words, in place of a name that LLVM is told.
+fn addressed!(l: ref[Listing], x: ref[object::Fix], b: ref[u8], at: i64, room: mut[list[u8]]) -> void {
+  bind { r = l.reader; } {
+    if(way(x.kind) == CALLS-FOR-THREADS, do {
+      say!(l, "\t.tlsdesccall "); address!(l, x, 0); say!(l, "\n");
+      set r.symbol = as[ref[i8]](typed[u64](0)); set r.label = as[ref[i8]](typed[u64](0));
+      text::read-instruction!(r, b, WORD, at); say!(l, text::line-read(r));
+    }, do {
+      set r.symbol = text::c-name(borrow(room), HERE, 0 - 1); set r.label = as[ref[i8]](typed[u64](0)); set r.plus = 0; set r.kind = 0;
+      text::read-instruction!(r, b, WORD, at);
+      bind { line = text::line-read(r); } { bind { k = text::place-of(line, HERE); } {
+        when(k < 0) { panic("an address in an instruction that has none, as assembly:{}", line); };
+        say!(l, text::piece(line, 0, k)); address!(l, x, 0); say!(l, text::piece(line, k + len(HERE), len(line)));
+      }; };
+    });
+    say!(l, "\n");
+  };
+}
 fn fix-of(l: ref[Listing], k: i64) -> ref[object::Fix] = fix-at(l, l.events[k - 1].which);
 fn label-there(l: ref[Listing], p: i64, to: i64, room: mut[list[u8]]) -> ref[i8] {
   when(to > size-of(l, p)) { panic("code goes to what is no part of it"); };
-  text::c-label(borrow(room), "LBB", l.marks[l.bases[p] + to]);
+  text::c-label(borrow(room), own(l), l.marks[l.bases[p] + to]);
+}
+
+# ---------------------------------------------------------------- code of x86-64
+
+const LONGEST = 15;
+const HERE = "SG.HERE";
+# The instructions of a section, each as long as it is: how long is known once it is
+# read, and then what address is in it. The assembler is given that in its own words,
+# in place of a name that LLVM is told. What cannot be said so is said in bytes.
+fn go-through-x64!(l: ref[Listing], p: i64, saying: bool) -> void {
+  bind { r = l.reader; b = bytes-of(l, p); size = size-of(l, p); var at = 0; var label = list[u8]; var here = list[u8]; } {
+    while(at < size) {
+      when(saying) { before!(l, p, at); };
+      set r.symbol = as[ref[i8]](typed[u64](0)); set r.label = as[ref[i8]](typed[u64](0));
+      bind { n = text::read-instruction!(r, offset(b, at), min(LONGEST, size - at), at); } {
+        bind { k = first-fix(l, p, at, at + max(n, 1)); to = r.to; inside = named-inside(l, p, at, at + n); } { choose {
+          # It is none, if something is said to be in the middle of it.
+          inside != 0 => do { when(saying) { in-bytes!(l, p, at, inside); }; set at = inside; };
+          n > 1 and fills?(b, at) => do { when(saying) { in-bytes!(l, p, at, at + n); }; set at = at + n; };
+          n == 0 => do {
+            when(k != 0) { bind { x = fix-of(l, k); } { when(x.of-part and not(saying)) { mark-part!(l, x, 0); }; }; };
+            set at = if(saying, data!(l, p, at, at + 1), at + if(k == 0, 1, bind { x = fix-of(l, k); } { x.size; }));
+          };
+          k == 0 => do {
+            when(to >= 0 and not(saying)) { mark!(l, p, to, true); };
+            when(saying) {
+              when(to >= 0) {
+                set r.label = label-there(l, p, to, borrow(label)); text::read-instruction!(r, offset(b, at), n, at);
+                when(long-way?(b, at)) { say!(l, "\t{disp32}"); };
+              };
+              say!(l, text::line-read(r)); say!(l, "\n");
+            };
+            set at = at + n;
+            when(table-there(b, at) != NO-TABLE) { when(saying) { before!(l, p, at); }; set at = table!(l, p, at, table-there(b, at), saying); };
+          };
+          else => bind { x = fix-of(l, k); } { bind { past = at + n - x.at; } {
+            when(x.of-part and not(saying)) { mark-part!(l, x, past); };
+            when(saying) {
+              set r.symbol = text::c-name(borrow(here), HERE, 0 - 1); set r.place = x.at - at; set r.plus = 0; set r.kind = 0;
+              text::read-instruction!(r, offset(b, at), n, at);
+              bind { line = text::line-read(r); } { bind { k = text::place-of(line, HERE); } {
+                if(k < 0 or first-fix(l, p, x.at + 1, at + n) != 0, in-bytes!(l, p, at, at + n), do {
+                  when(x.of-part and long-way?(b, at)) { say!(l, "\t{disp32}"); };
+                  say!(l, text::piece(line, 0, k)); address!(l, x, past); say!(l, text::piece(line, k + len(HERE), len(line))); say!(l, "\n");
+                });
+              }; };
+            };
+            set at = at + n;
+          }; };
+        }; };
+      };
+    };
+    when(saying) { before!(l, p, size); };
+    free!(borrow(label)); free!(borrow(here));
+  };
+}
+# Where the cases of a switch are is in a table after the jump by it (x64.lower), and
+# says how far each is from the table, or from what comes after its place there. Both
+# end in add r11, r10 / jmp r11, and before that load r10 from where `lea r11` found.
+const NO-TABLE = 0;
+const FROM-TABLE = 1;
+const FROM-ITSELF = 2;
+fn table-there(b: ref[u8], at: i64) -> i64 = choose {
+  at < 21 or text::at-word(b, at - 4) != 0xE3FF41D3 => NO-TABLE;
+  finds-table?(b, at - 17, 10) => FROM-TABLE;
+  finds-table?(b, at - 21, 18) => FROM-ITSELF;
+  else => NO-TABLE;
+};
+fn finds-table?(b: ref[u8], at: i64, by: i64) -> bool = (text::at-word(b, at) & 0xFFFFFF) == 0x1D8D4C and text::at-word(b, at + 3) == by;
+# No case is in the table, so that ends where the first of them after it begins.
+fn table!(l: ref[Listing], p: i64, from: i64, kind: i64, saying: bool) -> i64 {
+  bind { b = bytes-of(l, p); var at = from; var end = size-of(l, p); } {
+    when(not(saying) and kind == FROM-TABLE) { mark!(l, p, from, true); };
+    while(at + 4 <= end) {
+      bind { to = sign-32(text::at-word(b, at)) + if(kind == FROM-TABLE, from, at + 4); } {
+        when(to < 0 or to > size-of(l, p) or first-fix(l, p, at, at + 4) != 0) { panic("what is after a jump by a table is none"); };
+        when(to > at) { set end = min(end, to); };
+        if(saying, do {
+          when(at != from) { before!(l, p, at); };
+          say!(l, "\t.long\t"); named!(l, p, to); say!(l, "-"); if(kind == FROM-TABLE, named!(l, p, from), say!(l, ".-4")); say!(l, "\n");
+        }, mark!(l, p, to, true));
+      };
+      set at = at + 4;
+    };
+    at;
+  };
+}
+# The first place between that something is said to be at, or 0.
+fn named-inside(l: ref[Listing], p: i64, from: i64, to: i64) -> i64 {
+  bind { var r = 0; } {
+    for at in range(from + 1, to) { when(r == 0 and (l.marks[l.bases[p] + at] != 0 or event-at(l, p, at, NAMED) != 0)) { set r = at; }; };
+    r;
+  };
+}
+# An instruction that does nothing is as long as there is room to fill: any number of
+# prefixes and then 0F 1F, or 90.
+fn fills?(b: ref[u8], at: i64) -> bool {
+  bind { var k = at; } {
+    while(text::at-byte(b, k) == 0x66 or text::at-byte(b, k) == 0x2E) { set k = k + 1; };
+    text::at-byte(b, k) == 0x90 or (text::at-byte(b, k) == 0x0F and text::at-byte(b, k + 1) == 0x1F);
+  };
+}
+# A jump that says how far in four bytes, where one might do.
+fn long-way?(b: ref[u8], at: i64) -> bool = text::at-byte(b, at) == 0xE9 or (text::at-byte(b, at) == 0x0F and (text::at-byte(b, at + 1) & 0xF0) == 0x80);
+fn first-fix(l: ref[Listing], p: i64, from: i64, to: i64) -> i64 {
+  bind { var k = 0; } { for at in range(from, to) { when(k == 0) { set k = event-at(l, p, at, FIXED); }; }; k; };
+}
+fn in-bytes!(l: ref[Listing], p: i64, from: i64, to: i64) -> void {
+  bind { var at = from; b = bytes-of(l, p); } {
+    while(at < to) {
+      bind { k = event-at(l, p, at, FIXED); } {
+        if(k != 0, set at = elf-filled!(l, fix-of(l, k), to - at), do { say!(l, "\t.byte\t"); number!(l, text::at-byte(b, at)); say!(l, "\n"); set at = at + 1; });
+      };
+    };
+  };
+}
+
+# ---------------------------------------------------------------- ELF
+
+# What a name that only this file has the use of names is told by its section, and
+# how many bytes each address has.
+fn settle!(l: ref[Listing]) -> void {
+  for k in range(0, len(l.file.fixes)) {
+    bind { x = fix-at(l, k); } {
+      set x.size = size-said(x.kind);
+      unless(x.of-part) {
+        bind { y = symbol-at(l, x.symbol); } {
+          when(len(y.name) == 0) {
+            when(y.part < 0) { panic("an address of nothing, as assembly"); };
+            set x.of-part = true; set x.symbol = y.part; set x.plus = x.plus + y.at;
+          };
+        };
+      };
+    };
+  };
+}
+# The linker's numbers: how many bytes, whether it counts from the place itself, and
+# what the assembler has after the name, or before it.
+fn way(kind: i64) -> i64 = kind - object::OF-FORMAT;
+fn size-said(kind: i64) -> i64 = let k = way(kind) in choose {
+  not(target::x64?()) => if(way-before(kind) != IN-DATA or k == 258 or k == 261 or k == 314, 4, 8);
+  k == 1 or k == 17 or k == 18 or k == 24 => 8;
+  k == 2 or k == 4 or (k >= 9 and k <= 11) or (k >= 19 and k <= 23) or k == 41 or k == 42 => 4;
+  else => no-number("a way to have an address, as assembly", k);
+};
+fn no-number(what: String, n: i64) -> i64 { panic("{}: {}", what, n); n; }
+fn from-itself?(kind: i64) -> bool = let k = way(kind) in if(not(target::x64?()), k == 260 or k == 261, k == 2 or k == 4 or k == 9 or k == 19 or k == 20 or k == 22 or k == 24 or k == 41 or k == 42);
+# On AArch64 what is no part of an instruction is data, of which some is only so said.
+const IN-DATA = ".word";
+const CALLS-FOR-THREADS = 569;
+fn way-before(kind: i64) -> String = let k = way(kind) in choose {
+  target::x64?() => "";
+  k == 257 or k == 258 or k == 260 or k == 261 or k == 314 or k == 1029 => IN-DATA;
+  k == 263 => ":abs_g0:"; k == 264 => ":abs_g0_nc:"; k == 265 => ":abs_g1:"; k == 266 => ":abs_g1_nc:";
+  k == 267 => ":abs_g2:"; k == 268 => ":abs_g2_nc:"; k == 269 => ":abs_g3:";
+  k == 270 => ":abs_g0_s:"; k == 271 => ":abs_g1_s:"; k == 272 => ":abs_g2_s:";
+  k == 273 or k == 274 or k == 275 or k == 279 or k == 280 or k == 282 or k == 283 => "";
+  k == 276 => ":pg_hi21_nc:";
+  k == 277 or k == 278 or k == 284 or k == 285 or k == 286 or k == 299 => ":lo12:";
+  k == 311 => ":got:"; k == 312 => ":got_lo12:";
+  k == 541 => ":gottprel:"; k == 542 => ":gottprel_lo12:";
+  k == 549 => ":tprel_hi12:"; k == 550 => ":tprel_lo12:"; k == 551 => ":tprel_lo12_nc:";
+  k == 562 => ":tlsdesc:"; k == 563 or k == 564 => ":tlsdesc_lo12:";
+  k == CALLS-FOR-THREADS => "";
+  else => no-text("this way to have an address, as assembly");
+};
+fn way-around(kind: i64) -> String = let k = way(kind) in choose { target::x64?() => ""; k == 314 => "%pltpcrel("; k == 1029 => "%dtprel("; else => ""; };
+fn way-said(kind: i64) -> String = let k = way(kind) in choose {
+  not(target::x64?()) => "";
+  k == 4 => "@PLT";
+  k == 9 or k == 41 or k == 42 => "@GOTPCREL";
+  k == 17 or k == 21 => "@DTPOFF";
+  k == 18 or k == 23 => "@TPOFF";
+  k == 19 => "@TLSGD";
+  k == 20 => "@TLSLD";
+  k == 22 => "@GOTTPOFF";
+  else => "";
+};
+# The address that `x` puts in, `past` bytes before the end of the instruction it is in.
+fn plus-there(x: ref[object::Fix], past: i64) -> i64 = x.plus + if(from-itself?(x.kind), past, 0);
+fn mark-part!(l: ref[Listing], x: ref[object::Fix], past: i64) -> void { mark!(l, x.symbol, plus-there(x, past), true); }
+fn address!(l: ref[Listing], x: ref[object::Fix], past: i64) -> void {
+  when(way-before(x.kind) != IN-DATA) { say!(l, way-before(x.kind)); };
+  say!(l, way-around(x.kind));
+  if(x.of-part, do { named!(l, x.symbol, plus-there(x, past)); say!(l, way-said(x.kind)); },
+     do { symbol-name!(l, x.symbol); say!(l, way-said(x.kind)); plus!(l, plus-there(x, past)); });
+  when(way-around(x.kind) != "") { say!(l, ")"); };
+}
+fn elf-filled!(l: ref[Listing], x: ref[object::Fix], past: i64) -> i64 {
+  say!(l, if(x.size == 8, "\t.quad\t", "\t.long\t"));
+  address!(l, x, past);
+  when(from-itself?(x.kind)) {
+    when(past != 0) { number!(l, 0 - past); };
+    # Those through a table are from the place as they are said.
+    when(way(x.kind) == 2 or way(x.kind) == 4 or way(x.kind) == 24 or not(target::x64?())) { say!(l, "-."); };
+  };
+  say!(l, "\n");
+  x.at + x.size;
+}
+
+fn letter!(l: ref[Listing], flags: i64, bit: i64, letter: String) -> i64 { when((flags & bit) != 0) { say!(l, letter); }; flags & (0 - 1 - bit); }
+fn elf-type(t: i64) -> String = choose {
+  t == 0 => "progbits";
+  t == objects::ZEROS => "nobits";
+  t == objects::FIRST-CALLS => "init_array";
+  t == objects::LAST-CALLS => "fini_array";
+  t == objects::FRAMES => "unwind";
+  t == objects::NOTE => "note";
+  else => no-text("a type of section, as assembly");
+};
+# Sections of one name have each a number besides, which is in the text alone.
+fn elf-section!(l: ref[Listing], p: i64) -> void {
+  bind { x = part-at(l, p); var flags = x.flags & (0 - 1 - objects::TYPE); } {
+    say!(l, "\t.section\t"); name!(l, x.name); say!(l, ",\"");
+    set flags = letter!(l, flags, objects::LOADED, "a");
+    set flags = letter!(l, flags, objects::WRITABLE, "w");
+    set flags = letter!(l, flags, objects::CODE, "x");
+    set flags = letter!(l, flags, 0x10, "M");
+    set flags = letter!(l, flags, 0x20, "S");
+    set flags = letter!(l, flags, objects::EACH-THREADS, "T");
+    when(x.group != 0) { say!(l, "G"); };
+    set flags = letter!(l, flags, objects::KEPT-SECTION, "R");
+    set flags = letter!(l, flags, objects::LEFT-OUT, "e");
+    when(flags != 0) { panic("flags {} of section {}, as assembly", flags, x.name); };
+    say!(l, "\",@"); say!(l, elf-type(x.flags & objects::TYPE));
+    when((x.flags & 0x10) != 0) { say!(l, ","); number!(l, x.entry); };
+    when(x.group != 0) { say!(l, ","); symbol-name!(l, x.group - 1); when(x.once) { say!(l, ",comdat"); }; };
+    when(l.twins[p]) { say!(l, ",unique,"); number!(l, p + 1); };
+  };
+}
+fn elf-told!(l: ref[Listing], what: String, k: i64) -> void { say!(l, "\t."); say!(l, what); say!(l, "\t"); symbol-name!(l, k); }
+fn elf-symbol!(l: ref[Listing], k: i64) -> void {
+  bind { y = symbol-at(l, k); } {
+    when(y.outside) { elf-told!(l, if(y.weak, "weak", "globl"), k); say!(l, "\n"); };
+    when(y.seen != 0) { elf-told!(l, if(y.seen == 1, "internal", if(y.seen == 2, "hidden", "protected")), k); say!(l, "\n"); };
+    when(y.type != 0) {
+      elf-told!(l, "type", k);
+      say!(l, choose { y.type == 1 => ",@object\n"; y.type == 2 => ",@function\n"; y.type == 6 => ",@tls_object\n"; y.type == 10 => ",@gnu_indirect_function\n"; else => no-text("a type of symbol, as assembly"); });
+    };
+    when(y.size != 0) { elf-told!(l, "size", k); say!(l, ", "); number!(l, y.size); say!(l, "\n"); };
+  };
 }
 
 # ---------------------------------------------------------------- data
@@ -290,7 +582,7 @@ fn data-in!(l: ref[Listing], p: i64) -> void {
 # What is from `at` on, to `to` or the end of an address there; where that is.
 fn data!(l: ref[Listing], p: i64, at: i64, to: i64) -> i64 {
   bind { k = event-at(l, p, at, FIXED); } {
-    if(k != 0, filled!(l, p, at, k), do {
+    if(k != 0, if(elf?(l), elf-filled!(l, fix-of(l, k), 0), filled!(l, p, at, k)), do {
       if(object::empty?(part-at(l, p)), do { say!(l, "\t.space\t"); number!(l, to - at); say!(l, "\n"); }, plain-data!(l, bytes-of(l, p), at, to));
       to;
     });
@@ -344,11 +636,15 @@ fn plain-data!(l: ref[Listing], b: ref[u8], from: i64, to: i64) -> void {
 fn read-lines!(l: ref[Listing], p: i64) -> void {
   bind { b = bytes-of(l, p); size = size-of(l, p); var at = 0; } {
     while(at < size) {
-      bind { end = at + 4 + text::at-word(b, at); begin = at + 10 + text::at-word(b, at + 6); } {
-        files!(l, b, at + 15 + text::at-byte(b, at + 15));
-        read-rows!(l, p, b, begin, end, text::at-byte(b, at + 15));
-        set at = end;
-      };
+      # Version 5 says first how wide an address is, and those before 4 nothing of
+      # several operations in an instruction.
+      bind { version = text::at-byte(b, at + 4); } { bind { length = at + if(version >= 5, 8, 6); } {
+        bind { end = at + 4 + text::at-word(b, at); begin = length + 4 + text::at-word(b, length); base = length + if(version >= 4, 9, 8); } {
+          bind { names = base + text::at-byte(b, base); } { if(version >= 5, all-files!(l, b, names), files!(l, b, names)); };
+          read-rows!(l, p, b, begin, end, text::at-byte(b, base));
+          set at = end;
+        };
+      }; };
     };
   };
 }
@@ -367,6 +663,27 @@ fn files!(l: ref[Listing], b: ref[u8], from: i64) -> void {
     };
   };
 }
+# Those of version 5, as dwarf.pass writes them: what is said of a directory and of a
+# file, the one there is of the first, and the unit's own file before the others.
+fn all-files!(l: ref[Listing], b: ref[u8], from: i64) -> void {
+  unless(text::at-word(b, from) == 0x01080101) { panic("directories in a table of lines, as assembly"); };
+  bind { directory = text::text-at(b, from + 4, 1 << 30); } {
+    bind { count = from + 4 + len(directory) + 1 + 5; } {
+      bind { var at = count + text::length-at(b, count); } {
+        for n in range(0, text::unsigned-at(b, count)) {
+          bind { name = text::text-at(b, at, 1 << 30); } {
+            say!(l, "\t.file\t"); number!(l, n); say!(l, " ");
+            when(n == 0) { quoted!(l, directory); say!(l, " "); };
+            quoted!(l, name); say!(l, "\n");
+            set at = at + len(name) + 2;
+            text::forget(name);
+          };
+        };
+      };
+    };
+    text::forget(directory);
+  };
+}
 const LINE-BASE = 0 - 5;
 const LINE-RANGE = 14;
 fn read-rows!(l: ref[Listing], table: i64, b: ref[u8], from: i64, end: i64, base: i64) -> void {
@@ -381,7 +698,7 @@ fn read-rows!(l: ref[Listing], table: i64, b: ref[u8], from: i64, end: i64, base
           op == 0 => do {
             bind { what = text::at-byte(b, past); } { choose {
               what == 1 => do { set pc = 0; set file = 1; set line = 1; set column = 0; set opens = false; };
-              what == 2 => bind { x = fix-of(l, must(event-at(l, table, past + 1, FIXED))); to = text::at-long(b, past + 1); } {
+              what == 2 => bind { x = fix-of(l, must(event-at(l, table, past + 1, FIXED))); to = if(elf?(l), x.plus, text::at-long(b, past + 1)); } {
                 if(x.of-part, do { set part = x.symbol; set pc = place-in(l, part, to); },
                    bind { y = symbol-at(l, x.symbol); } { set part = y.part; set pc = y.at + to; });
               };
@@ -419,12 +736,23 @@ fn write!(l: ref[Listing], bytes: ref[u8], size: i64) -> i64 {
     when(o.system != 0) {
       say!(l, "\t.build_version "); say!(l, system(o.system)); say!(l, ", "); number!(l, o.version >> 16); say!(l, ", "); number!(l, (o.version >> 8) & 255); say!(l, "\n");
     };
+    when(target::x64?() and text::intels?(l.reader)) { say!(l, "\t.intel_syntax noprefix\n"); };
     gather!(l);
-    for k in range(0, len(o.symbols)) { bind { y = symbol-at(l, k); } { when(y.part < 0 and y.optional) { told!(l, "weak_reference", y.name); }; }; };
-    for p in range(0, len(o.parts)) {
-      unless(lines?(l, p)) { section!(l, p); if(code?(l, p), go-through!(l, p, true), data-in!(l, p)); };
+    for k in range(0, len(o.symbols)) {
+      bind { y = symbol-at(l, k); } {
+        when(y.part < 0 and y.optional) { told!(l, if(o.elf, "weak", "weak_reference"), y.name); };
+        when(y.part < 0 and y.hidden and o.elf) { told!(l, "hidden", y.name); };
+      };
     };
-    say!(l, ".subsections_via_symbols\n");
+    for p in range(0, len(o.parts)) {
+      choose {
+        not(lines?(l, p)) => do { section!(l, p); if(code?(l, p), code!(l, p, true), data-in!(l, p)); };
+        # The assembler makes it, and it begins where others say it does.
+        o.elf => do { section!(l, p); when(l.marks[l.bases[p]] != 0) { label!(l, l.marks[l.bases[p]]); say!(l, ":\n"); }; };
+        else => do { };
+      };
+    };
+    say!(l, if(o.elf, "\t.section\t\".note.GNU-stack\",\"\",@progbits\n", ".subsections_via_symbols\n"));
     len(l.out);
   };
 }

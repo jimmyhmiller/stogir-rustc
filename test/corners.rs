@@ -20,13 +20,23 @@ fn hidden(a: u64, b: i32, c: f64, d: f32, p: *const u8) -> (u64, i32, f64, f32, 
     let (mut a, mut b, mut c, mut d, mut p) = (a, b, c, d, p);
     unsafe {
         asm!("/* {0} */", inout(reg) a, options(nomem, nostack, preserves_flags, pure));
-        asm!("/* {0} */ // and {1:w}", inout(reg) a, inout(reg) b, options(nostack));
-        asm!("# {0:d}\n  // {1:s} and {2}", inout(vreg) c, inout(vreg) d, inout(reg) p);
-        asm!("", inout("x3") a, inout("x4") b);
+        #[cfg(target_arch = "aarch64")]
+        {
+            asm!("/* {0} */ // and {1:w}", inout(reg) a, inout(reg) b, options(nostack));
+            asm!("# {0:d}\n  // {1:s} and {2}", inout(vreg) c, inout(vreg) d, inout(reg) p);
+            asm!("", inout("x3") a, inout("x4") b);
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            asm!("/* {0} */ # and {1:e}", inout(reg) a, inout(reg) b, options(nostack));
+            asm!("# {0}\n  # {1} and {2}", inout(xmm_reg) c, inout(xmm_reg) d, inout(reg) p);
+            asm!("", inout("rdx") a, inout("rcx") b);
+        }
     }
     (a, b, c, d, p)
 }
 
+#[cfg(target_arch = "aarch64")]
 #[inline(never)]
 fn vectors(a: [u8; 16], b: [f32; 4]) -> ([u8; 16], [f32; 4]) {
     use std::arch::aarch64::*;
@@ -38,6 +48,21 @@ fn vectors(a: [u8; 16], b: [f32; 4]) -> ([u8; 16], [f32; 4]) {
         let (mut p, mut q) = ([0; 16], [0.0; 4]);
         vst1q_u8(p.as_mut_ptr(), x);
         vst1q_f32(q.as_mut_ptr(), y);
+        (p, q)
+    }
+}
+#[cfg(target_arch = "x86_64")]
+#[inline(never)]
+fn vectors(a: [u8; 16], b: [f32; 4]) -> ([u8; 16], [f32; 4]) {
+    use std::arch::x86_64::*;
+    unsafe {
+        let mut x = _mm_loadu_si128(a.as_ptr().cast());
+        let mut y = _mm_loadu_ps(b.as_ptr());
+        asm!("/* {0} */", inout(xmm_reg) x, options(nomem, nostack, pure));
+        asm!("/* {0} {1} */", inout(xmm_reg) x, inout(xmm_reg) y);
+        let (mut p, mut q) = ([0; 16], [0.0; 4]);
+        _mm_storeu_si128(p.as_mut_ptr().cast(), x);
+        _mm_storeu_ps(q.as_mut_ptr(), y);
         (p, q)
     }
 }

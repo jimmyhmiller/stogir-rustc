@@ -28,7 +28,18 @@ for name in (
     env.pop(name, None)
 env = host.settings(env)
 target = host.TARGET
-channel = "+nightly-2026-08-20"
+channel = host.CHANNEL
+
+
+# The reference encoder, or the same in Node where that is what there is.
+NODE = """const z = require('zlib'), raw = require('fs').readFileSync(0)
+process.stdout.write(z.brotliCompressSync(raw, {params: {[z.constants.BROTLI_PARAM_QUALITY]: +process.argv[1]}}))"""
+
+
+def brotli(raw, quality):
+    found = shutil.which("brotli")
+    command = [found, "-q", str(quality), "-c"] if found else ["node", "-e", NODE, str(quality)]
+    return subprocess.check_output(command, input=raw)
 
 
 def compressed_cases():
@@ -45,7 +56,7 @@ def compressed_cases():
     cases = bytearray()
     for quality in (0, 4, 9, 11):
         for raw in samples:
-            packed = subprocess.check_output(["brotli", "-q", str(quality), "-c"], input=raw)
+            packed = brotli(raw, quality)
             cases.extend(struct.pack("<II", len(raw), len(packed)))
             cases.extend(raw)
             cases.extend(packed)

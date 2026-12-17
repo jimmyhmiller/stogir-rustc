@@ -36,18 +36,21 @@ fn thread-data(s: ref[held::State], zeros: bool) -> i64 {
     else => section(s, "", ".tdata", OF-THREAD);
   };
 }
-# What is called before the program is. ELF's linkers put those with a number in
-# their name first, in order.
-fn first-calls(s: ref[held::State], number: i64) -> i64 {
-  choose {
-    not(to::elf?(s.h)) => section(s, "__DATA", "__mod_init_func", 9);
-    number == NO-NUMBER => section(s, "", ".init_array", CALLED-FIRST);
-    else => section(s, "", first-name(number), CALLED-FIRST);
+# What is called before the program is, or after it. ELF's linkers put those with a
+# number in their name first, in order. One in a group has a section of its own.
+fn calls(s: ref[held::State], first: bool, number: i64, grouped: bool) -> i64 {
+  bind {
+    name = if(first, if(number == NO-NUMBER, ".init_array", llvm::padded-name(".init_array.", number, 5)), if(number == NO-NUMBER, ".fini_array", llvm::padded-name(".fini_array.", number, 5)));
+    flags = objects::LOADED | objects::WRITABLE | if(first, objects::FIRST-CALLS, objects::LAST-CALLS);
+  } {
+    choose {
+      not(to::elf?(s.h)) => section(s, "__DATA", "__mod_init_func", 9);
+      grouped => to::section(s.h, llvm::kept-name(""), llvm::kept-name(name), as[u32](flags));
+      else => section(s, "", name, flags);
+    };
   };
 }
 const NO-NUMBER = 65535;
-const CALLED-FIRST = objects::LOADED | objects::WRITABLE | objects::FIRST-CALLS;
-fn first-name(number: i64) -> String = llvm::padded-name(".init_array.", number, 5);
 
 # The module for LTO to read, where LLVM puts it. Linkers leave it out: Apple's by the
 # segment, which wants its second section wherever there is the first.
@@ -87,7 +90,7 @@ construct Goods as goods(code: bool, written: bool, thread: bool);
 # section of initializers is that whether it says so or not, and in ELF a name, from
 # which some sections have their types.
 fn said(s: ref[held::State], g: ref[llvm::LLVMOpaqueValue], text: String, what: Goods) -> i64 {
-  if(to::elf?(s.h), section(s, "", text, elf-flags(text, what)), bind {
+  if(to::elf?(s.h), if(not(llvm::nothing?(g)) and llvm::grouped?(g), to::section(s.h, llvm::kept-name(""), llvm::kept-name(text), as[u32](elf-flags(text, what))), section(s, "", text, elf-flags(text, what))), bind {
     kind = type-flags(llvm::part-of(text, 2)); more = attribute-flags(llvm::part-of(text, 3)); name = llvm::part-of(text, 1); } {
     if(kind < 0 or more < 0 or len(name) == 0 or len(name) > 16 or len(llvm::part-of(text, 0)) > 16,
        do { held::fault!(s, "section", g); 0; },

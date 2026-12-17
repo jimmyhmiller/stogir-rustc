@@ -15,7 +15,7 @@ import host
 root = Path(__file__).resolve().parents[1]
 build = Path(os.environ.get("SG_OUT", root.parent / "out/rustc"))
 target = host.TARGET
-channel = "+nightly-2026-08-20"
+channel = host.CHANNEL
 parser = argparse.ArgumentParser()
 parser.add_argument("--out", type=Path)
 parser.add_argument(
@@ -38,8 +38,7 @@ for name in (
 ):
     base.pop(name, None)
 base = host.settings(base)
-prefix = Path(base.get("LLVM_PREFIX", "/opt/homebrew/opt/llvm"))
-base["PATH"] = str(prefix / "bin") + os.pathsep + base["PATH"]
+base["PATH"] = str(host.LLVM / "bin") + os.pathsep + base["PATH"]
 
 
 def execute(cmd, env, expect_failure=False):
@@ -47,6 +46,13 @@ def execute(cmd, env, expect_failure=False):
     if bool(p.returncode) != expect_failure or "warning: stripping debug info" in p.stderr:
         raise SystemExit(f"Unexpected status {p.returncode} for {cmd}\n{p.stderr}\n{p.stdout}")
     return p.stderr if expect_failure else p.stdout
+
+
+# Only a tool as new as rustc's own LLVM reads its bitcode and profiles: the toolchain's, if it has it.
+tools = Path(execute(["rustc", channel, "--print", "target-libdir"], base).strip()).parent / "bin"
+disassembler, merger, reporter = (
+    tools / name if (tools / name).exists() else name for name in ("llvm-dis", "llvm-profdata", "llvm-cov")
+)
 
 
 def check_rustc(tmp, source, alone=False):
@@ -84,6 +90,53 @@ def check_rustc(tmp, source, alone=False):
     return results
 
 
+# How each machine's code and object files say what the checks below look for.
+SAID = {
+    "decrement": r"\bsub\s+[wx]\d+, [wx]\d+, #0x7\b",
+    "call through": r"\bblr\s+x\d+",
+    "table": "ARM64_RELOC_PAGE21",
+    "call": lambda last, name: rf":\s+{'b' if last else 'bl'}\s+[^\n]+\n\s*[0-9a-f]+:\s+ARM64_RELOC_BRANCH26\s+_{name}\b",
+    "literal": (r"ARM64_RELOC_PAGE(?:21|OFF12)\s+(l_\S+)", 2),
+    "name": "_",
+    "operations": ["ARM64_RELOC_TLVP_LOAD_PAGE21", "ARM64_RELOC_TLVP_LOAD_PAGEOFF12", "casal", "ldaddal", "isb", "xpaclri", "crc32b",
+                   "crc32x", "crc32cx", "frintn", "fsqrt", "fmadd"],
+    "startup": ["__text_startup", "__mod_init_func"],
+    "thread's": "DW_OP_form_tls_address",
+    "debug": b"__debug_info",
+    "source": "arm64",
+    "assembly": ["assembly.rs", "module_assembly.rs"],
+} if host.MAC else {
+    "decrement": r"\bsub\s+[wx]\d+, [wx]\d+, #0x7\b",
+    "call through": r"\bblr\s+x\d+",
+    "table": "R_AARCH64_ADD_ABS_LO12_NC",
+    "call": lambda last, name: rf":\s+{'b' if last else 'bl'}\s+[^\n]+\n\s*[0-9a-f]+:\s+R_AARCH64_(?:JUMP|CALL)26\s+{name}\b",
+    "literal": (r"R_AARCH64_(?:ADR_PREL_PG_HI21|\w+_LO12_NC)\s+(\S+)", 2),
+    "name": "",
+    # Without a machine said, no instruction later than the first AArch64's: two to change memory, not one.
+    "operations": ["R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21", "R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC", "ldaxr", "stlxr", "isb", "xpaclri", "crc32b",
+                   "crc32x", "crc32cx", "frintn", "fsqrt", "fmadd"],
+    "startup": [".text.startup", ".init_array"],
+    "thread's": None,  # Not every linker could fill it in, so stock's says none either.
+    "debug": b".debug_info",
+    "source": "arm64",
+    "assembly": ["assembly.rs", "module_assembly.rs"],
+} if not host.X64 else {
+    "decrement": r"\b(?:addl\s+\$-0x7|addl\s+\$0xfffffff9|subl\s+\$0x7|leal\s+-0x7\(|movl\s+\$0xfffffff9, %e\w+[^\n]*\n[^\n]*\baddl\s+\()",
+    "call through": r"\bcallq\s+\*",
+    "table": "R_X86_64_PC32",
+    "call": lambda last, name: rf":\s+{'jmp' if last else 'callq?'}\s+[^\n]+\n\s*[0-9a-f]+:\s+R_X86_64_PLT32\s+{name}\b",
+    "literal": (r"R_X86_64_PC32\s+(\S+?)-0x4", 1),
+    "name": "",
+    "operations": ["R_X86_64_(?:TPOFF32|GOTTPOFF|TLSGD)", r"lock\s+(?:[0-9a-f]+:\s+)?cmpxchg\w*", r"lock\s+(?:[0-9a-f]+:\s+)?xadd\w*", "pause", "crc32b", "crc32w", "crc32l", "crc32q", "sqrtsd",
+                   "cvtsd2si"],
+    "startup": [".text.startup", ".init_array"],
+    "thread's": "DW_OP_GNU_push_tls_address",
+    "debug": b".debug_info",
+    "source": "x64",
+    "assembly": ["assembly_x64.rs", "module_assembly_x64.rs", "conventions_x64.rs"],
+}
+
+
 def check_instructions(objects):
     asm = execute(["llvm-objdump", "--no-show-raw-insn", "-dr", *objects], base)
 
@@ -93,32 +146,32 @@ def check_instructions(objects):
             raise SystemExit(f"Missing generated function {name}")
         return block.group()
 
-    if not re.search(r"\bsub\s+[wx]\d+, [wx]\d+, #0x7\b", body("subtract_word")):
+    if not re.search(SAID["decrement"], body("subtract_word")):
         raise SystemExit("Expected an immediate decrement of a stored u32")
-    if "_memcpy" in body("lookup") or "ARM64_RELOC_PAGE21" not in body("lookup"):
+    if "memcpy" in body("lookup") or SAID["table"] not in body("lookup"):
         raise SystemExit("Read-only indexing must use the constant table directly")
     for name in ("change", "pass_to_caller"):
-        if "_memcpy" not in body(name):
+        if "memcpy" not in body(name):
             raise SystemExit(f"Missing independent writable copy in {name}")
     guarded = body("guarded_pair")
-    if "pair_helper" in guarded or len(re.findall(r"\bblr\s+x\d+", guarded)) != 2:
+    if "pair_helper" in guarded or len(re.findall(SAID["call through"], guarded)) != 2:
         raise SystemExit("Expected both throwing callbacks inside the guarded frame")
     # The call target is named by the relocation immediately after the
-    # branch. Inspect the opcode too. Both B and BL use BRANCH26.
-    for function, target_name, opcode in (
-        ("copy_bytes", "memcpy", "b"),
-        ("move_bytes", "memmove", "b"),
-        ("fill_bytes", "memset", "b"),
-        ("copy_local", "memcpy", "bl"),
+    # branch. Inspect the opcode too: one relocation serves both kinds.
+    for function, target_name, last in (
+        ("copy_bytes", "memcpy", True),
+        ("move_bytes", "memmove", True),
+        ("fill_bytes", "memset", True),
+        ("copy_local", "memcpy", False),
     ):
-        branch = rf":\s+{opcode}\s+[^\n]+\n\s*[0-9a-f]+:\s+ARM64_RELOC_BRANCH26\s+_{target_name}\b"
-        if not re.search(branch, body(function)):
-            raise SystemExit(f"Expected {opcode} to {target_name} in {function}")
+        if not re.search(SAID["call"](last, target_name), body(function)):
+            raise SystemExit(f"Expected {'the last' if last else 'a'} call to be of {target_name} in {function}")
     # Before optimization Rust's private string can be an unnamed global.
-    # Get its actual Mach-O spelling from the reference in private_literal.
-    targets = re.findall(r"ARM64_RELOC_PAGE(?:21|OFF12)\s+(l_\S+)", body("private_literal"))
-    if len(targets) != 2 or targets[0] != targets[1]:
-        raise SystemExit("Expected a pair of references to the same private literal")
+    # Get its actual spelling from the reference in private_literal.
+    said, times = SAID["literal"]
+    targets = re.findall(said, body("private_literal"))
+    if len(targets) != times or len(set(targets)) != 1:
+        raise SystemExit("Expected references to one private literal")
     return targets[0]
 
 
@@ -133,10 +186,12 @@ def check_smaller(tmp):
             dict(base, SG_ONLY="1"),
         )
         at = {}
-        for line in execute(["llvm-nm", obj], base).splitlines():
-            found = re.search(r"^([0-9a-f]+) [tT] \S*?((?:triple|odd|count)_\w+)$", line)
+        # Where each is: of ELF, in which section and where in that.
+        for line in execute(["llvm-nm", obj] if host.MAC else ["llvm-readelf", "-sW", obj], base).splitlines():
+            found = re.search(r"^([0-9a-f]+) [tT] \S*?((?:triple|odd|count)_\w+)$" if host.MAC
+                              else r":\s+([0-9a-f]+)\s.*\sFUNC\s.*\s(\d+)\s+\S*?((?:triple|odd|count)_\w+)$", line)
             if found:
-                at[found[2]] = found[1]
+                at[found[found.re.groups]] = found.groups()[:-1]
         if len(at) != 7:
             raise SystemExit(f"Functions missing at -O{level}: {at}")
         folded = [at[name + "_u"] == at[name + "_i"] for name in ("triple", "odd", "count")]
@@ -145,9 +200,9 @@ def check_smaller(tmp):
         if level != "1":
             asm = execute(["llvm-objdump", "-dr", "--no-show-raw-insn", obj], base)
             for name, copies in (("moved", 0), ("wrapped", 0), ("handed", 0), ("looked", 2)):
-                body = re.search(rf"(?m)^[0-9a-f]+ <_{name}>:\n([^\n]+\n)+", asm).group()
-                if body.count("_memcpy") != copies:
-                    raise SystemExit(f"{body.count('_memcpy')} copies in {name} at -O{level}, not {copies}")
+                body = re.search(rf"(?m)^[0-9a-f]+ <{SAID['name']}{name}>:\n([^\n]+\n)+", asm).group()
+                if body.count("memcpy") != copies:
+                    raise SystemExit(f"{body.count('memcpy')} copies in {name} at -O{level}, not {copies}")
         results[" ".join([level, *more])] = at
     print("smaller: copies left out and functions folded", flush=True)
     return results
@@ -164,6 +219,45 @@ def check_stops(tmp):
         for x, which in (("3", "0"), ("7", "0"), ("7", "1"), ("99", "1"), ("7", "2")):
             execute([tmp / "stops", x, which], base, expect_failure=True)
     print("stops: where they are to", flush=True)
+    return True
+
+
+def check_wrong(tmp):
+    """Assembly that is none is told of, as stock's tells of it, but for the registers in it."""
+    for level, of, count in (("0", [], 2), ("2", [], 2), ("0", ["--cfg=of_module"], 1), ("2", ["--cfg=of_module"], 1)):
+        said = [
+            re.sub(r" +|%?\b(?:[wx]\d+|[er](?:[a-d]x|[sd]i|[sb]p|\d+d?))\b", lambda m: " " if m[0][0] == " " else "REGISTER", execute(
+                ["rustc", channel, "--crate-type=lib", "--emit=obj", "-Copt-level=" + level, "-Ccodegen-units=1", "-Aunused", "test/wrong_assembly.rs",
+                 *of, *more, "-o", tmp / "wrong.o"], base, expect_failure=True))
+            for more in ([], ["-Zcodegen-backend=" + str(host.plugin(build))])
+        ]
+        if said[0] != said[1] or said[0].count("instantiated into assembly here") != count:
+            raise SystemExit(f"Wrong assembly is told of so:\n{said[1]}\nnot so:\n{said[0]}")
+    print("wrong assembly: told of", flush=True)
+    return True
+
+
+def check_shared(tmp):
+    """A library and the program that loads it, either of them stock's: all say the same."""
+    ours = ["-Zcodegen-backend=" + str(host.plugin(build))]
+    suffix = ".dylib" if host.MAC else ".so"
+    for level in ("0", "1", "2", "3", "s", "z"):
+        said = {}
+        for whose, (library, program) in {
+            "stock's": ([], []), "ours": (ours, ours), "our library": (ours, []), "our program": ([], ours)
+        }.items():
+            folder = tmp / "shared"
+            folder.mkdir(exist_ok=True)
+            opened = folder / ("libopened" + suffix)
+            flags = ["rustc", channel, "--edition=2024", "-Copt-level=" + level]
+            strict = dict(base, SG_ONLY="1")
+            for name in (folder / ("libshared" + suffix), opened):
+                execute([*flags, "--crate-type=cdylib", "test/shared.rs", *library, "-o", name], strict)
+            execute([*flags, "test/uses_shared.rs", *program, "-L", folder, "-o", folder / "uses"], strict)
+            said[whose] = execute([folder / "uses", opened], {**base, host.LIBRARIES: str(folder)})
+        if len(set(said.values())) != 1 or not said["ours"]:
+            raise SystemExit(f"A shared library at -O{level} says: {said}")
+    print("shared: the same of stock's and ours", flush=True)
     return True
 
 
@@ -221,7 +315,7 @@ def check_frames(tmp):
             # Confirm that this nightly still generates the packed accesses
             # and a private, live constant tested by the mixed caller.
             ir = "".join(
-                execute(["llvm-dis", obj.with_suffix(".bc"), "-o", "-"], base) for obj in objects
+                execute([disassembler, obj.with_suffix(".bc"), "-o", "-"], base) for obj in objects
             )
             for width in (24, 40, 48, 56):
                 if f"load i{width}," not in ir or f"store i{width} " not in ir:
@@ -234,9 +328,10 @@ def check_frames(tmp):
                 if line.startswith("@") and " = private " in line and "linked private data" in line
             ]
             labels = execute(["llvm-nm", "--defined-only", *objects], base)
-            image = execute(["llvm-nm", "--defined-only", folder / "check_frames"], base)
-            if len(names) != 1 or literal not in labels.split() or literal in image.split():
-                raise SystemExit("Expected a linker-private label only in the object file")
+            image = execute(["llvm-nm", "--defined-only", host.image(folder / "check_frames")], base)
+            # In an ELF file one that is private has no name at all.
+            if len(names) != 1 or (literal in labels.split()) != host.MAC or literal in image.split():
+                raise SystemExit("Expected a private label in no file but a Mach-O object")
         msg = execute([folder / "check_frames"], base).strip()
         if msg != "walked 3 frames, 2 drops and 1 caught panic":
             raise SystemExit("Unexpected stack test output " + msg)
@@ -279,7 +374,8 @@ def check_scale(tmp):
             ],
             dict(base, SG_ONLY="1", SG_LOG=str(log)),
         )
-        objects = list(folder.glob("*.rcgu.o"))
+        # rustc writes one itself, of the names the linker is to keep.
+        objects = [p for p in folder.glob("*.rcgu.o") if "rustc_link_symbols" not in p.name]
         rows = [line.split("\t") for line in log.read_text().splitlines()]
         if (
             not objects
@@ -288,33 +384,22 @@ def check_scale(tmp):
             or not any(r[5] == level for r in rows)
         ):
             raise SystemExit("Missing target objects from the scale test")
-        disassembly = execute(["llvm-objdump", "-dr", *objects], base)
-        for token in (
-            "ARM64_RELOC_TLVP_LOAD_PAGE21",
-            "ARM64_RELOC_TLVP_LOAD_PAGEOFF12",
-            "casal",
-            "ldaddal",
-            "isb",
-            "xpaclri",
-            "crc32b",
-            "crc32x",
-            "crc32cx",
-            "frintn",
-            "fsqrt",
-            "fmadd",
-        ):
+        disassembly = execute(["llvm-objdump", "--no-show-raw-insn", "-dr", *objects], base)
+        for token in SAID["operations"]:
             if not re.search(rf"\b{token}\b", disassembly):
                 raise SystemExit(f"Missing {token} at -O{level}")
         sections = execute(["llvm-objdump", "--section-headers", *objects], base)
-        if "__text_startup" not in sections or "__mod_init_func" not in sections:
+        if any(x not in sections for x in SAID["startup"]):
             raise SystemExit("Missing startup sections")
         execute(["llvm-dwarfdump", "--verify", *objects], base)
         lines = execute(["llvm-dwarfdump", "--debug-line", *objects], base)
-        if not all(f'{name}.rs"' in lines for name in ("scale", "arm64")):
+        if not all(f'{name}.rs"' in lines for name in ("scale", SAID["source"])):
             raise SystemExit(f"Missing Rust source lines at -O{level}")
-        dwarf = execute(["llvm-dwarfdump", "--debug-info", *objects], base)
-        if debug and "DW_OP_form_tls_address" not in dwarf:
-            raise SystemExit("Missing Darwin TLS debug location")
+        # An ELF file leaves most of it to one beside it, which no linker reads.
+        # Read alone, that has places in what only the linked program has, stock's as well.
+        dwarf = subprocess.run(["llvm-dwarfdump", "--debug-info", *objects, *folder.glob("*.dwo")], env=base, capture_output=True, text=True).stdout
+        if debug and (re.search(r"DW_OP_\w*tls_address", dwarf) or [None])[0] != SAID["thread's"]:
+            raise SystemExit("Debug location of what each thread has is not as stock's")
         if not debug and "DW_TAG_inlined_subroutine" not in dwarf:
             raise SystemExit(f"Missing optimized inline scopes at -O{level}")
         for _ in range(3):
@@ -330,6 +415,9 @@ def check_scale(tmp):
 def check_instrumented(tmp):
     """Programs of several units, with what LLVM's passes put in them when asked."""
     results = {}
+    if host.TARGET != host.HERE:
+        print("instrumented: not through an emulator, which the sanitizers do not run in", flush=True)
+        return results
     # What the address sanitizer puts around scale's table of initializers is called as they are.
     for source, what in (("vectors", "-Zsanitizer=address"), ("scale", "-Zsanitizer=thread"), ("scale", "-Cinstrument-coverage")):
         for flags in (["-Copt-level=0"], ["-Copt-level=3"], ["-Copt-level=3", "-Clto=fat"]):
@@ -347,8 +435,8 @@ def check_instrumented(tmp):
                     raise SystemExit("Expected several units of " + name)
                 said.append(execute([program], dict(base, LLVM_PROFILE_FILE=str(program) + ".profraw")))
                 if "coverage" in what:
-                    execute(["llvm-profdata", "merge", f"{program}.profraw", "-o", f"{program}.profdata"], base)
-                    report = execute(["llvm-cov", "report", program, f"--instr-profile={program}.profdata"], base)
+                    execute([merger, "merge", f"{program}.profraw", "-o", f"{program}.profdata"], base)
+                    report = execute([reporter, "report", program, f"--instr-profile={program}.profdata"], base)
                     said[-1] += report.splitlines()[-1]
             if not said[0].strip() or said[0] != said[1]:
                 raise SystemExit(f"{name} differs from stock:\n{said[1]}\nnot\n{said[0]}")
@@ -359,11 +447,13 @@ def check_instrumented(tmp):
 
 def check_original_ir(directory, objects):
     # Final bitcode carries a module summary and GUIDs which renumber
-    # metadata. Compare the instruction lines, including debug records,
-    # ignoring only those IDs. The synthetic allocator has no no-opt file.
+    # metadata, and names globals that have none by what the module exports and
+    # their number. Compare the instruction lines, including debug records,
+    # ignoring only those IDs and names. The synthetic allocator has no no-opt file.
     def instructions(path):
-        ir = execute(["llvm-dis", path, "-o", "-"], base)
-        return [re.sub(r"!\d+", "!", line) for line in ir.splitlines() if line.startswith("  ")]
+        ir = execute([disassembler, path, "-o", "-"], base)
+        lines = [line for line in ir.splitlines() if line.startswith("  ")]
+        return [re.sub(r"!\d+", "!", re.sub(r"@anon\.[0-9a-f]+\.(\d+)", r"@\1", line)) for line in lines]
 
     inputs = list(directory.glob("*/*/out/*.rcgu.no-opt.bc"))
     if len(inputs) + 1 != objects:
@@ -441,7 +531,7 @@ def check_cargo(tmp, name, crate, release, level=None):
     if not release:
         objects = list((artifact / "build").glob("*/*/out/*.rcgu.o"))
         execute(["llvm-dwarfdump", "--verify", *objects], base)
-        if not any(b"__debug_info" in obj.read_bytes() for obj in objects):
+        if not any(SAID["debug"] in obj.read_bytes() for obj in objects):
             raise SystemExit("No native DWARF in " + name)
     data.update(output=outputs[1], first_rejections=dict(reasons))
     print(
@@ -469,9 +559,14 @@ with tempfile.TemporaryDirectory(prefix="rustc-test-", dir=build) as path:
         "vectors": check_rustc(tmp, "test/vectors.rs"),
         "masks": check_rustc(tmp, "test/masks.rs", alone=True),
         "sure": check_rustc(tmp, "test/sure.rs", alone=True),
+        "nans": check_rustc(tmp, "test/nans.rs", alone=True),
         "corners": check_rustc(tmp, "test/corners.rs"),
+        "atomics": check_rustc(tmp, "test/atomics.rs"),
+        **{name.removesuffix(".rs"): check_rustc(tmp, "test/" + name) for name in SAID["assembly"]},
         "smaller": check_smaller(tmp),
         "stops": check_stops(tmp),
+        "wrong": check_wrong(tmp),
+        "shared": check_shared(tmp),
         "frames": check_frames(tmp),
         "scale": check_scale(tmp),
         "instrumented": check_instrumented(tmp),

@@ -22,7 +22,12 @@ record Part {
   size: i64;
   work: i64 = 0 - 1;     # whose addresses it fills in, if that is what it is, and
   fixes: i64;            # which number that has among those that hold any
+  group: i64 = 0;        # the group it is in, + 1, and
+  lists: i64 = 0;        # that whose parts this one lists, if that is what it is
 }
+# Parts that are kept or left out together: the symbol they go by, and where in
+# `grouped` they are.
+record Group { symbol: i64; once: bool; from: i64; count: i64; }
 # A symbol, or a section as one.
 record Name {
   name: String;
@@ -35,6 +40,8 @@ record File {
   names: list[Name];
   fixes: list[objects::Fix];
   first: list[i64];      # the fixes of part k begin there
+  groups: list[Group];
+  grouped: list[i64];
   own: i64;              # how many symbols no other file knows
   wide: bool;            # more sections than a symbol has room for the number of
 }
@@ -51,6 +58,8 @@ const LAST-CALLS = 15;
 const NUMBERS = 18;
 const FRAMES = 0x70000001;
 const NOTE = 7;
+const GROUP = 17;
+const GROUPED = 0x200;
 fn type-of(flags: i64) -> i64 = let t = flags & objects::TYPE in choose {
   t == objects::ZEROS => EMPTY;
   t == objects::FIRST-CALLS => FIRST-CALLS;
@@ -144,19 +153,25 @@ fn piece-at(p: mut[Pieces], s: i64, at: i64) -> i64 {
 
 # How a place in an instruction or in data has an address, by what the linker calls
 # that, and what is added to it there.
-fn kind-of(a: ref[asm::Asm], r: asm::Reloc, thread: bool) -> i64 { if(target::x64?(), x64-kind(as[i64](r.kind)), a64-kind(a, r, thread)); }
+fn kind-of(a: ref[asm::Asm], r: asm::Reloc, thread: bool) -> i64 { if(target::x64?(), if(as[i64](r.kind) == asm::R-GOTPCREL32, table-kind(a, r), x64-kind(as[i64](r.kind))), a64-kind(a, r, thread)); }
+# An address read from the table of them by a plain load, which the linker may make the
+# address itself where it knows it.
+fn table-kind(a: ref[asm::Asm], r: asm::Reloc) -> i64 = if(r.off >= 3 and byte-at(a, r, 2) == 0x8B and (byte-at(a, r, 3) & 0xF0) == 0x40, 42, 9);
+fn byte-at(a: ref[asm::Asm], r: asm::Reloc, before: i64) -> i64 = let b = asm::sect-buf(a, r.sect) in as[i64](read(offset(b.data, r.off - before)));
 fn x64-kind(kind: i64) -> i64 { choose {
+  kind >= objects::OF-FORMAT => kind - objects::OF-FORMAT;
   kind == asm::R-ABS64 or kind == objects::IN-SECTION => 1;
   kind == asm::R-PCREL32 or kind == asm::R-LOCAL32 or kind == objects::FROM-HERE => 2;
   kind == asm::R-PLT32 => 4;
-  kind == asm::R-GOTPCREL32 => 9;
   kind == asm::R-ABS32 => 10;
   kind == asm::R-ABS32S => 11;
   kind == asm::R-GOTTPOFF => 22;
   kind == asm::R-TLSGD => 19;
+  kind == asm::R-TPOFF32 => 23;
   else => do { panic("no ELF relocation for x86-64 is of kind {}", kind); 0; };
 }; }
 fn a64-kind(a: ref[asm::Asm], r: asm::Reloc, thread: bool) -> i64 { bind { kind = as[i64](r.kind); } { choose {
+  kind >= objects::OF-FORMAT => kind - objects::OF-FORMAT;
   kind == asm::R-ABS64 or kind == objects::IN-SECTION => 257;
   kind == asm::R-ABS32 => 258;
   kind == asm::R-PCREL32 or kind == objects::FROM-HERE => 261;
@@ -181,7 +196,20 @@ fn more(r: asm::Reloc) -> i64 = let k = as[i64](r.kind) in
 
 # How far an address is past another is how far it is past the place that has it, and
 # that past the other, which is known if both are in one piece.
+# A branch within a piece to what only this file knows is how far that is already, as
+# LLVM's assembler has it.
+fn near?(a: ref[asm::Asm], p: mut[Pieces], r: asm::Reloc) -> bool {
+  bind { y = asm::sym-at(a, r.sym); } { as[i64](r.kind) == asm::R-BRANCH26 and y.binding == typed[u8](0) and y.sect == r.sect and piece-at(borrow(p), y.sect, y.off) == piece-at(borrow(p), r.sect, r.off); };
+}
+fn go-near!(a: ref[asm::Asm], r: asm::Reloc) -> void {
+  bind { y = asm::sym-at(a, r.sym); b = asm::sect-buf(a, r.sect); } {
+    write(as[ref[u32]](offset(b.data, r.off)), as[u32]((word-at(a, r) & 0xFC000000) | (((y.off + r.addend - r.off) >> 2) & 0x03FFFFFF)));
+  };
+}
 fn less?(r: asm::Reloc) -> bool = as[i64](r.kind) == objects::LESS-64 or as[i64](r.kind) == objects::LESS-32;
+# A table counts from itself to this file's own function, whichever one of that name
+# a program or library has in the end: so it is to the section that has it.
+fn to-section?(a: ref[asm::Asm], r: asm::Reloc) -> bool = as[i64](r.kind) == objects::FROM-HERE and asm::sym-at(a, r.sym).sect >= 0;
 fn far-kind(r: asm::Reloc) -> i64 = if(as[i64](r.kind) == asm::R-ABS32, if(target::x64?(), 2, 261), if(target::x64?(), 24, 260));
 fn distance-here(a: ref[asm::Asm], p: mut[Pieces], k: i64, at: i64, other: u32) -> i64 {
   bind { y = asm::sym-at(a, other); } {
@@ -196,11 +224,50 @@ fn visible(told: i64) -> i64 = if((told & objects::PRIVATE) == objects::HIDDEN, 
 fn private?(told: i64) -> bool = (told & objects::PRIVATE) == objects::PRIVATE;
 const OF-SECTION = 3;
 
-fn add-parts!(f: mut[File], a: ref[asm::Asm], vis: list[u8], p: mut[Pieces], work: list[bool]) -> void {
-  push!(borrow(f.parts), make Part { before = ""; family = ""; own = ""; type = 0; flags = 0; align = 0; from = zero[ref[u8]]; size = 0; work = 0 - 1; fixes = 0; });
-  bind { var number = 0; } {
+# Which group each piece is in, + 1. Pieces of one symbol's are in one.
+fn group!(f: mut[File], a: ref[asm::Asm], p: mut[Pieces]) -> list[i64] {
+  bind { var of = repeat[i64](len(p.all), 0); var known = repeat[i64](as[i64](asm::sym-count(a)), 0); } {
+    for m in a.members {
+      bind { y = asm::sym-at(a, m.of); } { bind { sect = if(m.sect >= 0, m.sect, y.sect); off = if(m.sect >= 0, m.off, y.off); } {
+        # What nothing needed was not compiled.
+        when(sect >= 0) {
+          when(known[as[i64](m.symbol)] == 0) {
+            push!(borrow(f.groups), make Group { symbol = as[i64](m.symbol); once = m.once; from = 0; count = 0; });
+            put(borrow(known), as[i64](m.symbol), len(f.groups));
+          };
+          put(borrow(of), piece-at(borrow(p), sect, off), known[as[i64](m.symbol)]);
+        };
+      }; };
+    };
+    free!(borrow(known));
+    of;
+  };
+}
+# A group's own section comes before all in it, and has their numbers.
+fn list-groups!(f: mut[File]) -> void {
+  for k in range(0, len(f.parts)) { bind { g = f.parts[k].group; } { when(g != 0) { bind { x = element(borrow(f.groups), g - 1); } { set x.count = x.count + 1; }; }; }; };
+  bind { var next = list[i64]; var n = 0; } {
+    for g in range(0, len(f.groups)) { bind { x = element(borrow(f.groups), g); } { set x.from = n; push!(borrow(next), n); set n = n + x.count; }; };
+    extend-zeroed!(borrow(f.grouped), n);
+    for k in range(0, len(f.parts)) {
+      bind { g = f.parts[k].group; } { when(g != 0) { put(borrow(f.grouped), next[g - 1], k); put(borrow(next), g - 1, next[g - 1] + 1); }; };
+    };
+    free!(borrow(next));
+  };
+  for k in range(0, len(f.parts)) { bind { g = f.parts[k].lists; } { when(g != 0) { bind { x = element(borrow(f.parts), k); } { set x.size = 4 + 4 * f.groups[g - 1].count; }; }; }; };
+}
+fn add-parts!(f: mut[File], a: ref[asm::Asm], vis: list[u8], p: mut[Pieces], work: list[bool], of: list[i64]) -> void {
+  push!(borrow(f.parts), make Part { before = ""; family = ""; own = ""; type = 0; flags = 0; align = 0; from = zero[ref[u8]]; size = 0; work = 0 - 1; fixes = 0; group = 0; lists = 0; });
+  for g in range(0, len(f.groups)) {
+    push!(borrow(f.parts), make Part { before = ""; family = ".group"; own = ""; type = GROUP; flags = 0; align = 4; from = zero[ref[u8]]; size = 0; work = 0 - 1; fixes = 0; group = 0; lists = g + 1; });
+  };
+  # A section that is not divided is kept for any one thing in it that has to be.
+  bind { var number = 0; var kept = repeat[bool](len(a.sects), false); } {
+    for k in range(0, as[i64](asm::sym-count(a))) {
+      bind { y = asm::sym-at(a, as[u32](k)); } { when(y.sect >= 0 and (objects::told(vis, k) & objects::RETAINED) != 0) { when(not(divided?(a, y.sect))) { put(borrow(kept), y.sect, true); }; }; };
+    };
     for s in range(0, len(a.sects)) {
-      bind { x = asm::sect-at(a, s); all = flags(a, s); size = size-of(a, s); } {
+      bind { x = asm::sect-at(a, s); all = flags(a, s) | if(kept[s], objects::KEPT-SECTION, 0); size = size-of(a, s); } {
         for k in range(p.first[s], p.first[s + 1]) {
           bind { c = p.all[k]; end = if(k + 1 < p.first[s + 1], p.all[k + 1].at, size); } {
             bind {
@@ -209,11 +276,11 @@ fn add-parts!(f: mut[File], a: ref[asm::Asm], vis: list[u8], p: mut[Pieces], wor
             } {
               bind { piece = element(borrow(p.all), k); } { set piece.part = part; };
               push!(borrow(f.parts), make Part {
-                before = ""; family = family(a, s); own = own; type = type-of(all); flags = all & (0xFFFFFFFF ^ objects::TYPE) | if(c.symbol >= 0 and (objects::told(vis, c.symbol) & objects::RETAINED) != 0, objects::KEPT-SECTION, 0);
-                align = if(c.at == 0, 1 << x.align, min(1 << x.align, lowest-bit(c.at))); from = if(empty?(a, s), zero[ref[u8]], offset(x.data.data, c.at)); size = end - c.at; work = 0 - 1; fixes = 0; });
+                before = ""; family = family(a, s); own = own; type = type-of(all); flags = all & (0xFFFFFFFF ^ objects::TYPE) | if(c.symbol >= 0 and (objects::told(vis, c.symbol) & objects::RETAINED) != 0, objects::KEPT-SECTION, 0) | if(of[k] != 0, GROUPED, 0);
+                align = if(c.at == 0, 1 << x.align, min(1 << x.align, lowest-bit(c.at))); from = if(empty?(a, s), zero[ref[u8]], offset(x.data.data, c.at)); size = end - c.at; work = 0 - 1; fixes = 0; group = of[k]; lists = 0; });
               when(work[k]) {
                 push!(borrow(f.parts), make Part {
-                  before = ".rela"; family = family(a, s); own = own; type = WORK; flags = 0x40; align = 8; from = zero[ref[u8]]; size = 0; work = part; fixes = number; });
+                  before = ".rela"; family = family(a, s); own = own; type = WORK; flags = 0x40 | if(of[k] != 0, GROUPED, 0); align = 8; from = zero[ref[u8]]; size = 0; work = part; fixes = number; group = of[k]; lists = 0; });
                 set number = number + 1;
               };
             };
@@ -221,16 +288,46 @@ fn add-parts!(f: mut[File], a: ref[asm::Asm], vis: list[u8], p: mut[Pieces], wor
         };
       };
     };
+    free!(borrow(kept));
   };
 }
+# What only GNU's systems have needs to be said of the whole file.
+const GNU = 3;
+fn system(f: ref[File]) -> i64 = if((any x in f.parts : (x.flags & objects::KEPT-SECTION) != 0), GNU, 0);
 fn type-here(flags: i64) -> i64 = if((flags & objects::EACH-THREADS) != 0, 6, if((flags & objects::CODE) != 0, 2, 1));
+
+# On AArch64 symbols say where code begins, and where what is none does: linkers that
+# change instructions, to avoid what some machines do wrong, go by them.
+fn say-what-is-code!(f: mut[File], a: ref[asm::Asm], p: mut[Pieces]) -> void {
+  for s in range(0, len(a.sects)) {
+    when((flags(a, s) & objects::CODE) != 0) {
+      for k in range(p.first[s], p.first[s + 1]) { starts!(borrow(f), p.all[k].part, 0, "$x"); };
+    };
+  };
+  for t in a.tables {
+    bind { k = piece-at(borrow(p), t.sect, t.from); } { bind { c = p.all[k]; end = if(k + 1 < p.first[t.sect + 1], p.all[k + 1].at, size-of(a, t.sect)); } {
+      starts!(borrow(f), c.part, t.from - c.at, "$d");
+      when(t.to < end) { starts!(borrow(f), c.part, t.to - c.at, "$x"); };
+    }; };
+  };
+}
+fn starts!(f: mut[File], part: i64, at: i64, what: String) -> void {
+  push!(borrow(f.names), make Name { name = what; part = part; at = at; size = 0; type = 0; binding = 0; seen = 0; shares = false; });
+}
 
 fn arranged(a: ref[asm::Asm], vis: list[u8]) -> File {
   bind { var f = new-file(); var p = pieces(); count = as[i64](asm::sym-count(a)); } {
     divide!(a, borrow(p));
-    bind { var work = repeat[bool](len(p.all), false); var number = repeat[i64](count, 0 - 1); var used = repeat[bool](count, false); } {
-      for r in a.relocs { put(borrow(work), piece-at(borrow(p), r.sect, r.off), true); put(borrow(used), as[i64](r.sym), true); };
-      add-parts!(borrow(f), a, vis, borrow(p), work);
+    bind { var work = repeat[bool](len(p.all), false); var number = repeat[i64](count, 0 - 1); var used = repeat[bool](count, false); var names = repeat[bool](count, false); } {
+      for r in a.relocs { unless(near?(a, borrow(p), r)) { put(borrow(work), piece-at(borrow(p), r.sect, r.off), true); put(borrow(used), as[i64](r.sym), true); }; };
+      bind { var whole = repeat[i64](len(p.all), 0 - 1); } {
+      for r in a.relocs { when(to-section?(a, r)) { bind { y = asm::sym-at(a, r.sym); } { put(borrow(whole), piece-at(borrow(p), y.sect, y.off), 0); }; }; };
+      bind { var of = group!(borrow(f), a, borrow(p)); } {
+        add-parts!(borrow(f), a, vis, borrow(p), work, of);
+        free!(borrow(of));
+      };
+      list-groups!(borrow(f));
+      for g in f.groups { put(borrow(names), g.symbol, true); };
       set f.wide = len(f.parts) >= 0xFF00;
       push!(borrow(f.names), make Name { name = ""; part = 0; at = 0; size = 0; type = 0; binding = 0; seen = 0; shares = false; });
       for outside in range(0, 2) {
@@ -238,12 +335,13 @@ fn arranged(a: ref[asm::Asm], vis: list[u8]) -> File {
           bind { y = asm::sym-at(a, as[u32](k)); told = objects::told(vis, k); } {
             bind { here = y.sect >= 0; known = y.binding != typed[u8](0); hidden = private?(told); } {
               # A private one is in the file only for what refers to it, and has no name.
-              when(known == (outside == 1) and (if(here, known or not(hidden) or used[k], known and used[k]))) {
+              # What a group goes by is there for its name, though nothing else be of that.
+              when(known == (outside == 1) and (names[k] or if(here, known or not(hidden) or used[k], known and used[k]))) {
                 put(borrow(number), k, len(f.names));
                 bind { c = if(here, piece-at(borrow(p), y.sect, y.off), 0); } {
                   bind { start = here and hidden and p.all[c].at == y.off; flags = if(here, flags(a, y.sect), 0); } {
                     push!(borrow(f.names), make Name {
-                      name = if(hidden, "", y.name); part = if(here, p.all[c].part, 0); at = if(here, y.off - p.all[c].at, 0); size = if(start, 0, y.size);
+                      name = if(hidden and not(names[k]), "", y.name); part = if(here, p.all[c].part, 0); at = if(here, y.off - p.all[c].at, 0); size = if(start, 0, y.size);
                       type = if(start, OF-SECTION, if(here and not(hidden), type-here(flags), if((told & objects::THREADS) != 0, 6, 0))); binding = as[i64](y.binding); seen = visible(told); shares = here and not(hidden) and p.all[c].symbol == k; });
                   };
                 };
@@ -251,18 +349,33 @@ fn arranged(a: ref[asm::Asm], vis: list[u8]) -> File {
             };
           };
         };
-        when(outside == 0) { set f.own = len(f.names); };
+        when(outside == 1) { for g in range(0, len(f.groups)) { bind { x = element(borrow(f.groups), g); } { set x.symbol = number[x.symbol]; }; }; };
+        when(outside == 0) {
+          for k in range(0, len(p.all)) {
+            when(whole[k] == 0) {
+              put(borrow(whole), k, len(f.names));
+              push!(borrow(f.names), make Name { name = ""; part = p.all[k].part; at = 0; size = 0; type = OF-SECTION; binding = 0; seen = 0; shares = false; });
+            };
+          };
+          unless(target::x64?()) { say-what-is-code!(borrow(f), a, borrow(p)); };
+          set f.own = len(f.names);
+        };
       };
       bind { var all = list[objects::Fix]; } {
         for j in range(0, len(a.relocs)) {
           bind { r = a.relocs[j]; } {
-            unless(less?(r)) {
-              bind { k = piece-at(borrow(p), r.sect, r.off); to = number[as[i64](r.sym)]; from = if(j > 0 and less?(a.relocs[j - 1]), 0 - 1 - as[i64](a.relocs[j - 1].sym), 0); } {
+            when(near?(a, borrow(p), r)) { go-near!(a, r); };
+            unless(less?(r) or near?(a, borrow(p), r)) {
+              bind {
+                k = piece-at(borrow(p), r.sect, r.off); y = asm::sym-at(a, r.sym); there = to-section?(a, r);
+                c = if(there, piece-at(borrow(p), y.sect, y.off), 0); to = if(there, whole[c], number[as[i64](r.sym)]);
+                from = if(j > 0 and less?(a.relocs[j - 1]), 0 - 1 - as[i64](a.relocs[j - 1].sym), 0);
+              } {
                 when(to < 0) { panic("an address of symbol {}, which is nowhere", r.sym); };
                 push!(borrow(all), make objects::Fix {
                   part = f.parts[p.all[k].part + 1].fixes; at = r.off - p.all[k].at; to = to;
                   kind = if(from < 0, far-kind(r), kind-of(a, r, (objects::told(vis, as[i64](r.sym)) & objects::THREADS) != 0));
-                  plus = more(r) + if(from < 0, distance-here(a, borrow(p), k, r.off, as[u32](0 - 1 - from)), 0); size = 0; relative = false; named = true; });
+                  plus = more(r) + if(there, y.off - p.all[c].at, 0) + if(from < 0, distance-here(a, borrow(p), k, r.off, as[u32](0 - 1 - from)), 0); size = 0; relative = false; named = true; });
               };
             };
           };
@@ -270,7 +383,8 @@ fn arranged(a: ref[asm::Asm], vis: list[u8]) -> File {
         set f.fixes = objects::by-part(borrow(all), count-work(borrow(f)), borrow(f.first));
         free!(borrow(all));
       };
-      free!(borrow(work)); free!(borrow(number)); free!(borrow(used));
+      free!(borrow(whole)); };
+      free!(borrow(work)); free!(borrow(number)); free!(borrow(used)); free!(borrow(names));
     };
     free-pieces!(borrow(p));
     f;
@@ -293,7 +407,8 @@ fn symbols-part(f: ref[File]) -> i64 = len(f.parts);
 fn strings-part(f: ref[File]) -> i64 = len(f.parts) + 1;
 fn all-parts(f: ref[File]) -> i64 = len(f.parts) + if(f.wide, 4, 3);
 
-fn stored?(p: Part) -> bool = p.type != EMPTY and p.type != 0 and p.work < 0;
+fn joined?(p: Part) -> bool = (p.flags & objects::JOINED-TEXTS) == objects::JOINED-TEXTS;
+fn stored?(p: Part) -> bool = p.type != EMPTY and p.type != 0 and p.work < 0 and p.lists == 0;
 fn worked?(f: ref[File], k: i64) -> bool = k + 1 < len(f.parts) and f.parts[min(k + 1, len(f.parts) - 1)].work == k;
 # A section's name is the end of that of the linker's work in it, and a function's
 # that of its section's: each place in the names counts from the longest.

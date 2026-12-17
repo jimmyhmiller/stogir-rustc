@@ -54,5 +54,17 @@ if [[ -n ${CARGO_ENCODED_RUSTFLAGS+x} || -n ${RUSTFLAGS+x} ]]; then
     export CARGO_ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS}${CARGO_ENCODED_RUSTFLAGS:+$sep}$backend"
     unset RUSTFLAGS
 fi
+# Cargo forgets these options from before its command if there is one after it, and
+# with them the backend: so the caller's go to the same place, up to a `--`.
+rest=()
+while (($#)); do
+    case $1 in
+        --) break ;;
+        --config | -Z) options+=("$1" "${2?$1 needs a value}"); shift ;;
+        --config=* | -Z*) options+=("$1") ;;
+        *) rest+=("$1") ;;
+    esac
+    shift
+done
 # rustup supplies the sysroot library path needed by rust-objcopy.
-exec rustup run "$toolchain" "$sys/bin/cargo" "${options[@]}" "$@"
+exec rustup run "$toolchain" "$sys/bin/cargo" "${options[@]}" ${rest[@]+"${rest[@]}"} "$@"

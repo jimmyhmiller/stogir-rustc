@@ -36,7 +36,7 @@
     (when (or (< argc 2) (not (set? c"SG_PHASE_DIR")))
       (println "trace is a RUSTC_WRAPPER, and wants SG_PHASE_DIR")
       (os/exit 2))
-    (for k (range 2 (cast i64 argc))
+    (for [k (range 2 (cast i64 argc))]
       (let [arg (str/from-cstr (primitive/load (primitive/index argv k)))]
         (when (and (= arg "--crate-name") (< (+ k 1) (cast i64 argc)))
           (set! name (str/from-cstr (primitive/load (primitive/index argv (+ k 1))))))

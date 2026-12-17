@@ -67,12 +67,13 @@
                 (do (set! from (+ at m 2)) (set! at (+ at m 1)))))
       (set! at (+ at 1)))
     (if (< to 0) "" (sub text from to))))
+(defn names? [(text String) (one String)] (-> bool) (contains? text one))
 ;;; What is in the parentheses of a node that is a list, `!DIExpression(…)`.
 (defn listed [(text String)] (-> String)
   (match (find text "(") (Some [at] (sub text (+ at 1) (- (len text) 1))) (None [] "")))
-(defn parts [(text String)] (-> i64) (let [(mut n) 0] (when (> (len text) 0) (for _ (split text ", ") (set! n (+ n 1)))) n))
+(defn parts [(text String)] (-> i64) (let [(mut n) 0] (when (> (len text) 0) (for [_ (split text ", ")] (set! n (+ n 1)))) n))
 (defn part [(text String) (k i64)] (-> String)
-  (let [(mut i) 0 (mut found) ""] (for p (split text ", ") (do (when (= i k) (set! found p)) (set! i (+ i 1)))) found))
+  (let [(mut i) 0 (mut found) ""] (for [p (split text ", ")] (do (when (= i k) (set! found p)) (set! i (+ i 1)))) found))
 (defn number? [(text String)] (-> bool) (and (> (len text) 0) (>= (byte-at text 0) #\0) (<= (byte-at text 0) #\9)))
 ;;; A decimal, as an integer constant of 128 bits: it may be of more than 64.
 (defn decimal [(c (ptr llvm/LLVMOpaqueContext)) (text String)] (-> (ptr llvm/LLVMOpaqueValue))
@@ -80,7 +81,7 @@
 ;;; One of up to 64 bits, whose top bit may be set.
 (defn digits [(text String)] (-> i64)
   (let [(mut n) (: 0 u64)]
-    (for i (range 0 (len text)) (set! n (primitive/iadd (primitive/imul n (: 10 u64)) (cast u64 (- (byte-at text i) #\0)))))
+    (for [i (range 0 (len text))] (set! n (primitive/iadd (primitive/imul n (: 10 u64)) (cast u64 (- (byte-at text i) #\0)))))
     (primitive/cast i64 n)))
 
 ;;; How many units the module is of, more than one after others are joined into
@@ -95,7 +96,7 @@
 ;;; Node `k` of those a variable or function has as debugging information, or none.
 (defn attached [(g (ptr llvm/LLVMOpaqueValue)) (k i64)] (-> (ptr llvm/LLVMOpaqueMetadata))
   (let [(mut n) (: 0 u64) all (llvm/LLVMGlobalCopyAllMetadata g (mut n)) (mut seen) 0 (mut found) (none)]
-    (for i (range 0 (cast i64 n))
+    (for [i (range 0 (cast i64 n))]
       (when (= (llvm/LLVMValueMetadataEntriesGetKind all (cast u32 i)) (: 0 u32))
         (do (when (= seen k) (set! found (llvm/LLVMValueMetadataEntriesGetMetadata all (cast u32 i)))) (set! seen (+ seen 1)))))
     (when (!= n (: 0 u64)) (llvm/LLVMDisposeValueMetadataEntries all))
@@ -106,48 +107,57 @@
         (= (byte-at directory (- (len directory) 1)) #\/) (str/format (malloc-allocator) "{}{}" directory name)
         :else (str/format (malloc-allocator) "{}/{}" directory name)))
 ;;; What the C interface has no function for, but makes nodes with. Where LLVM keeps
-;;; it is learnt: of two nodes that differ in nothing else, the word that differs,
-;;; and the bits of it that do. Before a node's fields are two words of every node's
-;;; and the address of what it is in.
+;;; it is learnt: of two nodes that differ in nothing else, the word that has the bits
+;;; in one and not in the other, be it among the two that every node begins with.
 (defstruct Field [(at i64) (bits u32)])
-(const FIELDS 4)
-(const LONGEST 64)
+(const LONGEST 16)
 (defn word [(n (ptr llvm/LLVMOpaqueMetadata)) (k i64)] (-> u32) (primitive/load (primitive/index (primitive/cast (ptr u32) n) k)))
-(defn between [(a (ptr llvm/LLVMOpaqueMetadata)) (b (ptr llvm/LLVMOpaqueMetadata)) (what String)] (-> Field)
-  (let [(mut at) FIELDS]
-    (while (and (< at LONGEST) (= (word a at) (word b at))) (set! at (+ at 1)))
+;;; The first word in which all of `bits` are clear in `a` and set in `b`. What is
+;;; before it says the same of both, or is room between fields, which says anything.
+(defn between [(a (ptr llvm/LLVMOpaqueMetadata)) (b (ptr llvm/LLVMOpaqueMetadata)) (bits u32) (what String)] (-> Field)
+  (let [(mut at) 0]
+    (while (and (< at LONGEST) (not (and (= (& (word a at) bits) (: 0 u32)) (= (& (word b at) bits) bits)))) (set! at (+ at 1)))
     (when (= at LONGEST) (panic "where LLVM keeps whether debugging metadata is {} is not known" what))
-    (Field :at at :bits (^ (word a at) (word b at)))))
+    (Field :at at :bits bits)))
 (defn field [(n (ptr llvm/LLVMOpaqueMetadata)) (f Field)] (-> i64) (cast i64 (& (word n (.at f)) (.bits f))))
 (defn has? [(n (ptr llvm/LLVMOpaqueMetadata)) (f Field)] (-> bool) (!= (field n f) 0))
 (defstruct Fields
-  [(local Field) (artificial Field)                ; of a function
+  [(local Field) (artificial Field) (never-returns Field) ; of a function
    (argument Field) (variable-artificial Field)    ; of a local variable
-   (global-local Field) (encoding Field)])         ; of a global, and of a type
+   (align Field)                                   ; of either kind of variable, in bits
+   (global-local Field) (encoding Field)          ; of a global, and of a type
+   (address-space Field)])                         ; of a pointer
 (defn unknown [] (-> Fields)
   (let [f (Field :at 0 :bits (: 0 u32))]
-    (Fields :local f :artificial f :argument f :variable-artificial f :global-local f :encoding f)))
+    (Fields :local f :artificial f :never-returns f :argument f :variable-artificial f :align f :global-local f :encoding f :address-space f)))
 (defn learn [(c (ptr llvm/LLVMOpaqueContext))] (-> Fields)
   (let [m (llvm/LLVMModuleCreateWithNameInContext c"fields" c)
         b (llvm/LLVMCreateDIBuilder m)
         x c"x" one (: 1 u64) zero (: 0 u32) no (: 0 i32) yes (: 1 i32)
-        marked (cast i32 llvm/LLVMDIFlagArtificial)
+        marked (cast i32 llvm/LLVMDIFlagArtificial) made (cast u32 llvm/LLVMDIFlagArtificial)
         f (llvm/LLVMDIBuilderCreateFunction b (none) x one x one (none) zero (none) no no zero no no)
         local (llvm/LLVMDIBuilderCreateFunction b (none) x one x one (none) zero (none) yes no zero no no)
         artificial (llvm/LLVMDIBuilderCreateFunction b (none) x one x one (none) zero (none) no no zero marked no)
+        never (llvm/LLVMDIBuilderCreateFunction b (none) x one x one (none) zero (none) no no zero (cast i32 llvm/LLVMDIFlagNoReturn) no)
         v (llvm/LLVMDIBuilderCreateAutoVariable b f x one (none) zero (none) no no zero)
         argument (llvm/LLVMDIBuilderCreateParameterVariable b f x one (: 0xFFFF u32) (none) zero (none) no no)
         variable-artificial (llvm/LLVMDIBuilderCreateAutoVariable b f x one (none) zero (none) no marked zero)
+        aligned (llvm/LLVMDIBuilderCreateAutoVariable b f x one (none) zero (none) no no (: 0xFFFFFFFF u32))
         g (llvm/LLVMDIBuilderCreateGlobalVariableExpression b (none) x one x one (none) zero (none) no (none) (none) zero)
         global-local (llvm/LLVMDIBuilderCreateGlobalVariableExpression b (none) x one x one (none) zero (none) yes (none) (none) zero)
         t (llvm/LLVMDIBuilderCreateBasicType b x one (: 8 u64) zero no)
         encoded (llvm/LLVMDIBuilderCreateBasicType b x one (: 8 u64) (: 0xFF u32) no)
-        r (Fields :local (between f local "a function's of this unit")
-                  :artificial (between f artificial "a function's the compiler made")
-                  :argument (between v argument "an argument's")
-                  :variable-artificial (between v variable-artificial "a variable's the compiler made")
-                  :global-local (between (operand c g 0) (operand c global-local 0) "a variable's of this unit")
-                  :encoding (between t encoded "a number's of some kind"))]
+        near (llvm/LLVMDIBuilderCreatePointerType b t (: 64 u64) zero zero x one)
+        far (llvm/LLVMDIBuilderCreatePointerType b t (: 64 u64) zero (: 0xFFFFFFFF u32) x one)
+        r (Fields :local (between f local (: 4 u32) "a function's of this unit")
+                  :artificial (between f artificial made "a function's the compiler made")
+                  :never-returns (between f never (cast u32 llvm/LLVMDIFlagNoReturn) "a function's that never returns")
+                  :argument (between v argument (: 0xFFFF u32) "an argument's")
+                  :variable-artificial (between v variable-artificial made "a variable's the compiler made")
+                  :align (between v aligned (: 0xFFFFFFFF u32) "a variable's alignment")
+                  :global-local (between (operand c g 0) (operand c global-local 0) (: 1 u32) "a variable's of this unit")
+                  :encoding (between t encoded (: 0xFF u32) "a number's of some kind")
+                  :address-space (between near far (: 0xFFFFFFFF u32) "a pointer's to some kind of memory"))]
     (llvm/LLVMDisposeDIBuilder b)
     (llvm/LLVMDisposeModule m)
     r))

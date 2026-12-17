@@ -52,7 +52,7 @@ def compile_example(folder, arm, profile):
     log = folder / "trace.tsv"
     env = dict(base, CARGO_TARGET_DIR=str(folder))
     if arm == "stock":
-        cmd = ["cargo", "+nightly-2026-08-20"]
+        cmd = ["cargo", "+" + (root / "nightly").read_text().strip()]
     else:
         env.update(SG_ONLY="1", SG_LOG=str(log))
         cmd = [root / "cargo-stogir"]

@@ -2,8 +2,11 @@
 //! release path uses LLVM as the IR builder only, and as what joins the
 //! modules of several crates when that is asked for. A declined unit still has
 //! its original IR, so the LLVM fallback can run its full per-module pipeline.
+use crate::back::llvm_backend::ModuleRefs;
+use crate::back::owned_mc_subtarget_info::OwnedMCSubtargetInfo;
 use crate::back::lto::{ModuleBuffer, ThinData, run_pass_manager};
 use crate::back::write::{self, AutodiffStage};
+use crate::llvm_util::LLVMFeature;
 use crate::{LlvmCodegenBackend, ModuleLlvm, llvm, phases, timing};
 use rustc_codegen_ssa::back::lto::{SerializedModule, ThinModule, ThinShared};
 use rustc_codegen_ssa::back::write::{
@@ -15,17 +18,21 @@ use rustc_data_structures::jobserver;
 use rustc_data_structures::profiling::SelfProfilerRef;
 use rustc_errors::DiagCtxtHandle;
 use rustc_fs_util::path_to_c_string;
-use rustc_hir::attrs::Linkage;
+use rustc_attr_ir::Linkage;
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::mono::{
     CodegenUnit, MonoItem, MonoItemData, MonoItemPartitions, Visibility,
 };
 use rustc_middle::ty::TyCtxt;
 use rustc_middle::util::Providers;
-use rustc_session::{CodegenUnits, Session};
-use rustc_session::config::{CrateType, Lto, LtoCli, OptLevel, OutputType};
-use rustc_target::spec::{SanitizerSet, SymbolVisibility};
-use std::ffi::{CStr, CString, c_char};
+use rustc_session::{CodegenUnits, EarlySession, Session};
+use rustc_session::config::{
+    CFProtection, Lto, LtoCli, OptLevel, SplitDwarfKind,
+};
+use rustc_session::output::OutputType;
+use rustc_structures::CrateType;
+use rustc_target::spec::{CodeModel, SanitizerSet, SplitDebuginfo, SymbolVisibility, Target};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::Path;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
@@ -36,10 +43,13 @@ static OWNER: RwLock<Option<&'static CStr>> = RwLock::new(None);
 
 /// Settle who owns the session, and whether rustc may ask for thin LTO:
 /// by itself it only does so where LLVM owns it.
-pub(crate) fn begin(sess: &Session) -> bool {
+pub(crate) fn begin(sess: &EarlySession) -> bool {
     let reason = llvm_reason(sess);
     *OWNER.write().unwrap() = reason;
-    if reason.is_none() && !sess.opts.cg.llvm_args.is_empty() {
+    // What says how instructions are written is for LLVM's reader of them, which we use.
+    if reason.is_none()
+        && sess.opts.cg.llvm_args.iter().any(|arg| !arg.contains("x86-asm-syntax"))
+    {
         sess.dcx().warn("Stogir compiles this crate, and takes nothing from `-Cllvm-args`");
     }
     reason.is_some() || sess.opts.cg.lto == LtoCli::Thin
@@ -59,15 +69,30 @@ const BY_PASSES: SanitizerSet = SanitizerSet::ADDRESS
     .union(SanitizerSet::DATAFLOW)
     .union(SanitizerSet::REALTIME);
 
+// The machine that the importer's backend was built for, and the systems whose
+// object files it writes.
+const MACHINE: &str = env!("STOGIR_ARCH");
+fn has_code_for(target: &Target) -> bool {
+    target.arch.desc() == MACHINE
+        && target.pointer_width == 64
+        && match (target.os.desc(), target.env.desc()) {
+            ("macos", "") => MACHINE == "aarch64",
+            ("linux", "gnu" | "musl") => true,
+            _ => false,
+        }
+}
+
 // Explicit requests that need LLVM must not silently lose their semantics.
 // Do not use Session::lto() here: rustc enables *implicit* ThinLTO based on
 // the backend's answer to thin_lto_supported(), which it asks after init().
-pub(crate) fn llvm_reason(sess: &Session) -> Option<&'static CStr> {
+pub(crate) fn llvm_reason(sess: &EarlySession) -> Option<&'static CStr> {
     let opts = &sess.opts;
     let cg = &opts.cg;
     let unstable = &opts.unstable_opts;
     if std::env::var_os("SG_FORCE_LLVM").is_some() {
         Some(c"forced LLVM")
+    } else if !has_code_for(&sess.target) {
+        Some(c"code for another machine or system than this build of Stogir is for")
     } else if cg.linker_plugin_lto.enabled()
         && !matches!(opts.crate_types[..], [CrateType::Rlib] | [])
     {
@@ -91,8 +116,13 @@ pub(crate) fn llvm_reason(sess: &Session) -> Option<&'static CStr> {
         || !unstable.autodiff.is_empty()
         || !unstable.offload.is_empty()
         || unstable.emit_stack_sizes
+        || unstable.llvm_tpde.is_some()
     {
         Some(c"explicit LLVM passes or extensions")
+    } else if matches!(sess.code_model(), Some(CodeModel::Medium | CodeModel::Large)) {
+        Some(c"a code model for what is further than 2 GB")
+    } else if unstable.cf_protection != CFProtection::None {
+        Some(c"control flow protection")
     } else {
         None
     }
@@ -205,8 +235,7 @@ pub(crate) struct Asked {
     pub(crate) done: bool,
 }
 
-pub(crate) fn asked(module: &ModuleCodegen<ModuleLlvm>) -> Asked {
-    let route = module.module_llvm.route;
+pub(crate) fn asked(route: Route) -> Asked {
     Asked {
         only: matches!(route, Route::Pending),
         done: matches!(route, Route::Declined),
@@ -230,12 +259,12 @@ fn instrument(
         return;
     }
     let _phase = phases::start("instrument");
-    unsafe {
+    module.module_llvm.with_module_refs(|module_refs| unsafe {
         write::llvm_optimize(
             cgcx,
             prof,
             dcx,
-            module,
+            module_refs,
             None,
             None,
             config,
@@ -243,7 +272,7 @@ fn instrument(
             llvm::OptStage::PreLinkFatLTO,
             AutodiffStage::PostAD,
         )
-    }
+    });
 }
 
 impl Route {
@@ -257,25 +286,62 @@ impl Route {
     }
 }
 
+// What the whole of a module is for: the CPU, its features as LLVM writes them,
+// and what tells whether one is among them.
+fn machine_of(
+    dcx: DiagCtxtHandle<'_>,
+    machine: &llvm::TargetMachine,
+) -> (CString, CString, OwnedMCSubtargetInfo) {
+    unsafe extern "C" {
+        fn LLVMGetTargetMachineTriple(machine: &llvm::TargetMachine) -> *mut c_char;
+        fn LLVMGetTargetMachineCPU(machine: &llvm::TargetMachine) -> *mut c_char;
+        fn LLVMGetTargetMachineFeatureString(machine: &llvm::TargetMachine) -> *mut c_char;
+        fn LLVMDisposeMessage(text: *mut c_char);
+    }
+    let text = |get: unsafe extern "C" fn(&llvm::TargetMachine) -> *mut c_char| unsafe {
+        let text = get(machine);
+        let kept = CStr::from_ptr(text).to_owned();
+        LLVMDisposeMessage(text);
+        kept
+    };
+    let cpu = text(LLVMGetTargetMachineCPU);
+    let features = text(LLVMGetTargetMachineFeatureString);
+    let told = OwnedMCSubtargetInfo::new(&text(LLVMGetTargetMachineTriple), &cpu, &features)
+        .unwrap_or_else(|error| dcx.emit_fatal(error));
+    (cpu, features, told)
+}
+
+unsafe extern "C" fn has_feature(machine: *const c_void, name: *const c_char) -> bool {
+    let machine = unsafe { &*machine.cast::<OwnedMCSubtargetInfo>() };
+    let name = unsafe { CStr::from_ptr(name) }.to_str().expect("a feature's name is ASCII");
+    machine.has_features(LLVMFeature::new(name))
+}
+
 fn emit(
     dcx: DiagCtxtHandle<'_>,
     module: &ModuleLlvm,
     config: &ModuleConfig,
     object: Option<&Path>,
     assembly: Option<&Path>,
+    (in_two, apart): (bool, Option<&Path>),
     bitcode: &[u8],
     threads: &AtomicI64,
     reason: Option<&CStr>,
 ) -> bool {
     unsafe extern "C" {
         fn sg_rust_emit(
-            module: *const llvm::Module,
-            machine: *const llvm::TargetMachine,
+            module: llvm::Module<'_>,
+            cpu: *const c_char,
+            features: *const c_char,
+            machine: *const c_void,
+            has: unsafe extern "C" fn(*const c_void, *const c_char) -> bool,
             object: *const c_char,
             assembly: *const c_char,
             bitcode: *const u8,
             bitcode_len: usize,
             threads: *const AtomicI64,
+            in_two: bool,
+            apart: *const c_char,
             folding: bool,
             verify: bool,
             level: *const c_char,
@@ -292,23 +358,30 @@ fn emit(
         Size => c"s",
         SizeMin => c"z",
     };
-    let [object, assembly] = [object, assembly].map(|path| path.map(path_to_c_string));
+    let [object, assembly, apart] = [object, assembly, apart].map(|path| path.map(path_to_c_string));
     let pointer = |path: &Option<CString>| path.as_ref().map_or(std::ptr::null(), |p| p.as_ptr());
-    let result = unsafe {
+    let (cpu, features, machine) =
+        module.with_module_refs(|ModuleRefs { tm, .. }| machine_of(dcx, tm));
+    let result = module.with_module_refs(|ModuleRefs { llmod, .. }| unsafe {
         sg_rust_emit(
-            module.llmod(),
-            module.tm.raw(),
+            llmod,
+            cpu.as_ptr(),
+            features.as_ptr(),
+            (&raw const machine).cast(),
+            has_feature,
             pointer(&object),
             pointer(&assembly),
             bitcode.as_ptr(),
             bitcode.len(),
             threads,
+            in_two,
+            pointer(&apart),
             config.merge_functions,
             config.verify_llvm_ir && reason.is_none(),
             level.as_ptr(),
             reason.map_or(std::ptr::null(), CStr::as_ptr),
         )
-    };
+    });
     match result {
         1 => true,
         0 => false,
@@ -332,18 +405,21 @@ pub(crate) fn try_native(
     cgcx: &CodegenContext,
     prof: &SelfProfilerRef,
     dcx: DiagCtxtHandle<'_>,
-    module: &mut ModuleCodegen<ModuleLlvm>,
+    module: &ModuleCodegen<ModuleLlvm>,
     config: &ModuleConfig,
 ) -> bool {
-    if let Route::Llvm(reason) = module.module_llvm.route {
+    if let Route::Llvm(reason) = module.module_llvm.route.get() {
         require_llvm(dcx, reason);
         return false;
     }
     instrument(cgcx, prof, dcx, module, config);
     if config.embed_bitcode() && module.kind == ModuleKind::Regular {
         let _phase = phases::start("serialize");
-        let buffer = ModuleBuffer::new(module.module_llvm.llmod(), true);
-        module.thin_lto_buffer = Some(buffer.data().to_vec());
+        let buffer = module
+            .module_llvm
+            .with_module_refs(|ModuleRefs { llmod, .. }| ModuleBuffer::new(llmod, true));
+        let kept = module.module_llvm.thin_lto_buffer.set(buffer.data().to_vec());
+        kept.expect("a module is optimized once");
     }
     to_be_joined(cgcx) || compile(cgcx, dcx, module, config)
 }
@@ -360,7 +436,7 @@ fn with_threads<R>(
 ) -> R {
     let threads = Arc::new(AtomicI64::new(1));
     let most = cgcx.parallel.map_or(1, |n| n.get() as u64);
-    let wanted = most.min(unsafe { llvm::LLVMRustModuleCost(ll.llmod()) } / WORTH_A_THREAD);
+    let wanted = most.min(ll.with_module_refs(|ModuleRefs { llmod, .. }| unsafe { llvm::LLVMRustModuleCost(llmod) }) / WORTH_A_THREAD);
     if wanted < 2 || cgcx.module_config.opt_level.unwrap_or(OptLevel::No) == OptLevel::No {
         return work(&threads);
     }
@@ -389,35 +465,31 @@ fn with_threads<R>(
 fn compile(
     cgcx: &CodegenContext,
     dcx: DiagCtxtHandle<'_>,
-    module: &mut ModuleCodegen<ModuleLlvm>,
+    module: &ModuleCodegen<ModuleLlvm>,
     config: &ModuleConfig,
 ) -> bool {
-    assert!(matches!(module.module_llvm.route, Route::Pending));
+    assert!(matches!(module.module_llvm.route.get(), Route::Pending));
     // Bitcode and IR that is asked for is rustc's unoptimized module.
     let object = matches!(config.emit_obj, EmitObj::ObjectCode(_));
     if !object && !config.emit_asm {
         return true;
     }
-    let ll = &mut module.module_llvm;
-    if cgcx.target_can_use_split_dwarf
-        && cgcx.split_debuginfo != rustc_target::spec::SplitDebuginfo::Off
-    {
-        let reason = c"split DWARF file";
-        require_llvm(dcx, reason);
-        ll.route = Route::Llvm(reason);
-        return false;
-    }
+    let ll = &module.module_llvm;
+    // Where the part of the debugging information that no linker reads is to be.
+    let in_two = cgcx.target_can_use_split_dwarf && cgcx.split_debuginfo != SplitDebuginfo::Off;
+    let apart = (in_two && object && cgcx.split_dwarf_kind == SplitDwarfKind::Split)
+        .then(|| cgcx.output_filenames.temp_path_dwo_for_cgu(&module.name));
     let at = |kind| cgcx.output_filenames.temp_path_for_cgu(kind, &module.name);
     let path = at(OutputType::Object);
     let object = object.then_some(&*path);
     let assembly = config.emit_asm.then(|| at(OutputType::Assembly));
     let mut phase = phases::start("stogir");
     let mut timer = timing::Emission::start(&path);
-    let bitcode = module.thin_lto_buffer.as_deref().unwrap_or(&[]);
+    let bitcode = ll.thin_lto_buffer.get().map_or(&[][..], |bitcode| bitcode);
     if with_threads(cgcx, ll, |threads| {
-        emit(dcx, ll, config, object, assembly.as_deref(), bitcode, threads, None)
+        emit(dcx, ll, config, object, assembly.as_deref(), (in_two, apart.as_deref()), bitcode, threads, None)
     }) {
-        ll.route = Route::Emitted;
+        ll.route.set(Route::Emitted);
         true
     } else {
         // Time the actual LLVM writer separately from the failed import.
@@ -427,7 +499,7 @@ fn compile(
         if let Some(p) = &mut phase {
             p.declined();
         }
-        ll.route = Route::Declined;
+        ll.route.set(Route::Declined);
         false
     }
 }
@@ -440,20 +512,18 @@ fn remove_unreachable(module: &ModuleCodegen<ModuleLlvm>) {
         fn LLVMCreatePassBuilderOptions() -> *mut Options;
         fn LLVMDisposePassBuilderOptions(options: *mut Options);
         fn LLVMRunPasses(
-            module: *const llvm::Module,
+            module: llvm::Module<'_>,
             passes: *const c_char,
-            machine: *const llvm::TargetMachine,
+            machine: &llvm::TargetMachine,
             options: *mut Options,
-        ) -> *mut std::ffi::c_void;
+        ) -> *mut c_void;
     }
-    let ll = &module.module_llvm;
-    unsafe {
+    module.module_llvm.with_module_refs(|ModuleRefs { llmod, tm, .. }| unsafe {
         let options = LLVMCreatePassBuilderOptions();
-        let error =
-            LLVMRunPasses(ll.llmod(), c"globaldce".as_ptr(), ll.tm.raw(), options);
+        let error = LLVMRunPasses(llmod, c"globaldce".as_ptr(), tm, options);
         LLVMDisposePassBuilderOptions(options);
         assert!(error.is_null(), "LLVM has no globaldce");
-    }
+    });
 }
 
 /// A module that others have been joined into, before its code is written.
@@ -461,21 +531,21 @@ pub(crate) fn finish(
     cgcx: &CodegenContext,
     prof: &SelfProfilerRef,
     dcx: DiagCtxtHandle<'_>,
-    module: &mut ModuleCodegen<ModuleLlvm>,
+    module: &ModuleCodegen<ModuleLlvm>,
 ) {
     let config = &cgcx.module_config;
-    if matches!(module.module_llvm.route, Route::Pending) {
+    if matches!(module.module_llvm.route.get(), Route::Pending) {
         remove_unreachable(module);
         if compile(cgcx, dcx, module, config) {
             return;
         }
         // Nothing in it has been optimized yet.
-        unsafe {
+        module.module_llvm.with_module_refs(|module_refs| unsafe {
             write::llvm_optimize(
                 cgcx,
                 prof,
                 dcx,
-                module,
+                module_refs,
                 None,
                 None,
                 config,
@@ -483,7 +553,7 @@ pub(crate) fn finish(
                 llvm::OptStage::PreLinkFatLTO,
                 AutodiffStage::PostAD,
             )
-        }
+        });
     }
     run_pass_manager(cgcx, prof, dcx, module, false);
 }
@@ -515,9 +585,9 @@ pub(crate) fn join(
     let mut all: Vec<_> = local
         .into_iter()
         .map(|module| match module {
-            ThinLtoInput::Red { name, buffer } => (buffer, name),
-            ThinLtoInput::Green { wp, bitcode_path } => {
-                (SerializedModule::from_file(&bitcode_path), wp.cgu_name)
+            ThinLtoInput::Red { name, buffer, path: _ } => (buffer, name),
+            ThinLtoInput::Green { name, bitcode_path } => {
+                (SerializedModule::from_file(&bitcode_path), name)
             }
         })
         .map(|(buffer, name)| (buffer, CString::new(name).unwrap()))
@@ -549,19 +619,18 @@ pub(crate) fn joined(
         name.to_str().unwrap(),
         ModuleLlvm::parse(cgcx, tm_factory, name, shared.modules[0].data(), dcx),
     );
-    let llmod = module.module_llvm.llmod();
-    let _handler = write::DiagnosticHandlers::new(
-        cgcx,
-        shared_emitter,
-        &module.module_llvm.llcx,
-        &module,
-        write::CodegenDiagnosticsStage::LTO,
-    );
-    unsafe {
+    module.module_llvm.with_module_refs(|ModuleRefs { llcx, llmod, .. }| unsafe {
+        let _handler = write::DiagnosticHandlers::new(
+            cgcx,
+            shared_emitter,
+            llcx,
+            &module,
+            write::CodegenDiagnosticsStage::LTO,
+        );
         let linker = llvm::LLVMRustLinkerNew(llmod);
         for (bitcode, name) in std::iter::zip(&shared.modules, &shared.module_names).skip(1) {
             let data = bitcode.data();
-            if !llvm::LLVMRustLinkerAdd(linker, data.as_ptr().cast(), data.len()) {
+            if !llvm::LLVMRustLinkerAdd(linker, data.as_ptr(), data.len()) {
                 let name = name.clone();
                 write::llvm_err(dcx, crate::diagnostics::LlvmError::LoadBitcode { name })
             }
@@ -569,8 +638,7 @@ pub(crate) fn joined(
         llvm::LLVMRustLinkerFree(linker);
         let symbols: Vec<_> = symbols.iter().map(|c| c.as_ptr()).collect();
         llvm::LLVMRustRunRestrictionPass(llmod, symbols.as_ptr(), symbols.len());
-    }
-    drop(_handler);
+    });
     module
 }
 
@@ -580,10 +648,10 @@ pub(crate) fn record_llvm(
     config: &ModuleConfig,
     path: &Path,
 ) {
-    match ll.route {
+    match ll.route.get() {
         Route::Llvm(reason) => {
             require_llvm(dcx, reason);
-            assert!(!emit(dcx, ll, config, Some(path), None, &[], &AtomicI64::new(1), Some(reason)));
+            assert!(!emit(dcx, ll, config, Some(path), None, (false, None), &[], &AtomicI64::new(1), Some(reason)));
         }
         Route::Declined => {}
         _ => dcx.fatal("unaccounted LLVM object emission"),

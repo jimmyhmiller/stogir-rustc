@@ -7,12 +7,12 @@
 (import "coil.string" :as str)
 (import "coil.atomic" :as atomic)
 (import "coil.var" :use [var-static])
-(cimport "llvm-c/Core.h" :use [LLVMGetModuleFlag 
+(cimport "llvm-c/Core.h" :use [LLVMGetModuleFlag LLVMBuildShuffleVector LLVMConstVector LLVMConstInt LLVMStructTypeInContext LLVMGetReturnType LLVMGetParamTypes
   LLVMContextCreate LLVMModuleCreateWithNameInContext LLVMCreateMemoryBufferWithContentsOfFile LLVMDisposeModule LLVMDisposeMessage
-  LLVMGetModuleContext LLVMGetGlobalParent LLVMGetTarget LLVMGetModuleInlineAsm
+  LLVMGetModuleContext LLVMGetTypeContext LLVMGetGlobalParent LLVMGetTarget
   LLVMGetFirstFunction LLVMGetNextFunction LLVMGetFirstGlobal LLVMGetNextGlobal
   LLVMGetFirstGlobalAlias LLVMGetNextGlobalAlias LLVMGetFirstGlobalIFunc LLVMAliasGetAliasee
-  LLVMGetNamedGlobal LLVMGetNamedFunction
+  LLVMGetNamedGlobal LLVMGetNamedFunction LLVMAddGlobal LLVMDeleteGlobal
   LLVMIsDeclaration LLVMGetLinkage LLVMGetVisibility LLVMGetSection LLVMGetAlignment LLVMGetUnnamedAddress
   LLVMGlobalGetValueType LLVMIsThreadLocal LLVMGetThreadLocalMode LLVMIsExternallyInitialized LLVMIsGlobalConstant LLVMGetInitializer
   LLVMGetValueName2 LLVMGetValueKind LLVMTypeOf LLVMPrintValueToString LLVMPrintTypeToString
@@ -31,7 +31,7 @@
   LLVMFunctionValueKind LLVMGlobalAliasValueKind LLVMGlobalVariableValueKind LLVMConstantExprValueKind
   LLVMConstantIntValueKind LLVMConstantFPValueKind LLVMConstantPointerNullValueKind
   LLVMExternalLinkage LLVMInternalLinkage LLVMPrivateLinkage LLVMWeakAnyLinkage LLVMWeakODRLinkage
-  LLVMLinkOnceAnyLinkage LLVMLinkOnceODRLinkage LLVMExternalWeakLinkage LLVMHiddenVisibility LLVMProtectedVisibility
+  LLVMLinkOnceAnyLinkage LLVMLinkOnceODRLinkage LLVMExternalWeakLinkage LLVMDefaultVisibility LLVMHiddenVisibility LLVMProtectedVisibility
   LLVMRet LLVMUncondBr LLVMCondBr LLVMSwitch LLVMUnreachable LLVMAdd LLVMSub LLVMMul LLVMUDiv LLVMSDiv LLVMURem LLVMSRem
   LLVMShl LLVMLShr LLVMAShr LLVMAnd LLVMOr LLVMXor LLVMFAdd LLVMFSub LLVMFMul LLVMFDiv LLVMFNeg
   LLVMAlloca LLVMLoad LLVMStore LLVMGetElementPtr LLVMTrunc LLVMZExt LLVMSExt LLVMPtrToInt LLVMPtrToAddr LLVMIntToPtr LLVMBitCast
@@ -43,7 +43,7 @@
   LLVMGetAtomicRMWBinOp LLVMGetCmpXchgSuccessOrdering LLVMGetCmpXchgFailureOrdering LLVMIsAtomicSingleThread
   LLVMAtomicOrderingNotAtomic LLVMAtomicOrderingUnordered LLVMAtomicOrderingMonotonic LLVMAtomicOrderingAcquire LLVMAtomicOrderingRelease
   LLVMAtomicOrderingAcquireRelease LLVMAtomicOrderingSequentiallyConsistent
-  LLVMGetAttributeCountAtIndex LLVMGetAttributesAtIndex LLVMIsStringAttribute LLVMGetEnumAttributeKind LLVMGetEnumAttributeValue
+  LLVMGetAttributeCountAtIndex LLVMGetAttributesAtIndex LLVMIsStringAttribute LLVMGetEnumAttributeKind LLVMGetEnumAttributeValue LLVMGetTypeAttributeValue
   LLVMGetStringAttributeKind LLVMGetStringAttributeValue LLVMTailCallKindMustTail LLVMHasPrefixData LLVMHasPrologueData LLVMGetGC
   LLVMAppendingLinkage LLVMCommonLinkage LLVMAvailableExternallyLinkage LLVMGetNamedMetadata LLVMInlineAsmValueKind LLVMInstructionValueKind LLVMNoUnnamedAddr LLVMGlobalUnnamedAddr
   LLVMGetMaskValue LLVMGetNumMaskElements
@@ -52,8 +52,10 @@
   LLVMGetCalledValue LLVMGetNumArgOperands LLVMGetCalledFunctionType LLVMCountParamTypes LLVMGetInstructionCallConv
   LLVMGetEnumAttributeKindForName LLVMGetEnumAttributeAtIndex LLVMGetCallSiteEnumAttribute LLVMGetStringAttributeAtIndex
   LLVMOpaqueBuilder LLVMAddFunction LLVMSetLinkage LLVMAppendBasicBlockInContext LLVMCreateBuilderInContext LLVMPositionBuilderAtEnd
-  LLVMBuildCall2 LLVMBuildStore LLVMBuildExtractValue LLVMBuildStructGEP2 LLVMBuildRetVoid LLVMDisposeBuilder LLVMFunctionType LLVMVoidTypeInContext LLVMPointerTypeInContext LLVMAddTargetDependentFunctionAttr
-  LLVMCreateEnumAttribute LLVMAddAttributeAtIndex
+  LLVMGetDataLayoutStr LLVMPrintTypeToString LLVMBuildCall2 LLVMBuildStore LLVMBuildExtractValue LLVMBuildStructGEP2 LLVMBuildRetVoid LLVMDisposeBuilder LLVMFunctionType LLVMVoidTypeInContext LLVMPointerTypeInContext LLVMAddTargetDependentFunctionAttr
+  LLVMCreateEnumAttribute LLVMAddAttributeAtIndex LLVMGetCallSiteAttributeCount LLVMGetCallSiteAttributes LLVMAddCallSiteAttribute
+  LLVMModuleCreateWithNameInContext LLVMDisposeModule LLVMSetTarget LLVMSetDataLayout LLVMReplaceAllUsesWith LLVMDeleteFunction LLVMSetValueName2
+  LLVMSetFunctionCallConv LLVMSetInstructionCallConv LLVMSetVisibility LLVMSetAlignment LLVMBuildLoad2 LLVMBuildAlloca LLVMBuildRet LLVMGetIntrinsicDeclaration
   LLVMGetFirstUse LLVMGetNextUse LLVMGetUser LLVMIsAInlineAsm LLVMHasPersonalityFn LLVMGetNumOperandBundles LLVMGetTailCallKind
   LLVMLookupIntrinsicID LLVMGetRawDataValues LLVMConstantDataArrayValueKind LLVMConstantDataVectorValueKind
   LLVMGetFunctionCallConv LLVMConstantAggregateZeroValueKind
@@ -62,19 +64,22 @@
 (cimport "llvm-c/Target.h" :use [LLVMGetModuleDataLayout LLVMABISizeOfType LLVMStoreSizeOfType LLVMOffsetOfElement LLVMABIAlignmentOfType])
 (cimport "llvm-c/DebugInfo.h" :use [LLVMGetMetadataKind LLVMGetDINodeTag LLVMGetSubprogram LLVMInstructionGetDebugLoc
   LLVMDILocationGetLine LLVMDILocationGetColumn LLVMDILocationGetScope LLVMDILocationGetInlinedAt LLVMDIScopeGetFile
-  LLVMDITypeGetName LLVMDITypeGetSizeInBits LLVMDITypeGetOffsetInBits LLVMDITypeGetLine LLVMDITypeGetFlags
+  LLVMDITypeGetName LLVMDITypeGetSizeInBits LLVMDITypeGetAlignInBits LLVMDITypeGetOffsetInBits LLVMDITypeGetLine LLVMDITypeGetFlags
   LLVMDIVariableGetFile LLVMDIVariableGetLine LLVMDISubprogramGetLine
-  LLVMDIFlagFwdDecl LLVMDIFlagArtificial
+  LLVMDIFlagFwdDecl LLVMDIFlagPublic LLVMDIFlagFixedEnum LLVMDIFlagArtificial LLVMDIFlagNoReturn
   LLVMCreateDIBuilder LLVMDisposeDIBuilder LLVMDIBuilderCreateFunction LLVMDIBuilderCreateAutoVariable LLVMDIBuilderCreateParameterVariable
-  LLVMDIBuilderCreateGlobalVariableExpression LLVMDIBuilderCreateBasicType
+  LLVMDIBuilderCreateGlobalVariableExpression LLVMDIBuilderCreateBasicType LLVMDIBuilderCreatePointerType
   LLVMDIFileMetadataKind LLVMDICompileUnitMetadataKind LLVMDINamespaceMetadataKind LLVMDISubprogramMetadataKind
-  LLVMDILexicalBlockMetadataKind LLVMDILexicalBlockFileMetadataKind
+  LLVMDILexicalBlockMetadataKind LLVMDILocalVariableMetadataKind LLVMDILexicalBlockFileMetadataKind
   LLVMDIBasicTypeMetadataKind LLVMDIDerivedTypeMetadataKind LLVMDICompositeTypeMetadataKind LLVMDISubroutineTypeMetadataKind
   LLVMDIEnumeratorMetadataKind LLVMDISubrangeMetadataKind LLVMDITemplateValueParameterMetadataKind])
+(cimport "llvm-c/Comdat.h" :use [LLVMComdat LLVMGetComdat LLVMSetComdat LLVMGetComdatSelectionKind LLVMAnyComdatSelectionKind LLVMNoDeduplicateComdatSelectionKind])
 (cimport "llvm-c/BitReader.h" :use [LLVMParseBitcodeInContext2])
 (cimport "llvm-c/Error.h" :use [LLVMOpaqueError LLVMGetErrorMessage LLVMDisposeErrorMessage])
 (cimport "llvm-c/Transforms/PassBuilder.h" :use [LLVMRunPasses LLVMCreatePassBuilderOptions LLVMDisposePassBuilderOptions LLVMOpaqueTargetMachine])
 
+;;; How types are laid out, as LLVM writes it.
+(defn layout-text [(m (ptr LLVMOpaqueModule))] (-> String) (str/from-cstr (LLVMGetDataLayoutStr m)))
 ;;; The interface's own names for what it cannot hold, and values by address.
 (defn nothing [] (-> (ptr LLVMOpaqueValue)) (cast (ptr LLVMOpaqueValue) 0))
 (defn nothing? :inline (Always) [(v (ptr LLVMOpaqueValue))] (-> bool) (= v (cast (ptr LLVMOpaqueValue) 0)))
@@ -106,20 +111,20 @@
         count (* 2 (+ k 1))
         (mut limbs) (ArrayList::new [u64] (malloc-allocator))
         (mut word) (: 0 u64)]
-    (for _ (range 0 count) (push! (mut limbs) (: 0 u64)))
+    (for [_ (range 0 count)] (push! (mut limbs) (: 0 u64)))
     (if truth (set! (mut limbs) 0 (: 1 u64))
-      (for i (range (if minus (+ start 1) start) (len text))
+      (for [i (range (if minus (+ start 1) start) (len text))]
         (let [digit (byte-at text i)
               (mut carry) (cast u64 (- digit #\0))]
           (unless (and (>= digit #\0) (<= digit #\9)) (panic "not an integer constant: {}" text))
-          (for j (range 0 count)
+          (for [j (range 0 count)]
             (let [x (+ (* (get limbs j) (: 10 u64)) carry)]
               (set! (mut limbs) j (& x (: 0xFFFFFFFF u64)))
               (set! carry (>> x (: 32 u64))))))))
     ; The negative is the complement and one more, which carries past zeros.
     (when minus
       (let [(mut carry) (: 1 u64)]
-        (for j (range 0 count)
+        (for [j (range 0 count)]
           (let [x (+ (^ (get limbs j) (: 0xFFFFFFFF u64)) carry)]
             (set! (mut limbs) j (& x (: 0xFFFFFFFF u64)))
             (set! carry (>> x (: 32 u64)))))))
@@ -136,6 +141,7 @@
 ;;; `name` as C has it, for as long as the process runs.
 (defn kept-name [(name String)] (-> (ptr i8)) (str/to-cstr (malloc-allocator) name))
 (defn no-name [] (-> (ptr i8)) c"")
+(defn as-text [(name (ptr i8))] (-> String) (str/from-cstr name))
 ;;; C's copy of text, which nothing reads any more.
 (defn forget [(text (ptr i8))] (-> void)
   (String::free! (malloc-allocator) (str/from-cstr text)))
@@ -197,11 +203,59 @@
         (forget b)))))
 (defn say! [(f (ptr LLVMOpaqueValue)) (name String)] (-> void)
   (LLVMAddAttributeAtIndex f (: 0xFFFFFFFF u32) (LLVMCreateEnumAttribute (LLVMGetModuleContext (LLVMGetGlobalParent f)) (attribute name) (: 0 u64))))
+(defn say-value! [(f (ptr LLVMOpaqueValue)) (name String) (value u64)] (-> void)
+  (LLVMAddAttributeAtIndex f (: 0xFFFFFFFF u32) (LLVMCreateEnumAttribute (LLVMGetModuleContext (LLVMGetGlobalParent f)) (attribute name) value)))
+
+;;; What is said of the result of a function or a call, 0, or of an argument, from 1:
+;;; of one call as of another, of a function as of another, of a call as of a function.
+(defn room-for [(n u32)] (-> (ArrayList (ptr LLVMOpaqueAttributeRef)))
+  (let [(mut all) (ArrayList::new [(ptr LLVMOpaqueAttributeRef)] (malloc-allocator))]
+    (for [_ (range 0 (cast i64 n))] (push! (mut all) (cast (ptr LLVMOpaqueAttributeRef) 0)))
+    all))
+(defn said-of-call [(x (ptr LLVMOpaqueValue)) (at u32)] (-> (ArrayList (ptr LLVMOpaqueAttributeRef)))
+  (let [(mut all) (room-for (LLVMGetCallSiteAttributeCount x at))]
+    (when (> (len all) 0) (LLVMGetCallSiteAttributes x at (elem (mut all) 0)))
+    all))
+(defn said-of-function [(f (ptr LLVMOpaqueValue)) (at u32)] (-> (ArrayList (ptr LLVMOpaqueAttributeRef)))
+  (let [(mut all) (room-for (LLVMGetAttributeCountAtIndex f at))]
+    (when (> (len all) 0) (LLVMGetAttributesAtIndex f at (elem (mut all) 0)))
+    all))
+(defn same-of-call! [(to (ptr LLVMOpaqueValue)) (from (ptr LLVMOpaqueValue)) (at i64)] (-> void)
+  (let [(mut all) (said-of-call from (cast u32 at))] (for [a all] (LLVMAddCallSiteAttribute to (cast u32 at) a)) (free! (mut all))))
+(defn same-of-function! [(to (ptr LLVMOpaqueValue)) (from (ptr LLVMOpaqueValue)) (at i64)] (-> void) (same-in-function! to at from at))
+(defn same-in-function! [(to (ptr LLVMOpaqueValue)) (there i64) (from (ptr LLVMOpaqueValue)) (at i64)] (-> void)
+  (let [(mut all) (said-of-function from (cast u32 at))] (for [a all] (LLVMAddAttributeAtIndex to (cast u32 there) a)) (free! (mut all))))
+(defn same-for-call! [(to (ptr LLVMOpaqueValue)) (from (ptr LLVMOpaqueValue)) (at i64)] (-> void)
+  (let [(mut all) (said-of-function from (cast u32 at))] (for [a all] (LLVMAddCallSiteAttribute to (cast u32 at) a)) (free! (mut all))))
+
+;;; `count` lanes of `a` and, after its own, `b`, from lane `from` on.
+(defn lanes-of [(build (ptr LLVMOpaqueBuilder)) (a (ptr LLVMOpaqueValue)) (b (ptr LLVMOpaqueValue)) (from i64) (count i64)] (-> (ptr LLVMOpaqueValue))
+  (let [word (LLVMIntTypeInContext (LLVMGetTypeContext (LLVMTypeOf a)) (: 32 u32))
+        (mut which) (ArrayList::new [(ptr LLVMOpaqueValue)] (malloc-allocator))]
+    (for [k (range 0 count)] (push! (mut which) (LLVMConstInt word (cast u64 (+ from k)) (: 0 i32))))
+    (let [r (LLVMBuildShuffleVector build a b (LLVMConstVector (elem (mut which) 0) (cast u32 count)) c"")]
+      (free! (mut which))
+      r)))
+
+;;; A module for the same machine, in the same context.
+(defn no-module? [(m (ptr LLVMOpaqueModule))] (-> bool) (= m (cast (ptr LLVMOpaqueModule) 0)))
+(defn beside [(m (ptr LLVMOpaqueModule))] (-> (ptr LLVMOpaqueModule))
+  (let [r (LLVMModuleCreateWithNameInContext c"bridges" (LLVMGetModuleContext m))]
+    (LLVMSetTarget r (LLVMGetTarget m))
+    (LLVMSetDataLayout r (LLVMGetDataLayoutStr m))
+    r))
+(defn rename! [(v (ptr LLVMOpaqueValue)) (name String)] (-> void)
+  (let [text (kept-name name)] (LLVMSetValueName2 v text (cast u64 (len name))) (forget text)))
+(defn start-unnamed! [(b (ptr LLVMOpaqueBuilder)) (m (ptr LLVMOpaqueModule)) (room (ptr LLVMOpaqueValue))] (-> void)
+  (let [(mut t) (LLVMTypeOf room)
+        f (LLVMGetIntrinsicDeclaration m (intrinsic-number "llvm.va_start") (mut t) (: 1 u64))
+        (mut x) room]
+    (do (LLVMBuildCall2 b (LLVMGlobalGetValueType f) f (mut x) (: 1 u32) c"") (do))))
 (defn attribute-count [(f (ptr LLVMOpaqueValue))] (-> i64) (cast i64 (LLVMGetAttributeCountAtIndex f (: 0xFFFFFFFF u32))))
 (defn attributes-of [(f (ptr LLVMOpaqueValue))] (-> (ArrayList (ptr LLVMOpaqueAttributeRef)))
   (let [n (attribute-count f)
         (mut all) (ArrayList::new [(ptr LLVMOpaqueAttributeRef)] (malloc-allocator))]
-    (for _ (range 0 n) (push! (mut all) (cast (ptr LLVMOpaqueAttributeRef) 0)))
+    (for [_ (range 0 n)] (push! (mut all) (cast (ptr LLVMOpaqueAttributeRef) 0)))
     (when (> n 0) (LLVMGetAttributesAtIndex f (: 0xFFFFFFFF u32) (elem (mut all) 0)))
     all))
 (defn text-kind [(a (ptr LLVMOpaqueAttributeRef))] (-> String) (let [(mut n) (: 0 u32)] (str/from-cstr (LLVMGetStringAttributeKind a (mut n)))))
@@ -221,11 +275,10 @@
 (defn name-text [(v (ptr LLVMOpaqueValue))] (-> String) (str/from-cstr (value-name v)))
 (defn section-text [(v (ptr LLVMOpaqueValue))] (-> String)
   (let [p (LLVMGetSection v)] (if (= p (cast (ptr i8) 0)) "" (str/from-cstr p))))
-(defn module-assembly? [(m (ptr LLVMOpaqueModule))] (-> bool) (let [(mut n) (: 0 u64)] (LLVMGetModuleInlineAsm m (mut n)) (> n (: 0 u64))))
 ;;; Part `k` of text with commas between its parts, or none.
 (defn part-of [(text String) (k i64)] (-> String)
   (let [(mut at) 0 (mut i) 0 (mut out) ""]
-    (for part (split text ",") (do (when (= i k) (set! out part)) (set! i (+ i 1))))
+    (for [part (split text ",")] (do (when (= i k) (set! out part)) (set! i (+ i 1))))
     out))
 
 (defn starts? [(text String) (with String)] (-> bool) (starts-with? text with))
@@ -238,7 +291,7 @@
 (defn padded-name [(with String) (n i64) (digits i64)] (-> String)
   (let [(mut out) (str/StringBuilder::new (malloc-allocator)) (mut place) 1]
     (push-str! (mut out) with)
-    (for _k (range 1 digits) (set! place (* place 10)))
+    (for [_k (range 1 digits)] (set! place (* place 10)))
     (while (> place 0)
       (push! (mut out) (cast u8 (+ 48 (% (/ n place) 10))))
       (set! place (/ place 10)))
@@ -250,8 +303,8 @@
   (let [(mut size) (+ (len OWN) 1) (mut rest) n]
     (while (> rest 9) (set! size (+ size 1)) (set! rest (/ rest 10)))
     (let [text (match (alloc/alloc [u8] (malloc-allocator) (+ size 1)) (Some [room] room) (None [] (panic "out of memory"))) (mut left) n]
-      (for k (range 0 (len OWN)) (set! text k (byte-at OWN k)))
-      (for k (range 0 (- size (len OWN)))
+      (for [k (range 0 (len OWN))] (set! text k (byte-at OWN k)))
+      (for [k (range 0 (- size (len OWN)))]
         (set! text (- size k 1) (cast u8 (+ 48 (% left 10))))
         (set! left (/ left 10)))
       (set! text size (: 0 u8))
@@ -265,3 +318,32 @@
   (let [p (alloc/box! (malloc-allocator) T x)
         before (atomic/cas (.cell shared-cell) 0 (primitive/cast i64 p))]
     (if (= before 0) (primitive/cast u64 p) (primitive/cast u64 before))))
+;;; The group it is kept or left out with, or 0, as a number that only it has.
+(defn group-of [(g (ptr LLVMOpaqueValue))] (-> u64) (primitive/cast u64 (LLVMGetComdat g)))
+(defn grouped? [(g (ptr LLVMOpaqueValue))] (-> bool) (!= (group-of g) (: 0 u64)))
+;;; Whether the linker keeps one of those of its name that the files have, or all.
+(defn group-once? [(g (ptr LLVMOpaqueValue))] (-> bool)
+  (let [kind (LLVMGetComdatSelectionKind (LLVMGetComdat g))]
+    (unless (or (= kind LLVMAnyComdatSelectionKind) (= kind LLVMNoDeduplicateComdatSelectionKind))
+      (panic "a group of things of which the linker is to keep one by what is in it, which ELF has not: {}" (taken (LLVMPrintValueToString g))))
+    (= kind LLVMAnyComdatSelectionKind)))
+;;; The name of the group `g` is in, for as long as the process runs. The interface
+;;; does not give it, but prints it: after `comdat($`, of something small made for that.
+(defn group-name [(m (ptr LLVMOpaqueModule)) (g (ptr LLVMOpaqueValue))] (-> (ptr i8))
+  (let [small (LLVMAddGlobal m (LLVMTypeOf g) c"")
+        text (do (LLVMSetComdat small (LLVMGetComdat g)) (taken (LLVMPrintValueToString small)))
+        mark "comdat($"
+        (mut at) (+ (match (find text mark) (Some [at] at) (None [] (panic "no group in {}" text))) (len mark))
+        quoted (= (byte-at text at) #\")
+        (mut name) (str/StringBuilder::new (malloc-allocator))]
+    (LLVMDeleteGlobal small)
+    (when quoted (set! at (+ at 1)))
+    (while (!= (byte-at text at) (if quoted #\" #\)))
+      (if (= (byte-at text at) #\\)      ; and its number, in two digits of 16
+        (do (push! (mut name) (cast u8 (+ (* 16 (hex-digit (byte-at text (+ at 1)))) (hex-digit (byte-at text (+ at 2))))))
+            (set! at (+ at 3)))
+        (do (push! (mut name) (byte-at text at)) (set! at (+ at 1)))))
+    (String::free! (malloc-allocator) text)
+    (kept-name (finish! (mut name)))))
+(defn hex-digit [(c u8)] (-> i64)
+  (cast i64 (if (<= c #\9) (- c #\0) (+ (- (| c (: 32 u8)) #\a) (: 10 u8)))))

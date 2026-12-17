@@ -58,6 +58,7 @@ with lanes.translate
 with neon-lanes.translate on a64
 with sse-lanes.translate on x64
 with vectors.translate
+with x86.translate on x64
 with reals.translate
 with memory.translate
 with neon.translate on a64

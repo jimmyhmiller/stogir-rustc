@@ -21,7 +21,7 @@ from time import perf_counter
 root = Path(__file__).resolve().parents[1]
 build = root.parent / "out" / "rustc"
 target = "aarch64-apple-darwin"
-channel = "nightly-2026-08-20"
+channel = (root / "nightly").read_text().strip()
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("crate", choices=["cargo-demo", "corpus", "brotli", "regex"])
 parser.add_argument("--profile", choices=("debug", "release", "both"), default="both")

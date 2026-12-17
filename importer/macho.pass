@@ -132,12 +132,13 @@ const OF-PROGRAM = 0x10;
 const KEPT = 0x20;
 const MAY-MISS = 0x40;
 const ONE-OF-SEVERAL = 0x80;
+const ALTERNATE = 0x200;
 const WEAK = typed[u8](2);
 fn type-of(n: Name) -> i64 = let here = n.part > 0, own = n.of.binding == typed[u8](0) in
   if(here, DEFINED-HERE, 0) | if(here and own, 0, OUTSIDE)
     | if(here and not(own) and ((n.told & objects::PRIVATE) == 1 or (n.told & objects::PRIVATE) == objects::HIDDEN), OF-PROGRAM, 0);
 fn more-of(n: Name) -> i64 =
-  if(n.of.binding == WEAK, if(n.part > 0, ONE-OF-SEVERAL, MAY-MISS), 0) | if((n.told & objects::RETAINED) != 0, KEPT, 0);
+  if(n.of.binding == WEAK, if(n.part > 0, ONE-OF-SEVERAL, MAY-MISS), 0) | if((n.told & objects::RETAINED) != 0, KEPT, 0) | if((n.told & objects::WITHIN) != 0, ALTERNATE, 0);
 # A private name is the linker's alone: it still begins something, which is left out
 # if nothing needs it. C's names all have a line before them.
 fn before(n: Name) -> String = let line = (n.told & objects::PLAIN) == 0, own = (n.told & objects::PRIVATE) == objects::PRIVATE in choose {

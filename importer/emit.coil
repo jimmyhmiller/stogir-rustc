@@ -3,6 +3,7 @@
 ;;; module is in CIR is said in the .translate and .pass files.
 (module rustc.emit)
 (import "coil.alloc" :use [malloc-allocator])
+(import "coil.cc" :as cc)
 (import "coil.fs" :as fs)
 (import "coil.libc" :as libc)
 (import "coil.os" :as os)
@@ -10,13 +11,14 @@
 (import "coil.string" :as str)
 (import "coil.time" :use [Instant Duration])
 (import "rustc.bridge" :as to)
+(import "rustc.foreign" :as foreign)
+(import "rustc.beside" :as beside)
 (import "rustc.held" :as held)
 (import "rustc.llvm" :as llvm)
 (import "rustc.module" :as module)
 (import "rustc.debug" :as debug)
 (import "rustc.listing" :as listing)
 (import "rustc.assembler" :as assembler)
-(cimport "llvm-c/TargetMachine.h" :use [LLVMOpaqueTargetMachine LLVMGetTargetMachineCPU LLVMGetTargetMachineFeatureString])
 (cimport "llvm-c/Analysis.h" :use [LLVMVerifyModule LLVMReturnStatusAction])
 
 (const EMITTED (: 1 i32))
@@ -42,7 +44,7 @@
   (eprintln "{}: {}" path (os/errno-message (os/errno))))
 (defn one-line [(text String)] (-> String)
   (let [(mut out) (str/StringBuilder::new (malloc-allocator))]
-    (for i (range 0 (len text))
+    (for [i (range 0 (len text))]
       (let [c (byte-at text i)]
         (push! (mut out) (if (or (= c #\newline) (= c #\return) (= c #\tab)) #\space c))))
     (finish! (mut out))))
@@ -82,7 +84,7 @@
   (let [log (setting c"SG_SURVEY")]
     (or (= (len log) 0)
         (let [(mut text) (str/StringBuilder::new (malloc-allocator))]
-          (for fault (.faults s) (str/format! (mut text) "{}\t{}\n" path (one-line fault)))
+          (for [fault (.faults s)] (str/format! (mut text) "{}\t{}\n" path (one-line fault)))
           (let [ok (append! log (as-str text))] (free! (mut text)) ok)))))
 
 (defn declined! [(path String) (m (ptr llvm/LLVMOpaqueModule)) (level String) (ms f64) (why String)] (-> i32)
@@ -113,12 +115,17 @@
 ;;; The module as an object file at `c-object` and as assembly at `c-assembly`,
 ;;; whichever is not null: 1 if it is there, 0 if LLVM is to
 ;;; make it, for `unsupported` or what has no translation, and -1 if neither may.
+;;; What it is for is called `cpu` and has `features`, both as LLVM writes them;
+;;; `has` says of `machine`, which is the caller's own, whether it has a feature.
 ;;; The `bitcode-size` bytes at `bitcode`, if any, go along in it for LTO. How
 ;;; many threads may work on it is at `threads`, and may change meanwhile. With
-;;; `folding`, functions whose code is the same may be one.
-(defn emit [(m (ptr llvm/LLVMOpaqueModule)) (machine (ptr LLVMOpaqueTargetMachine)) (c-object (ptr i8)) (c-assembly (ptr i8)) (bitcode (ptr u8)) (bitcode-size i64) (threads (ptr i64)) (folding bool) (verify bool) (c-level (ptr i8)) (unsupported (ptr i8))] (-> i32)
+;;; `folding`, functions whose code is the same may be one. If debugging information
+;;; is `in-two` parts, the one that no linker reads goes to `c-apart`, or, if that is
+;;; null, is in the object too.
+(defn emit [(m (ptr llvm/LLVMOpaqueModule)) (cpu (ptr i8)) (features (ptr i8)) (machine (ptr u8)) (has (fnptr (cc/NativeCc::C) [(ptr u8) (ptr i8)] bool)) (c-object (ptr i8)) (c-assembly (ptr i8)) (bitcode (ptr u8)) (bitcode-size i64) (threads (ptr i64)) (in-two bool) (c-apart (ptr i8)) (folding bool) (verify bool) (c-level (ptr i8)) (unsupported (ptr i8))] (-> i32)
   (let [assembly (path-at c-assembly)
         object (path-at c-object)
+        apart (path-at c-apart)
         path (if (= (len object) 0) assembly object)
         level (str/from-cstr c-level)
         size (cond (= level "s") 1 (= level "z") 2 :else 0)
@@ -136,12 +143,16 @@
               (mut d) (debug/debug (mut s))]
           (defer (to/release unit))
           (defer (held/release! (mut s)))
+          (defer (foreign/end! (mut s)))
           (defer (debug/free-debug! (mut d)))
           ; What assembly may use: what the compiler was told of the machine.
-          (set! (.cpu s) (llvm/taken (LLVMGetTargetMachineCPU machine)))
-          (set! (.features s) (llvm/taken (LLVMGetTargetMachineFeatureString machine)))
+          (set! (.cpu s) (str/from-cstr cpu))
+          (set! (.features s) (str/from-cstr features))
+          (to/ask-machine unit machine has)
           (to/allow-threads unit threads)
           (set! (.folding s) folding)
+          (set! (.in-two s) in-two)
+          (when (= (len apart) 0) (to/keep-inside unit))
           (set! (.bitcode s) bitcode)
           (set! (.bitcode-size s) bitcode-size)
           (module/import! (mut s) (mut d))
@@ -159,8 +170,9 @@
                 (when (set? c"SG_REPORT")
                   (eprintln "Stogir functions={} instructions={} import={:.3} gen={:.3} total={:.3}"
                             (.functions s) (instructions m) read (- ms read) ms))
-                (if (and (or (= (len assembly) 0) (list! m (mut s) assembly (to/bytes unit) n))
-                         (or (= (len object) 0) (publish! object (to/bytes unit) n))
+                (if (and (or (= (len object) 0) (publish! object (to/bytes unit) n))
+                         (or (= (len object) 0) (= (len apart) 0) (let [size (to/apart-object unit)] (publish! apart (to/bytes unit) size)))
+                         (or (= (len assembly) 0) (let [size (if (= (len apart) 0) n (to/bring-inside unit))] (list! m (mut s) assembly (to/bytes unit) size)))
                          (record! "stogir" path ms n m level "")) EMITTED FAILED)))))))
 (defn valid? [(m (ptr llvm/LLVMOpaqueModule)) (path String)] (-> bool)
   (let [(mut message) (cast (ptr i8) 0)

@@ -1,0 +1,142 @@
+# What x86-64's own operations are. Those of vectors are one instruction each, named as
+# sse-lanes.translate says, and for a vector of more than 128 bits one for each (llvm.ops
+# has them `piecewise`). Others have their operands in registers of their own choosing,
+# and are said by their bytes as the manual has them (machine.pass).
+
+given machine-code(n: node, code: name, in: name, out: name): value in rustc.machine
+given code-with(n: node, code: name, number: number, in: name, out: name): value in rustc.machine
+given lane-taken(x: value, k: number): value in rustc.vectors
+given registers-loaded(n: node, count: number): value in rustc.structures
+
+# ---- of no value, or of memory
+rule x86-pause()                        => machine-code(node, "F3 90", "", "") ; nothing
+rule x86-sfence()                       => machine-code(node, "0F AE F8", "", "") ; nothing
+rule x86-lfence()                       => machine-code(node, "0F AE E8", "", "") ; nothing
+rule x86-mfence()                       => machine-code(node, "0F AE F0", "", "") ; nothing
+# Nothing here is ever above a register's first 128 bits.
+rule x86-zeroupper()                    => machine-code(node, "C5 F8 77", "", "") ; nothing
+rule [o C in clflush "0F AE 38", clflushopt "66 0F AE 38", stmxcsr "0F AE 18", ldmxcsr "0F AE 10", fxsave "0F AE 00", fxrstor "0F AE 08",
+      fxsave64 "48 0F AE 00", fxrstor64 "48 0F AE 08"] : o(_) => machine-code(node, C, "ax", "") ; nothing
+rule [o C in xsave "0F AE 21", xrstor "0F AE 29", xsaveopt "0F AE 31", xsavec "0F C7 21", xsaves "0F C7 29", xrstors "0F C7 19",
+      xsave64 "48 0F AE 21", xrstor64 "48 0F AE 29", xsaveopt64 "48 0F AE 31", xsavec64 "48 0F C7 21", xsaves64 "48 0F C7 29", xrstors64 "48 0F C7 19",
+      xsetbv "0F 01 D1"] : o(_, _, _) => machine-code(node, C, "cx dx ax", "") ; nothing
+rule maskmovdqu(_, _, _)                => machine-code(node, "66 0F F7 C1", "xmm0 xmm1 di", "") ; nothing
+rule x86-lddqu(_)                       => registers-loaded(node, 1)
+
+# ---- of general registers
+rule xgetbv(_)                          => machine-code(node, "0F 01 D0 48 C1 E2 20 48 09 D0", "cx", "ax dx")
+rule rdtsc()                            => machine-code(node, "0F 31 48 C1 E2 20 48 09 D0", "", "ax dx")
+rule rdtscp()                           => machine-code(node, "0F 01 F9 48 C1 E2 20 48 09 D0", "", "ax cx dx")
+rule [o C in rdrand-16 "66 0F C7 F0 0F 92 C1 0F B6 C9 0F B7 C0", rdrand-32 "0F C7 F0 0F 92 C1 0F B6 C9", rdrand-64 "48 0F C7 F0 0F 92 C1 0F B6 C9",
+      rdseed-16 "66 0F C7 F8 0F 92 C1 0F B6 C9 0F B7 C0", rdseed-32 "0F C7 F8 0F 92 C1 0F B6 C9", rdseed-64 "48 0F C7 F8 0F 92 C1 0F B6 C9"] : o() =>
+  machine-code(node, C, "", "ax cx")
+# A carry comes in as any number but zero, which less one has one.
+rule [o C in addcarry-32 "80 C1 FF 11 D0 0F 92 C1 0F B6 C9", addcarry-64 "80 C1 FF 48 11 D0 0F 92 C1 0F B6 C9",
+      subborrow-32 "80 C1 FF 19 D0 0F 92 C1 0F B6 C9", subborrow-64 "80 C1 FF 48 19 D0 0F 92 C1 0F B6 C9"] : o(_, _, _) => machine-code(node, C, "cx ax dx", "cx ax")
+rule [o C in bmi-bextr-32 "C4 E2 70 F7 C0", bmi-bextr-64 "C4 E2 F0 F7 C0", bmi-bzhi-32 "C4 E2 70 F5 C0", bmi-bzhi-64 "C4 E2 F0 F5 C0",
+      sse42-crc32-32-8 "F2 0F 38 F0 C1", sse42-crc32-32-16 "66 F2 0F 38 F1 C1", sse42-crc32-32-32 "F2 0F 38 F1 C1", sse42-crc32-64-64 "F2 48 0F 38 F1 C1"] :
+  o(_, _) => machine-code(node, C, "ax cx", "ax")
+rule [o C in pdep "C4 E2 7B F5 C1", pext "C4 E2 7A F5 C1"] : o(_, _) when width == 32 => machine-code(node, C, "ax cx", "ax")
+rule [o C in pdep "C4 E2 FB F5 C1", pext "C4 E2 FA F5 C1"] : o(_, _) when width == 64 => machine-code(node, C, "ax cx", "ax")
+rule tbm-bextri(x, const n) when (n & 255) >= width => 0
+rule tbm-bextri(x, const n) when ((n >> 8) & 255) >= width => lshr(x, n & 255)
+rule tbm-bextri(x, const n)             => and(lshr(x, n & 255), ones((n >> 8) & 255))
+
+# ---- reals
+form real-op(w: number, op: number): number   => if w == 64 then 0x100 | op else op
+form low-op(w: number, op: number): number    => if w == 64 then 0x300 | op else 0x200 | op
+form in38(op: number): number                 => 0x500 | op
+form in3A(op: number, n: number): number      => 0x1900 | op | ((n & 255) << 13)
+rule rcpps(x)                           => SIMD1(x, 0x53)
+rule rsqrtps(x)                         => SIMD1(x, 0x52)
+rule rcpss(x)                           => SIMD2(x, x, 0x253)
+rule rsqrtss(x)                         => SIMD2(x, x, 0x252)
+rule [o O in x86-min 0x5D, x86-max 0x5F] : o(x, y)         => SIMD2(x, y, real-op(width, O))
+rule [o O in x86-min-low 0x5D, x86-max-low 0x5F] : o(x, y) => SIMD2(x, y, low-op(width, O))
+# The first eight comparisons are what the instruction has; the others of the 32
+# are of those and their opposites, and again with and without a fault.
+form asked-as(n: number): number        => cases(n & 15, oeq, olt, ole, uno, une, uge-real, ugt-real, ord, ueq, ult-real, ule-real, 0, one, oge, ogt, 15)
+form compared(x, y, w: number, n: number): word when n < 8 => SIMD2(x, y, 0x10C2 | real-op(w, 0) | (n << 13))
+form compared(x, y, w, n) when (n & 15) == 11     => each-half(0)
+form compared(x, y, w, n) when (n & 15) == 15     => each-half(-1)
+form compared(x, y, w, n)                         => real-compared(x, y, w, asked-as(n))
+rule x86-cmp(x, y, const n)             => compared(x, y, width(x), n & 31)
+form set-low(x, y, w: number) when w == 64 => SIMD2(x, y, 0x310)
+form set-low(x, y, w)                      => SIMD2(x, y, 0x210)
+# The lowest is of both, and the others are those of the first.
+rule x86-cmp-low(x, y, const n) when (n & 31) < 8 => SIMD2(x, y, 0x10C2 | low-op(width(x), 0) | ((n & 31) << 13))
+rule x86-cmp-low(x, y, const n)         => set-low(x, compared(x, y, width(x), n & 31), width(x))
+rule [o P in comieq oeq, comineq une, comilt olt, comile ole, comigt ogt, comige oge] : o(x, y) => zext:out(fcmp(lane-taken(x, 0), lane-taken(y, 0), P))
+rule [o C in cvtss2si "F3 0F 2D C0", cvttss2si "F3 0F 2C C0", cvtsd2si "F2 0F 2D C0", cvttsd2si "F2 0F 2C C0"] : o(_) when width == 32 => machine-code(node, C, "xmm0", "ax")
+rule [o C in cvtss2si "F3 48 0F 2D C0", cvttss2si "F3 48 0F 2C C0", cvtsd2si "F2 48 0F 2D C0", cvttsd2si "F2 48 0F 2C C0"] : o(_) => machine-code(node, C, "xmm0", "ax")
+rule cvtsd2ss(x, y)                     => SIMD2(x, y, 0x35A)
+rule [o C in cvtps2dq 0x15B, cvttps2dq 0x25B, cvtpd2dq 0x3E6, cvttpd2dq 0x1E6] : o(x) => SIMD1(x, C)
+rule x86-round(x, const n)              => SIMD1(x, in3A(if width == 64 then 0x09 else 0x08, n))
+rule x86-round-low(x, y, const n)       => SIMD2(x, y, in3A(if width == 64 then 0x0B else 0x0A, n))
+rule insertps(x, y, const n)            => SIMD2(x, y, in3A(0x21, n))
+rule dppd(x, y, const n)                => SIMD2(x, y, in3A(0x41, n))
+rule dpps(x, y, const n)                => SIMD2(x, y, in3A(0x40, n))
+# The only one whose result is where others have an operand.
+rule vcvtps2ph(_, const n)              => code-with(node, "C4 E3 79 1D C0 n", n, "xmm0", "xmm0")
+
+# A half is a whole number's 16 bits here. F16C knows no doubles, and what is rounded
+# twice may come out wrong, so that is the runtime's always.
+given lacks(feature: name): test in rustc.features
+given routine1(n: name, t: type, x: value): value in rustc.calls
+form lone(t: type, w: number): test => real(t) and width(t) == w and not vector(t)
+rule fpext(x) when lone(x, 16) and lone(out, 64) => fpext:out(fpext:float(32)(x))
+rule fpext(x) when lone(x, 16) and lone(out, 32) and lacks("f16c") => routine1("__extendhfsf2", out, x)
+rule fpext(x) when lone(x, 16) and lone(out, 32)   => machine-code(node, "66 0F 6E C0 C4 E2 79 13 C0", "ax", "xmm0")
+form register-of(t: type, w: number): test => whole-any(t) and width(t) == w and lanes(t) <= 4
+rule fpext(x) when register-of(x, 16) and register-of(out, 32) and not lacks("f16c")   => machine-code(node, "C4 E2 79 13 C0", "xmm0", "xmm0")
+rule fptrunc(x) when register-of(x, 32) and register-of(out, 16) and not lacks("f16c") => machine-code(node, "C4 E3 79 1D C0 04", "xmm0", "xmm0")
+rule fptrunc(x) when lone(x, 64) and lone(out, 16) => routine1("__truncdfhf2", out, x)
+rule fptrunc(x) when lone(x, 32) and lone(out, 16) and lacks("f16c") => routine1("__truncsfhf2", out, x)
+rule fptrunc(x) when lone(x, 32) and lone(out, 16) => machine-code(node, "C4 E3 79 1D C0 04 66 0F 7E C0 0F B7 C0", "xmm0", "ax xmm0")
+
+# ---- integers
+rule [o C in pmaddwd 0x1F5, psadbw 0x1F6, psllw 0x1F1, pslld 0x1F2, psllq 0x1F3, psraw 0x1E1, psrad 0x1E2, psrlw 0x1D1, psrld 0x1D2, psrlq 0x1D3] : o(x, y) => SIMD2(x, y, C)
+rule [o O in pshufb 0x00, pmaddubsw 0x04, psignb 0x08, psignw 0x09, psignd 0x0A, pmulhrsw 0x0B] : o(x, y) => SIMD2(x, y, in38(O))
+rule phminposuw(x)                      => SIMD1(x, in38(0x41))
+rule mpsadbw(x, y, const n)             => SIMD2(x, y, in3A(0x42, n))
+rule vpermilps(x, at)                   => SIMD-ON2(x, x, at, in38(0x0C))
+rule vpermilpd(x, at)                   => SIMD-ON2(x, x, at, in38(0x0D))
+form any-bit(x: value): value           => icmp(reduce-or:lane-type(x)(x), 0, ne)
+form any-sign(x: value): value          => icmp(reduce-or:lane-type(x)(x), 0, slt)
+rule ptestnzc(x, y)                     => zext:out(and(any-bit(and(x, y)), any-bit(and(xor(x, -1), y))))
+form whole-bits(x: value): value        => bitcast:bits-of(x)(x)
+form opposite(x: value): value          => xor(x, -1)
+rule vtestz(x, y)                       => zext:out(opposite(any-sign(and(whole-bits(x), whole-bits(y)))))
+rule vtestc(x, y)                       => zext:out(opposite(any-sign(and(opposite(whole-bits(x)), whole-bits(y)))))
+rule vtestnzc(x, y)                     => zext:out(and(any-sign(and(whole-bits(x), whole-bits(y))), any-sign(and(opposite(whole-bits(x)), whole-bits(y)))))
+
+# ---- text: a mask, where the first is, or a flag
+rule sse42-pcmpestrm128(_, _, _, _, const n) => code-with(node, "66 0F 3A 60 C1 n", n, "xmm0 ax xmm1 dx", "xmm0")
+rule sse42-pcmpestri128(_, _, _, _, const n) => code-with(node, "66 0F 3A 61 C1 n", n, "xmm0 ax xmm1 dx", "cx")
+rule [o C in sse42-pcmpestriz128 "66 0F 3A 61 C1 n 0F 94 C1 0F B6 C9", sse42-pcmpestric128 "66 0F 3A 61 C1 n 0F 92 C1 0F B6 C9",
+      sse42-pcmpestris128 "66 0F 3A 61 C1 n 0F 98 C1 0F B6 C9", sse42-pcmpestrio128 "66 0F 3A 61 C1 n 0F 90 C1 0F B6 C9",
+      sse42-pcmpestria128 "66 0F 3A 61 C1 n 0F 97 C1 0F B6 C9"] : o(_, _, _, _, const n) => code-with(node, C, n, "xmm0 ax xmm1 dx", "cx")
+rule sse42-pcmpistrm128(_, _, const n)  => code-with(node, "66 0F 3A 62 C1 n", n, "xmm0 xmm1", "xmm0")
+rule sse42-pcmpistri128(_, _, const n)  => code-with(node, "66 0F 3A 63 C1 n", n, "xmm0 xmm1", "cx")
+rule [o C in sse42-pcmpistriz128 "66 0F 3A 63 C1 n 0F 94 C1 0F B6 C9", sse42-pcmpistric128 "66 0F 3A 63 C1 n 0F 92 C1 0F B6 C9",
+      sse42-pcmpistris128 "66 0F 3A 63 C1 n 0F 98 C1 0F B6 C9", sse42-pcmpistrio128 "66 0F 3A 63 C1 n 0F 90 C1 0F B6 C9",
+      sse42-pcmpistria128 "66 0F 3A 63 C1 n 0F 97 C1 0F B6 C9"] : o(_, _, const n) => code-with(node, C, n, "xmm0 xmm1", "cx")
+
+# ---- ciphers and hashes
+rule [o O in aesenc 0xDC, aesenclast 0xDD, aesdec 0xDE, aesdeclast 0xDF, gf2p8mulb 0xCF] : o(x, y) => SIMD2(x, y, in38(O))
+rule aesni-aesimc(x)                    => SIMD1(x, in38(0xDB))
+rule aeskeygenassist(x, const n)        => SIMD1(x, in3A(0xDF, n))
+form whole-product(x: word, y: word)     => SIMD2(VSPLAT64(BITCAST:F64(x)), VSPLAT64(BITCAST:F64(y)), in3A(0x44, 0))
+rule clmul(x, y) when small and lacks("pclmul")  => trim(carryless-low(x, y), width)
+rule clmul(x, y) when small                         => trim(VLOW64(whole-product(x, y)), width)
+rule clmul(x, y) when scalar and lacks("pclmul") =>
+  trim(PAIR(carryless-low(LO(x), LO(y)), XOR(carryless-high(LO(x), LO(y)), XOR(carryless-low(HI(x), LO(y)), carryless-low(LO(x), HI(y))))), width)
+rule clmul(x, y) when scalar =>
+  low = whole-product(LO(x), LO(y)) ;
+  trim(PAIR(VLOW64(low), XOR(VHIGH64(low), XOR(VLOW64(whole-product(HI(x), LO(y))), VLOW64(whole-product(LO(x), HI(y)))))), width)
+rule pclmulqdq(x, y, const n)           => SIMD2(x, y, in3A(0x44, n))
+rule gf2p8affineqb(x, y, const n)       => SIMD2(x, y, (1 << 21) | in3A(0xCE, n))
+rule gf2p8affineinvqb(x, y, const n)    => SIMD2(x, y, (1 << 21) | in3A(0xCF, n))
+rule [o O in x86-sha1nexte 0xC8, x86-sha1msg1 0xC9, x86-sha1msg2 0xCA, x86-sha256msg1 0xCC, x86-sha256msg2 0xCD] : o(x, y) => SIMD2(x, y, 0x400 | O)
+rule x86-sha1rnds4(x, y, const n)       => SIMD2(x, y, 0x18CC | (n << 13))
+rule x86-sha256rnds2(_, _, _)           => machine-code(node, "0F 38 CB CA", "xmm1 xmm2 xmm0", "xmm1")

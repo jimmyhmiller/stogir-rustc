@@ -87,7 +87,7 @@ def main():
     if options.level:
         env["CARGO_PROFILE_RELEASE_OPT_LEVEL"] = options.level
     sysroot = subprocess.check_output(
-        ["rustc", "+nightly-2026-08-20", "--print", "sysroot"], text=True
+        ["rustc", "+" + (ROOT / "nightly").read_text().strip(), "--print", "sysroot"], text=True
     ).strip()
     profiles = ["debug", "release"] if options.profile == "both" else [options.profile]
     all_records = []

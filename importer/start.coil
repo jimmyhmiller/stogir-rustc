@@ -1,0 +1,50 @@
+;;; `bin/rustc` of a toolchain whose backend is Stogir: the nightly's own
+;;; rustc, in `libexec` beside it, told which backend to take. What the
+;;; caller says of that comes later and so has its way. Nothing else of the
+;;; command is read, and it is one process from here on.
+(module rustc.start)
+(import "coil.alloc" :use [malloc-allocator])
+(import "coil.arraylist" :use [ArrayList])
+(import "coil.cc" :as cc)
+(import "coil.libc" :as libc)
+(import "coil.os" :as os)
+(import "coil.path" :as path)
+(import "coil.primitive" :as primitive)
+(import "coil.string" :as str :use [format])
+
+(const BACKEND c"-Zcodegen-backend=stogir")
+(const MOST 4096)
+
+(extern _NSGetExecutablePath :cc (cc/NativeCc::C) [(ptr i8) (ptr u32)] (-> i32))
+
+;;; Where this program is, through any links to it.
+(defn own-path [] (-> (ptr i8))
+  (let [(mut room) (zeroed (array i8 4096))
+        at (primitive/cast (ptr i8) (mut room))
+        (mut count) (: 4096 u32)
+        known (os/os-pick c"/proc/self/exe"
+                (do (when (!= (_NSGetExecutablePath at (mut count)) (: 0 i32)) (panic "rustc: its own path is longer than {} bytes" MOST)) at)
+                (panic "rustc: not on this system"))
+        real (path/realpath known (primitive/cast (ptr i8) 0))]
+    (when (= (primitive/cast u64 real) (: 0 u64)) (panic "rustc: nothing is at {}" (str/from-cstr known)))
+    real))
+
+;;; The folder that has `bin`, which has this.
+(defn toolchain [(own String)] (-> String)
+  (let [(mut at) (len own) (mut left) 2]
+    (while (> left 0)
+      (when (= at 0) (panic "rustc: {} is in no toolchain" own))
+      (set! at (- at 1))
+      (when (= (byte-at own at) #\/) (set! left (- left 1))))
+    (sub own 0 at)))
+
+(defn main [(argc i32) (argv (ptr (ptr i8)))] (-> i64)
+  (let [a (malloc-allocator)
+        real (str/to-cstr a (format a "{}/libexec/rustc" (toolchain (str/from-cstr (own-path)))))
+        (mut all) (ArrayList::new [(ptr i8)] a)]
+    (push! (mut all) real)
+    (push! (mut all) BACKEND)
+    (for [k (range 1 (cast i64 argc))] (push! (mut all) (primitive/load (primitive/index argv k))))
+    (push! (mut all) (primitive/cast (ptr i8) 0))
+    (libc/execvp real (primitive/cast (ptr (ptr i8)) (elem (mut all) 0)))
+    (panic "rustc: {} could not be started" (str/from-cstr real))))

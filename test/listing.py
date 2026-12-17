@@ -15,8 +15,9 @@ import host
 
 HERE = pathlib.Path(__file__).resolve().parent
 OUT = pathlib.Path(os.environ.get("SG_OUT", HERE.parents[1] / "out/rustc"))
-TOOLCHAIN = "+nightly-2026-08-20"
-SOURCES = ["assembly.rs", "choices.rs", "corners.rs", "module_assembly.rs", "references.rs", "types.rs", "unwinding.rs", "variables.rs", "vectors.rs"]
+TOOLCHAIN = host.CHANNEL
+SOURCES = ["choices.rs", "corners.rs", "references.rs", "types.rs", "unwinding.rs", "variables.rs", "vectors.rs",
+           *(["assembly_x64.rs", "module_assembly_x64.rs", "conventions_x64.rs"] if host.X64 else ["assembly.rs", "module_assembly.rs"])]
 PLUS, TABLE, BRANCH, LESS, ADDRESS = 10, 7, 2, 1, 0
 
 
@@ -99,13 +100,72 @@ class Object:
     def named(self):
         """The symbols, but for what is elsewhere and nothing here refers to."""
         used = {struct.unpack_from("<I", self.data, s[6] + 8 * r + 4)[0] & 0xFFFFFF for s in self.sections for r in range(s[7])}
-        return sorted((name, what, more & ~0x200 if what & 1 else more & ~0x200, self.place(value) if part else value)
+        return sorted((name, what, more, self.place(value) if part else value)
                       for k, (name, what, part, more, value) in enumerate(self.symbols)
                       if not name.startswith(("ltmp", "L")) and (part or k in used))
 
 
+class Elf:
+    """The same of an ELF file, where sections of one name are told apart by their order."""
+    KINDS = {41: 9, 42: 9}  # through the table: an assembler says where the linker may do without it
+
+    def __init__(self, path):
+        self.data = data = pathlib.Path(path).read_bytes()
+        at, count, names = struct.unpack_from("<Q", data, 40)[0], *struct.unpack_from("<HH", data, 60)
+        first = struct.unpack_from("<IIQQQQIIQQ", data, at)
+        count, names = count or first[5], first[6] if names == 0xFFFF else names
+        self.sections = [struct.unpack_from("<IIQQQQIIQQ", data, at + 64 * k) for k in range(count)]
+        texts = self.sections[names][4]
+        self.names, met = [], {}
+        for s in self.sections:
+            name = self.text(texts + s[0])
+            if s[5] and s[1] not in (2, 3, 4, 18):
+                met[name] = met.get(name, 0) + 1
+                name += f"#{met[name]}" if met[name] > 1 else ""
+            self.names.append(name)
+        self.symbols = []
+        for s in self.sections:
+            if s[1] == 2:
+                strings = self.sections[s[6]][4]
+                wide = next((x[4] for x in self.sections if x[1] == 18), None)
+                for k in range(s[5] // 24):
+                    name, info, seen, part, value, size = struct.unpack_from("<IBBHQQ", data, s[4] + 24 * k)
+                    if part == 0xFFFF:
+                        part = struct.unpack_from("<I", data, wide + 4 * k)[0]
+                    self.symbols.append((re.sub(r"\.\.\d+$", "", self.text(strings + name)), info, seen, part, value, size))
+
+    def text(self, at):
+        return self.data[at:self.data.index(b"\0", at)].decode()
+
+    def told(self):
+        told = {}
+        fixes = {s[7]: s for s in self.sections if s[1] == 4}
+        for k, s in enumerate(self.sections):
+            if not k or s[1] in (2, 3, 4, 18, 0x6FFF4C03) or self.names[k] == ".note.GNU-stack" or not s[5]:
+                continue
+            found, held = [], bytearray(b"" if s[1] == 8 else self.data[s[4]:s[4] + s[5]])
+            if s[1] == 17:  # a group: of which symbol, and which sections by their names for their numbers
+                parts = struct.unpack_from(f"<{s[5] // 4}I", self.data, s[4])
+                held = repr((self.symbols[s[7]][0], parts[0], sorted(self.names[x] for x in parts[1:]))).encode()
+            for r in range(fixes[k][5] // 24 if k in fixes else 0):
+                at, what, plus = struct.unpack_from("<QQq", self.data, fixes[k][4] + 24 * r)
+                if self.names[k].startswith(".debug"):  # what is there is nothing: the linker puts all of it
+                    wide = 8 if what & 0xFFFFFFFF in (1, 17, 257) else 4
+                    held[at:at + wide] = bytes(wide)
+                name, info, _, part, value, _ = self.symbols[what >> 32]
+                kind = what & 0xFFFFFFFF
+                found.append((at, self.KINDS.get(kind, kind), *((self.names[part], value + plus) if part and not info >> 4 else (name, plus))))
+            told[self.names[k]] = ((s[1], s[2] & ~0x40, s[9]), s[8], s[5], bytes(held), sorted(found, key=repr))
+        return told
+
+    def named(self):
+        used = {struct.unpack_from("<Q", self.data, s[4] + 24 * r + 8)[0] >> 32 for s in self.sections if s[1] == 4 for r in range(s[5] // 24)}
+        return sorted((name, info, seen, self.names[part] if part < 0xFF00 else part, value, size) for k, (name, info, seen, part, value, size) in enumerate(self.symbols)
+                      if name and info & 15 not in (3, 4) and not name.startswith((".L", "$")) and (part or k in used))
+
+
 def lines(path):
-    text = subprocess.run(["dwarfdump", "--debug-line", path], capture_output=True, text=True).stdout
+    text = subprocess.run(["dwarfdump" if host.MAC else "llvm-dwarfdump", "--debug-line", path], capture_output=True, text=True).stdout
     folders, files, rows, before = {0: ""}, {}, [], None
     for line in text.splitlines():
         words = line.split()
@@ -132,12 +192,13 @@ def lines(path):
 
 def compare(path, listing, folder):
     again = pathlib.Path(folder) / (pathlib.Path(listing).name + ".again.o")
-    done = subprocess.run(["clang", "-c", str(listing), "-o", str(again)], capture_output=True, text=True)
+    done = subprocess.run(["clang" if host.HERE.endswith("darwin") else "clang-21", "--target=" + host.TARGET.replace("aarch64-apple", "arm64-apple"), "-fdebug-default-version=4", "-c", str(listing), "-o", str(again)], capture_output=True, text=True)
     if done.returncode:
         return [f"does not assemble: {done.stderr.strip().splitlines()[0]}"]
-    a, b, wrong = Object(path), Object(again), []
+    read = Object if host.MAC else Elf
+    a, b, wrong = read(path), read(again), []
     ours, theirs = a.told(), b.told()
-    for part in sorted({*ours, *theirs} - {"__DWARF,__debug_line", "__DWARF,__debug_line_str", "__LLVM,__bitcode", "__LLVM,__cmdline"}):
+    for part in sorted({*ours, *theirs} - {"__DWARF,__debug_line", "__DWARF,__debug_line_str", ".debug_line", ".debug_line_str", "__LLVM,__bitcode", "__LLVM,__cmdline"}):
         if part not in ours or part not in theirs:
             if (ours.get(part) or theirs.get(part))[2]:
                 wrong.append(f"{part} is in one only")
@@ -156,7 +217,7 @@ def compare(path, listing, folder):
     x, y = a.named(), b.named()
     if x != y:
         wrong.append(f"symbols: {[v for v in x if v not in y][:2]}, and assembled {[v for v in y if v not in x][:2]}")
-    if "__DWARF,__debug_line" in ours:
+    if "__DWARF,__debug_line" in ours or ".debug_line" in ours:
         x, y = lines(path), lines(again)
         if sorted(x) != sorted(y):
             wrong.append(f"lines: {[v for v in x if v not in y][:3]}, and assembled {[v for v in y if v not in x][:3]}")

@@ -1,6 +1,5 @@
-"""Apply the adapter only to a local copy of the pinned rustc-dev sources."""
+"""Apply the adapter only to a local copy of the nightly's own sources of its LLVM backend."""
 
-import hashlib
 import os
 import shutil
 import subprocess
@@ -9,19 +8,15 @@ from pathlib import Path
 
 source = Path(os.environ["COMPILER"]) / "rustc_codegen_llvm"
 dest = Path("night/src")
-expected = {
-    "lib.rs": "c385eae46752ab20e882d1fbfe61c3fc817f30b88c0fd15c3b92333a54838b19",
-    "back/write.rs": "db88db2fac913b8b1ec4f1bc372589491ae07bc40607d5ee8b5b477f7e68a5e9",
-    "back/lto.rs": "2515d0d21e5032736f079846e17af0f5baaa3e1977f624a4f2a57fc30a68928b",
-}
-for name, checksum in expected.items():
-    if hashlib.sha256((source / "src" / name).read_bytes()).hexdigest() != checksum:
-        raise SystemExit(f"rustc-dev source differs at {name}. Expected nightly-2026-08-20.")
-shutil.copytree(source / "src", dest, dirs_exist_ok=True)
+shutil.rmtree(dest, ignore_errors=True)
+shutil.copytree(source / "src", dest)
 for module in ("timing.rs", "phases.rs", "pipeline.rs"):
     shutil.copyfile(Path(__file__).with_name(module), dest / module)
 patch = Path(__file__).with_name("rustc.patch").resolve()
-subprocess.run(["patch", "-s", "-p1", "-i", str(patch)], cwd=dest, check=True)
+# Where the lines around a change are not as they were, someone has to look at it again.
+done = subprocess.run(["patch", "-s", "-p1", "-F0", "-i", str(patch)], cwd=dest, capture_output=True, text=True)
+if done.returncode:
+    raise SystemExit(f"{patch.name} is not for this nightly's rustc_codegen_llvm:\n{done.stdout}{done.stderr}")
 
 # Get rustc_private dependencies from the exact sysroot that will load this backend.
 deps = tomllib.loads((source / "Cargo.toml").read_text())["dependencies"]

@@ -82,7 +82,7 @@ rule select(fcmp(a, b), x, y) when packed and whole-real(a) and width == width(a
 rule select(c, x, y) when mask(c) and packed              => bitwise(narrowed-mask(c, mask-lane(c), width), x, y)
 rule select(c, x, y) when mask(c) and mask                => bitwise(c, x, y)
 
-rule fpext(x) when whole-any and whole-any(x)             => fpext:out(fpext:reals(x, 2 * width(x))(x))
+rule fpext(x) when whole-any and whole-any(x) and width > 2 * width(x) => fpext:out(fpext:reals(x, 2 * width(x))(x))
 # In lanes of one size; from a narrower integer, and to one, through one as wide.
 rule [o in fptosi, fptoui] : o(x) when whole-real(x) and (whole-int or mask) and width < width(x) => trunc:out(o:ints(x, width(x))(x))
 rule [o in fptosi, fptoui] : o(x) when whole-int and whole-real(x) => o:out(fpext:reals(x, 2 * width(x))(x))

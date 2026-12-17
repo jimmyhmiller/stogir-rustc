@@ -6,13 +6,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 static STARTED: AtomicUsize = AtomicUsize::new(0);
 
 #[inline(never)]
-#[link_section = "__TEXT,__text_startup,regular,pure_instructions"]
+#[cfg_attr(target_os = "macos", link_section = "__TEXT,__text_startup,regular,pure_instructions")]
+#[cfg_attr(target_os = "linux", link_section = ".text.startup")]
 extern "C" fn start() {
     STARTED.fetch_add(1, Ordering::Relaxed);
 }
 
 #[used(linker)]
-#[link_section = "__DATA,__mod_init_func,mod_init_funcs"]
+#[cfg_attr(target_os = "macos", link_section = "__DATA,__mod_init_func,mod_init_funcs")]
+#[cfg_attr(target_os = "linux", link_section = ".init_array")]
 static START: extern "C" fn() = start;
 
 fn crc(mut state: u32, mut data: u64, bits: u32, polynomial: u32) -> u32 {

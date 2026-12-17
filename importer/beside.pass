@@ -1,0 +1,90 @@
+# What inline assembly has in other sections than the code's: notes about it, data
+# it reads, code it seldom goes to. Wherever the code ends up, and as often as it
+# does, that is put with what is compiled too. Until then the code says where it is
+# with a place of its own (asm::R-HERE), and names what is elsewhere by symbols that
+# stand for it.
+
+library
+
+use "native.asm" as asm;
+use "native-backend.target" as target;
+use "rustc.bridge" as to;
+use "rustc.embedded" as embedded;
+use "rustc.held" as held;
+use "rustc.object" as object;
+
+# The place is said with the first bytes that hold no address. If all do, or if there
+# are none, there is one more instruction, that does nothing.
+fn place!(code: mut[held::Assembled]) -> void {
+  bind { unit = if(target::x64?(), 1, 4); var at = 0; } {
+    while((any x in code.fixes : as[i64](x.at) == at)) { set at = at + 4; };
+    when(at >= len(code.bytes)) {
+      set at = len(code.bytes);
+      if(target::x64?(), push!(borrow(code.bytes), typed[u8](0x90)), do {
+        push!(borrow(code.bytes), typed[u8](0x1F)); push!(borrow(code.bytes), typed[u8](0x20)); push!(borrow(code.bytes), typed[u8](0x03)); push!(borrow(code.bytes), typed[u8](0xD5));
+      });
+    };
+    when(at + unit > len(code.bytes)) { panic("assembly whose last instruction is cut short"); };
+    set code.here = at;
+  };
+}
+
+# One use of the code in a function: the symbol of its place, what the names in the
+# rest are, and the symbols that stand for places there.
+fn used!(s: ref[held::State], call: u32, code: i64, names: mut[list[u32]]) -> void {
+  bind { c = element(address(s, codes), code); var spots = list[held::Spot]; here = to::sym(s.h, to::no-name(), typed[u8](0), typed[u8](3)); } {
+    to::assembly-fix(s.h, call, as[u32](c.here), as[u32](asm::R-HERE), here);
+    for x in c.fixes {
+      when(x.part >= 0) {
+        bind { symbol = to::sym(s.h, to::no-name(), typed[u8](0), typed[u8](3)); } {
+          to::assembly-fix(s.h, call, x.at, x.kind, symbol);
+          push!(borrow(spots), make held::Spot { symbol = symbol; part = x.part; at = x.place; });
+        };
+      };
+    };
+    push!(borrow(s.uses), make held::Use { here = here; code = code; names = copy-list[u32](names); spots = spots; });
+  };
+}
+fn use-at(s: ref[held::State], here: u32) -> i64 {
+  bind { var low = 0; var high = len(s.uses) - 1; } {
+    while(low < high) { bind { middle = (low + high) / 2; } { if(s.uses[middle].here < here, do { set low = middle + 1; }, do { set high = middle; }); }; };
+    when(low >= len(s.uses) or s.uses[min(low, len(s.uses) - 1)].here != here) { panic("assembly that is nowhere said to be used"); };
+    low;
+  };
+}
+
+# When the code is in its place.
+fn make!(s: ref[held::State]) -> void {
+  when(len(s.uses) > 0) {
+    bind { a = to::assembler(s.h); } { bind { n = len(a.relocs); var left = list[asm::Reloc]; } {
+      for k in range(0, n) {
+        when(as[i64](a.relocs[k].kind) == asm::R-HERE) {
+          bind { r = a.relocs[k]; } { bind { u = use-at(s, r.sym); } { bind { c = element(address(s, codes), s.uses[u].code); } {
+            bind { var places = list[i64]; start = r.off - c.here; } {
+              embedded::embed-part!(s, address(c, whole), r.sect, start, address(element(address(s, uses), u), names), borrow(places));
+              # The names in this code are not far from there.
+              stand!(s, a, u, r.sect, start, start + len(c.bytes), k, 0 - 1, borrow(places));
+              stand!(s, a, u, r.sect, start, start + len(c.bytes), k, 1, borrow(places));
+              free!(borrow(places));
+            };
+          }; }; };
+        };
+      };
+      for r in a.relocs { when(as[i64](r.kind) != asm::R-HERE) { push!(borrow(left), r); }; };
+      clear!(borrow(a.relocs));
+      for r in left { push!(borrow(a.relocs), r); };
+      free!(borrow(left));
+    }; };
+  };
+}
+# Those from `k` on, one way or the other, that stand for what is elsewhere.
+fn stand!(s: ref[held::State], a: ref[asm::Asm], u: i64, sect: i64, from: i64, to-here: i64, k: i64, step: i64, places: mut[list[i64]]) -> void {
+  bind { var j = k + step; n = len(a.relocs); spots = address(element(address(s, uses), u), spots); } {
+    while(j >= 0 and j < n and a.relocs[max(min(j, n - 1), 0)].sect == sect and a.relocs[max(min(j, n - 1), 0)].off >= from and a.relocs[max(min(j, n - 1), 0)].off < to-here) {
+      bind { r = element(borrow(a.relocs), j); } {
+        for x in read(spots) { when(x.symbol == r.sym) { set r.sym = if(x.at == 0, to::mark(s.h, places[2 * x.part], places[2 * x.part + 1]), to::mark-within(s.h, places[2 * x.part], places[2 * x.part + 1] + x.at)); }; };
+      };
+      set j = j + step;
+    };
+  };
+}

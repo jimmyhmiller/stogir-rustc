@@ -9,21 +9,19 @@
 library
 
 use "native.asm" as asm;
+use "native-backend.target" as target;
 use "native.cir-ops" as cop;
 use "rustc.assembler" as text;
+use "rustc.beside" as beside;
 use "rustc.bridge" as to;
 use "rustc.calls" as calls;
+use "rustc.embedded" as embedded;
 use "rustc.held" as held;
 use "rustc.llvm" as llvm;
 use "rustc.llvm-ops" as ops;
 use "rustc.memory" as memory;
 use "rustc.object" as object;
-
-const GENERAL = 0;       # r: a general register
-const VECTOR = 1;        # w: a vector register
-const LOW-VECTOR = 2;    # x: one of the first sixteen, which some instructions need
-const SYMBOL = 3;        # s, i: what the assembler knows: an address or a number
-const WAY = 4;           # !i: a block
+use "rustc.registers" as registers;
 
 const OUTPUT = 0;
 const INPUT = 1;
@@ -31,7 +29,8 @@ const WRITTEN = 2;
 
 record Operand {
   role: i64 = INPUT;
-  kind: i64;
+  kind: i64;           # what registers it may be in
+  way: bool = false;   # a block
   fixed: bool = false;
   tied: i64 = 0 - 1;   # an input: the output whose register it is in; an output: its input
   early: bool;
@@ -39,6 +38,7 @@ record Operand {
   register: i64 = 0 - 1;
   type: u32;
   used: bool;          # an output: anything reads it
+  carried: bool = false; # no value here is in such a register: it goes by memory
   value: held::Held = held::none();
 }
 
@@ -46,45 +46,30 @@ construct Operand as operand();
 
 # ---------------------------------------------------------------- operands
 
-const VECTORS = 32;      # where the numbers of vector registers begin
-fn register-named(name: String) -> i64 = choose {
-  len(name) == 0 => 0 - 1;
-  name == "lr" => 30;
-  name == "fp" => 29;
-  not(text::digits?(text::piece(name, 1, len(name)))) => 0 - 1;
-  let c = text::at(name, 0) in c == 120 or c == 119 => text::number-in(text::piece(name, 1, len(name)));
-  let c = text::at(name, 0) in c == 118 or c == 113 or c == 100 or c == 115 or c == 104 or c == 98 or c == 122 => VECTORS + text::number-in(text::piece(name, 1, len(name)));
-  else => 0 - 1;
-};
 # One part of the line, from `k` on, as an operand.
 fn operand-said(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], said: String) -> Operand {
   bind { var o = operand(); var k = 0; } {
     choose {
       text::at(said, 0) == 61 => do { set o.role = OUTPUT; set k = 1; };
       text::at(said, 0) == 126 => do { set o.role = WRITTEN; set k = 1; };
-      text::at(said, 0) == 33 => do { set o.role = INPUT; set o.kind = WAY; set k = len(said); };
+      text::at(said, 0) == 33 => do { set o.role = INPUT; set o.way = true; set o.kind = registers::NO-REGISTER; set k = len(said); };
       else => set o.role = INPUT;
     };
     when(text::at(said, k) == 38) { set o.early = true; set k = k + 1; };
     bind { code = text::piece(said, k, len(said)); } {
       choose {
-        o.kind == WAY => do { };
+        o.way => do { };
         text::at(code, 0) == 123 => bind { name = text::piece(code, 1, len(code) - 1); } {
-          set o.register = register-named(name);
+          set o.register = registers::named(name);
           set o.fixed = true;
           choose {
-            o.register >= VECTORS => set o.kind = VECTOR;
-            o.register >= 0 => do { };
+            o.register >= 0 => do { set o.kind = registers::kind-of(o.register); };
             o.role == WRITTEN => set o.memory = (name == "memory");
             else => held::fault!(s, "register of assembly", i);
           };
         };
-        code == "r" => set o.kind = GENERAL;
-        code == "w" => set o.kind = VECTOR;
-        code == "x" => set o.kind = LOW-VECTOR;
-        code == "s" or code == "i" or code == "S" => set o.kind = SYMBOL;
         text::digits?(code) => set o.tied = text::number-in(code);
-        else => held::fault!(s, "operand of assembly", i);
+        else => do { set o.kind = registers::kind-said(code); when(o.kind < 0) { held::fault!(s, "operand of assembly", i); }; };
       };
     };
     o;
@@ -94,13 +79,17 @@ fn operand-said(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], said: String
 # What a value is in a register of that kind: a real in a general one is its bits,
 # and an integer in a vector's is the low end of it.
 fn type-in-register(s: ref[held::State], t: u32, kind: i64) -> u32 = choose {
-  kind == GENERAL and held::real(s, t) and not(held::vector(s, t)) => held::bits-of(s, t);
-  kind != GENERAL and held::small(s, t) and held::width(s, t) >= 16 => held::float(s, held::width(s, t));
+  registers::general?(kind) and held::real(s, t) and not(held::vector(s, t)) => held::bits-of(s, t);
+  registers::vector?(kind) and held::small(s, t) and held::width(s, t) >= 16 => held::float(s, held::width(s, t));
   else => t;
 };
 fn fits?(s: ref[held::State], t: u32, kind: i64) -> bool =
   held::words(s, t) == 1 and calls::passable?(s, t)
-    and if(kind == GENERAL, held::small(s, t), calls::crosses-as(s, t, 0) != cop::T-I64);
+    and if(registers::general?(kind), held::small(s, t), calls::crosses-as(s, t, 0) != cop::T-I64);
+# Vectors wider than a register of 128 bits are held in several, and masks of
+# registers in none.
+fn carried?(s: ref[held::State], t: u32, kind: i64) -> bool =
+  target::x64?() and (kind == registers::LANES or (kind == registers::VECTOR and held::vector(s, t) and (held::held-bits(s, t) == 256 or held::held-bits(s, t) == 512)));
 fn seen-in-register(s: ref[held::State], x: held::Held, kind: i64) -> held::Held {
   bind { t = type-in-register(s, x.type, kind); } { if(t == x.type, x, held::apply1(s, ops::BITCAST, t, x, 0)); };
 }
@@ -129,7 +118,7 @@ fn parse!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], callee: ref[llvm::
             set o.used = read?(i, made, held::kind(s, result) == held::K-RECORD);
             set made = made + 1;
           };
-          when(o.role == INPUT and o.kind != WAY) {
+          when(o.role == INPUT and not(o.way)) {
             bind { v = llvm::LLVMGetOperand(i, as[u32](given)); } {
               set o.type = held::llvm-type(s, llvm::LLVMTypeOf(v));
               when(o.tied >= 0) {
@@ -140,6 +129,7 @@ fn parse!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], callee: ref[llvm::
             };
             set given = given + 1;
           };
+          set o.carried = o.role != WRITTEN and carried?(s, o.type, o.kind);
           push!(borrow(out), o);
         };
         set from = k + 1;
@@ -152,21 +142,19 @@ fn parse!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], callee: ref[llvm::
 
 # ---------------------------------------------------------------- registers
 
-fn for-emitter?(r: i64) -> bool = r == 15 or r == 16 or r == 17 or r == VECTORS + 31;
-
-fn bit(r: i64) -> u64 = typed[u64](1) << as[u64](r);
+# Registers in sets: those that nothing compiled here uses are in none.
+fn bit(r: i64) -> u64 = if(r >= registers::MASKS or r < 0, typed[u64](0), typed[u64](1) << as[u64](r));
 fn in-set?(set-of: u64, r: i64) -> bool = (set-of & bit(r)) != typed[u64](0);
 # One of the kind that is in neither set, or else not in the second.
 fn free-register(kind: i64, better-not: u64, never: u64) -> i64 {
-  bind { first = first-free(kind, better-not | never); } { if(first >= 0, first, first-free(kind, never)); };
+  bind { first = first-free(kind, better-not | never, 0); } { if(first >= 0, first, first-free(kind, never, 0)); };
 }
-fn first-free(kind: i64, never: u64) -> i64 {
-  bind { var found = 0 - 1; } {
-    if(kind == GENERAL,
-       do { for k in range(0, len(text::GENERALS)) { when(found < 0 and not(in-set?(never, text::GENERALS[k]))) { set found = text::GENERALS[k]; }; }; },
-       do { for k in range(0, len(text::VECTORS)) { bind { r = text::VECTORS[k]; } { when(found < 0 and not(in-set?(never, VECTORS + r)) and (kind == VECTOR or r < 16)) { set found = VECTORS + r; }; }; }; });
-    found;
-  };
+fn first-free(kind: i64, never: u64, k: i64) -> i64 = if(k == registers::choices(kind), 0 - 1,
+  let r = registers::choice(kind, k) in if(registers::allowed?(kind, r) and not(in-set?(never, r)), r, first-free(kind, never, k + 1)));
+# Of masks of lanes, those no operand has yet: none of them is in a set.
+fn free-mask(all: mut[list[Operand]], k: i64) -> i64 {
+  if(k == registers::choices(registers::LANES), 0 - 1,
+     if((any j in range(0, len(all)) : all[j].register == registers::choice(registers::LANES, k)), free-mask(borrow(all), k + 1), registers::choice(registers::LANES, k)));
 }
 
 # Each operand its register. An output that is written early, or that is an input's
@@ -185,8 +173,9 @@ fn assign-registers!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], all: mu
     for pass in range(0, 3) {
       for k in range(0, len(all)) {
         bind { o = element(borrow(all), k); } {
-          when(o.register < 0 and o.kind <= LOW-VECTOR and o.role != WRITTEN and step-of(o) == pass) {
+          when(o.register < 0 and o.kind != registers::NO-REGISTER and o.role != WRITTEN and step-of(o) == pass) {
             set o.register = choose {
+              o.kind == registers::LANES => if(o.role == INPUT and o.tied >= 0, all[o.tied].register, free-mask(borrow(all), 0));
               pass == 0 => free-register(o.kind, typed[u64](0), inputs | outputs | lost);
               pass == 1 => if(o.tied >= 0, all[o.tied].register, free-register(o.kind, outputs, inputs | early | lost));
               else => free-register(o.kind, inputs, outputs | lost);
@@ -219,8 +208,8 @@ fn written!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], template: String
         next == 40 => set k = k + 2;
         next == 124 => do { set shown = false; set k = k + 2; };
         next == 41 => do { set shown = true; set k = k + 2; };
-        next == 123 => bind { stop = past(template, k + 2, 125); } {
-          bind { colon = min(stop, past(template, k + 2, 58)); } {
+        next == 123 => bind { stop = text::past(template, k + 2, 125); } {
+          bind { colon = min(stop, text::past(template, k + 2, 58)); } {
             operand-written!(s, i, borrow(all), text::number-in(text::piece(template, k + 2, colon)), if(colon < stop, text::at(template, colon + 1), 0), borrow(out));
           };
           set k = stop + 1;
@@ -234,55 +223,76 @@ fn written!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], template: String
     };
   };
 }
-fn past(template: String, from: i64, c: i64) -> i64 = if(from >= len(template) or text::at(template, from) == c, from, past(template, from + 1, c));
 fn operand-written!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], all: mut[list[Operand]], k: i64, how: i64, out: mut[list[u8]]) -> void {
   if(k >= len(all) or all[k].role == WRITTEN, held::fault!(s, "text of assembly", i), bind { o = element(borrow(all), k); } { choose {
-    o.kind == WAY => do { text::add!(borrow(out), WAY-NAME); text::add-number!(borrow(out), k); };
-    o.kind == SYMBOL and held::known?(s, o.value) => text::add-number!(borrow(out), held::known(s, o.value));
-    o.kind == SYMBOL => do { text::add!(borrow(out), SYMBOL-NAME); text::add-number!(borrow(out), k); };
-    # A general register by all of it, or by its low half; a vector's by the part
-    # of it the letter names.
-    o.kind == GENERAL => do { push!(borrow(out), as[u8](if(how == 119, 119, 120))); text::add-number!(borrow(out), o.register); };
-    else => do { push!(borrow(out), as[u8](if(how == 0, 118, how))); text::add-number!(borrow(out), o.register - VECTORS); };
+    o.way => do { label!(s, "sg_way_", borrow(out)); text::add-number!(borrow(out), k); };
+    o.kind == registers::NO-REGISTER and held::known?(s, o.value) => text::add-number!(borrow(out), held::known(s, o.value));
+    o.kind == registers::NO-REGISTER => do { unless(to::elf?(s.h)) { text::add!(borrow(out), "_"); }; text::add!(borrow(out), SYMBOL-NAME); text::add-number!(borrow(out), k); };
+    else => registers::written!(o.register, how, held::lanes-wide(s, o.type), text::signed?(llvm::LLVMGetCalledValue(i)) and target::x64?(), borrow(out));
   }; });
 }
-const SYMBOL-NAME = "_.sg.operand.";
-const WAY-NAME = "Lsg_way_";
+const SYMBOL-NAME = "sg_operand_";
+# A label the assembler keeps to itself.
+fn label!(s: ref[held::State], name: String, out: mut[list[u8]]) -> void { text::add!(borrow(out), if(to::elf?(s.h), ".L", "L")); text::add!(borrow(out), name); }
 
 # Where the code may go elsewhere, which way it went is a number in a register.
-fn ways-written!(all: mut[list[Operand]], register: i64, out: mut[list[u8]]) -> void {
-  text::add!(borrow(out), "\nmov w"); text::add-number!(borrow(out), register); text::add!(borrow(out), ", wzr\nb Lsg_ways_end\n");
+fn ways-written!(s: ref[held::State], all: mut[list[Operand]], register: i64, out: mut[list[u8]]) -> void {
+  way-taken!(s, register, 0, borrow(out));
   bind { var n = 0; } {
     for k in range(0, len(all)) {
-      when(all[k].kind == WAY) {
+      when(all[k].way) {
         set n = n + 1;
-        text::add!(borrow(out), WAY-NAME); text::add-number!(borrow(out), k); text::add!(borrow(out), ": mov w"); text::add-number!(borrow(out), register);
-        text::add!(borrow(out), ", #"); text::add-number!(borrow(out), n); text::add!(borrow(out), "\nb Lsg_ways_end\n");
+        label!(s, "sg_way_", borrow(out)); text::add-number!(borrow(out), k); text::add!(borrow(out), ":");
+        way-taken!(s, register, n, borrow(out));
       };
     };
   };
-  text::add!(borrow(out), "Lsg_ways_end:\n");
+  label!(s, "sg_ways_end:\n", borrow(out));
+}
+fn way-taken!(s: ref[held::State], register: i64, n: i64, out: mut[list[u8]]) -> void {
+  text::add!(borrow(out), "\nmov ");
+  registers::written!(register, if(target::x64?(), 107, 119), 32, false, borrow(out));
+  text::add!(borrow(out), if(target::x64?(), ", ", ", #")); text::add-number!(borrow(out), n);
+  text::add!(borrow(out), if(target::x64?(), "\njmp ", "\nb ")); label!(s, "sg_ways_end\n", borrow(out));
 }
 
 # Of many outputs each is stored as soon as there is one, as there may be no
-# register left to do that with. Where to is in one that no operand may name.
+# register left to do that with. Where to is in one that no operand may name. What is
+# carried comes and goes there too.
 const MANY = 8;
-const KEEPER = 19;
-const WIDE = 16;         # bytes for each
+const WIDE = 64;         # bytes for each
 fn many?(all: mut[list[Operand]]) -> bool { bind { var n = 0; } { for o in all { when(o.role == OUTPUT and o.used) { set n = n + 1; }; }; n > MANY; }; }
-fn stores-written!(all: mut[list[Operand]], out: mut[list[u8]]) -> void {
-  for k in range(0, len(all)) {
-    bind { o = element(borrow(all), k); } {
-      when(o.role == OUTPUT and o.used) {
-        text::add!(borrow(out), if(o.register >= VECTORS, "\nstr q", "\nstr x"));
-        text::add-number!(borrow(out), if(o.register >= VECTORS, o.register - VECTORS, o.register));
-        text::add!(borrow(out), ", [x"); text::add-number!(borrow(out), KEEPER);
-        text::add!(borrow(out), ", #"); text::add-number!(borrow(out), k * WIDE); text::add!(borrow(out), "]");
-      };
-    };
+fn room?(all: mut[list[Operand]]) -> bool { many?(borrow(all)) or (any k in range(0, len(all)) : all[k].carried); }
+fn loads-written!(s: ref[held::State], all: mut[list[Operand]], out: mut[list[u8]]) -> void {
+  for k in range(0, len(all)) { when(all[k].role == INPUT and all[k].carried) { moved!(s, element(borrow(all), k), k, true, borrow(out)); }; };
+}
+fn stores-written!(s: ref[held::State], all: mut[list[Operand]], out: mut[list[u8]]) -> void {
+  bind { every = many?(borrow(all)); } {
+    for k in range(0, len(all)) { when(all[k].role == OUTPUT and all[k].used and (every or all[k].carried)) { moved!(s, element(borrow(all), k), k, false, borrow(out)); }; };
   };
   text::add!(borrow(out), "\n");
 }
+# Operand `k` between its register and its place in that room.
+fn moved!(s: ref[held::State], o: ref[Operand], k: i64, loading: bool, out: mut[list[u8]]) -> void {
+  bind { x64 = target::x64?(); vector = registers::vector?(o.kind); bits = held::lanes-wide(s, o.type); } {
+    text::add!(borrow(out), choose {
+      not(x64) => if(loading, "\nldr ", "\nstr ");
+      o.kind == registers::LANES => if(bits <= 16, "\nkmovw ", "\nkmovq ");
+      vector and bits > 128 => "\nvmovups ";
+      vector => "\nmovups ";
+      else => "\nmov ";
+    });
+    unless(x64 and not(loading)) { registers::written!(o.register, part-moved(vector, bits), 0, false, borrow(out)); text::add!(borrow(out), ", "); };
+    text::add!(borrow(out), "["); registers::written!(registers::keeper(), 113, 64, false, borrow(out));
+    text::add!(borrow(out), if(x64, " + ", ", #")); text::add-number!(borrow(out), k * WIDE); text::add!(borrow(out), "]");
+    when(x64 and not(loading)) { text::add!(borrow(out), ", "); registers::written!(o.register, part-moved(vector, bits), 0, false, borrow(out)); };
+  };
+}
+fn part-moved(vector: bool, bits: i64) -> i64 = choose {
+  not(target::x64?()) => 113;
+  not(vector) => 113;
+  else => if(bits > 256, 103, if(bits > 128, 116, 120));
+};
 
 # ---------------------------------------------------------------- the code
 
@@ -301,39 +311,78 @@ fn assembled!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], source: String
     bind { wrong = text::assemble(source, text::triple(s.module), cpu, features, borrow(o.file)); } {
       if(len(wrong) > 0, held::fault!(s, wrong, i), do {
         object::read!(borrow(o));
-        for p in range(0, len(o.parts)) {
-          when(o.parts[p].size > 0) { if(p == 0, copy-code!(borrow(o), borrow(code.bytes)), held::fault!(s, "assembly outside of code", i)); };
-        };
-        when((len(code.bytes) & 3) != 0 or (len(o.parts) > 0 and o.parts[0].align > 4)) { held::fault!(s, "assembly that is no whole number of instructions", i); };
+        bind { more = (any p in range(1, len(o.parts)) : o.parts[p].size > 0); } {
+        when(len(o.parts) > 0 and o.parts[0].size > 0) { copy-code!(borrow(o), borrow(code.bytes)); };
+        when(not(target::x64?()) and ((len(code.bytes) & 3) != 0 or (len(o.parts) > 0 and o.parts[0].align > 4))) { held::fault!(s, "assembly that is no whole number of instructions", i); };
         for x in o.fixes {
           when(x.part == 0) {
-            if(x.of-part or x.kind < object::FIX-BRANCH or x.kind > object::FIX-TABLE-OFFSET or x.plus != 0 or o.symbols[x.symbol].part >= 0,
+            bind { near = x.of-part or o.symbols[x.symbol].part >= 0; } {
+            if(code-kind(x) < 0 or (x.plus != 0 and x.kind < object::OF-FORMAT) or (near and not(more)) or (not(x.of-part) and o.symbols[x.symbol].part < 0 - 1),
                held::fault!(s, "address in assembly", i),
-               push!(borrow(code.fixes), make held::CodeFix { at = as[u32](x.at); kind = as[u32](asm::R-BRANCH26 + x.kind - object::FIX-BRANCH); name = text::piece(o.symbols[x.symbol].name, 0, len(o.symbols[x.symbol].name)); }));
+               push!(borrow(code.fixes), make held::CodeFix { at = as[u32](x.at); kind = as[u32](code-kind(x)); name = if(near, "", text::piece(o.symbols[x.symbol].name, 0, len(o.symbols[x.symbol].name)));
+                 part = choose { not(near) => 0 - 1; x.of-part => x.symbol; else => o.symbols[x.symbol].part; }; place = if(x.of-part or not(near), 0, o.symbols[x.symbol].at); })); };
           };
+        };
+        # The file is kept if there is more in it, and read again wherever that is put.
+        when(more) {
+          for x in o.fixes { when(x.part != 0 and embedded::fix-code(x) < 0) { held::fault!(s, "address in another section of assembly", i); }; };
+          beside::place!(borrow(code));
+        };
         };
       });
     };
+    # (The names in `fixes` are in it.)
+    set code.whole = o;
     push!(borrow(s.codes), code);
     len(s.codes) - 1;
   };
 }
+# How code that stands in a function may have an address, by the assembler's kinds, or
+# -1. On x86-64 what is added to it is in its place in the code.
+fn code-kind(x: object::Fix) -> i64 = choose {
+  x.kind >= object::OF-FORMAT and target::x64?() => elf-kind(x.kind - object::OF-FORMAT);
+  # All of AArch64's are said by their own numbers, and what is added over that.
+  x.kind >= object::OF-FORMAT => if(x.plus >= 0 - (1 << 19) and x.plus < (1 << 19), x.kind | ((x.plus & 0xFFFFF) << 12), 0 - 1);
+  x.kind >= object::FIX-BRANCH and x.kind <= object::FIX-TABLE-OFFSET => asm::R-BRANCH26 + x.kind - object::FIX-BRANCH;
+  else => 0 - 1;
+};
+fn elf-kind(type: i64) -> i64 = choose {
+  type == 2 => asm::R-PCREL32;
+  type == 4 => asm::R-PLT32;
+  type == 9 or type == 41 or type == 42 => asm::R-GOTPCREL32;
+  type == 10 => asm::R-ABS32;
+  type == 11 => asm::R-ABS32S;
+  type == 19 => asm::R-TLSGD;
+  type == 22 => asm::R-GOTTPOFF;
+  type == 23 => asm::R-TPOFF32;
+  else => 0 - 1;
+};
+# What of the address the place counts from is said by the kind.
+fn from-end(type: i64) -> i64 = if(type == 10 or type == 11 or type == 23, 0, 4);
 fn copy-code!(o: ref[object::Object], out: mut[list[u8]]) -> void {
   bind { p = element(address(o, parts), 0); } { for k in range(0, p.size) { push!(borrow(out), o.file[p.at + k]); }; };
+  when(target::x64?()) {
+    for x in o.fixes {
+      when(x.part == 0) { for k in range(0, 4) { put(borrow(out), x.at + k, as[u8](((x.plus + from-end(x.kind - object::OF-FORMAT)) >> (8 * k)) & 255)); }; };
+    };
+  };
 }
 # The symbol an assembler's name is of: an operand's, or by the name C would have.
-fn symbol-of(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], all: mut[list[Operand]], name: String) -> u32 { choose {
+fn symbol-of(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], all: mut[list[Operand]], said: String) -> u32 { choose {
+  not(to::elf?(s.h)) and not(llvm::starts?(said, "_")) => do { held::fault!(s, "name in assembly", i); typed[u32](0); };
+  else => symbol-named(s, i, borrow(all), if(to::elf?(s.h), said, text::piece(said, 1, len(said))));
+}; }
+fn symbol-named(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], all: mut[list[Operand]], name: String) -> u32 { choose {
   llvm::starts?(name, SYMBOL-NAME) => bind { v = llvm::LLVMGetOperand(i, as[u32](given-before(borrow(all), text::number-in(text::piece(name, len(SYMBOL-NAME), len(name)))))); } {
     bind { found = held::symbols-get(s, llvm::address-of(v)); } {
       when(found == held::NO-WORD) { held::fault!(s, "symbol in assembly", i); };
       found;
     };
   };
-  llvm::starts?(name, "_") => calls::routine(s, text::piece(name, 1, len(name)));
-  else => do { held::fault!(s, "name in assembly", i); typed[u32](0); };
+  else => calls::routine(s, name);
 }; }
 fn given-before(all: mut[list[Operand]], k: i64) -> i64 {
-  bind { var n = 0; } { for j in range(0, k) { when(all[j].role == INPUT and all[j].kind != WAY) { set n = n + 1; }; }; n; };
+  bind { var n = 0; } { for j in range(0, k) { when(all[j].role == INPUT and not(all[j].way)) { set n = n + 1; }; }; n; };
 }
 
 # ---------------------------------------------------------------- what may throw
@@ -402,14 +451,19 @@ fn inline!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], callee: ref[llvm:
   bind { var all = list[Operand]; var out = list[u8]; template = text::asm-text(callee); faults = len(s.faults); } {
     parse!(s, i, callee, borrow(all));
     for o in all {
-      when(o.role != WRITTEN and o.kind <= LOW-VECTOR and not(fits?(s, type-in-register(s, o.type, o.kind), o.kind))) { held::fault!(s, "type of an operand of assembly", i); };
+      when(o.role != WRITTEN and o.kind != registers::NO-REGISTER and not(o.carried) and not(o.register == registers::UNUSED and o.role == OUTPUT and not(o.used)) and not(fits?(s, type-in-register(s, o.type, o.kind), o.kind))) { held::fault!(s, "type of an operand of assembly", i); };
     };
     bind { x = if(len(s.faults) > faults, held::none(), if(text::blank?(template) and not(goes?(borrow(all))), nothing-run!(s, i, borrow(all)), do {
       bind { lost = assign-registers!(s, i, borrow(all)); } {
-        bind { chooser = if(goes?(borrow(all)), free-register(GENERAL, typed[u64](0), lost | taken(borrow(all))), 0 - 1); } {
+        bind { chooser = if(goes?(borrow(all)), free-register(registers::GENERAL, typed[u64](0), lost | taken(borrow(all))), 0 - 1); intel = target::x64?(); } {
+          when(intel) { text::add!(borrow(out), INTEL); };
+          loads-written!(s, borrow(all), borrow(out));
+          when(intel and text::signed?(callee)) { text::add!(borrow(out), "\n.att_syntax prefix"); };
+          text::add!(borrow(out), "\n");
           written!(s, i, template, borrow(all), borrow(out));
-          when(chooser >= 0) { ways-written!(borrow(all), chooser, borrow(out)); };
-          when(many?(borrow(all))) { stores-written!(borrow(all), borrow(out)); };
+          when(intel and text::signed?(callee)) { text::add!(borrow(out), "\n"); text::add!(borrow(out), INTEL); };
+          when(chooser >= 0) { ways-written!(s, borrow(all), chooser, borrow(out)); };
+          when(room?(borrow(all))) { stores-written!(s, borrow(all), borrow(out)); };
           if(len(s.faults) > faults, held::none(), bind { code = code-of(s, i, text::made(borrow(out))); } {
             choose {
               len(s.faults) > faults => held::none();
@@ -427,14 +481,15 @@ fn inline!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], callee: ref[llvm:
     };
   };
 }
-fn goes?(all: mut[list[Operand]]) -> bool = (any k in range(0, len(all)) : all[k].kind == WAY);
+const INTEL = ".intel_syntax noprefix";     # x86-64's text is said in two ways
+fn goes?(all: mut[list[Operand]]) -> bool = (any k in range(0, len(all)) : all[k].way);
 fn taken(all: mut[list[Operand]]) -> u64 { bind { var r = typed[u64](0); } { for o in all { when(o.register >= 0) { set r = r | bit(o.register); }; }; r; }; }
 
 # With no code in it, it is still all that the program says it may be: it reads its
 # inputs, and what comes out in their registers is not known to be what went in.
 fn nothing-run!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], all: mut[list[Operand]]) -> held::Held {
   bind { var made = list[u32]; var seen = list[held::Held]; } {
-    for o in all { push!(borrow(seen), if(o.role == INPUT and o.kind <= LOW-VECTOR, observed(s, o.value), held::none())); };
+    for o in all { push!(borrow(seen), if(o.role == INPUT and o.kind != registers::NO-REGISTER, observed(s, o.value), held::none())); };
     for o in all { when(o.role == WRITTEN and o.memory) { held::emit(s, cop::OP-ORDER, cop::T-VOID, held::NO-WORD, held::NO-WORD, held::NO-WORD, 0, 0); }; };
     for k in range(0, len(all)) {
       when(all[k].role == OUTPUT) {
@@ -462,16 +517,17 @@ fn observed(s: ref[held::State], x: held::Held) -> held::Held {
 
 record Result { operand: i64; register: i64; type: i64; }
 fn run!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], all: mut[list[Operand]], lost: u64, code: i64, chooser: i64, way: mut[u32]) -> held::Held {
-  bind { many = many?(borrow(all)); } { bind { room = if(many, to::slot(s.h, len(all) * WIDE, WIDE), held::NO-WORD); } { run-with!(s, i, borrow(all), if(many, lost | taken(borrow(all)), lost), code, chooser, borrow(way), many, room); }; };
+  bind { many = many?(borrow(all)); some = room?(borrow(all)); } { bind { room = if(some, to::slot(s.h, len(all) * WIDE, 16), held::NO-WORD); } { run-with!(s, i, borrow(all), if(many, lost | taken(borrow(all)), lost) | if(some, bit(registers::keeper()), typed[u64](0)), code, chooser, borrow(way), many, room); }; };
 }
 fn run-with!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], all: mut[list[Operand]], lost: u64, code: i64, chooser: i64, way: mut[u32], many: bool, room: u32) -> held::Held {
   bind { var args = list[u32]; var at = list[u32]; var results = list[Result]; var types = list[u8]; var from = list[u32]; } {
-    when(many) { push!(borrow(args), room); push!(borrow(at), as[u32](KEEPER)); };
+    when(room != held::NO-WORD) { push!(borrow(args), room); push!(borrow(at), as[u32](registers::keeper())); };
+    for k in range(0, len(all)) { when(all[k].role == INPUT and all[k].carried) { memory::write!(s, room, k * WIDE, all[k].value, 0); }; };
     # What moves a value may use the emitter's own registers: an operand in one of
     # those goes in after all others, and comes out before.
     for late in range(0, 2) {
       for o in all {
-        when(o.role == INPUT and o.kind <= LOW-VECTOR and for-emitter?(o.register) == (late == 1)) {
+        when(o.role == INPUT and o.kind != registers::NO-REGISTER and not(o.carried) and registers::for-emitter?(o.register) == (late == 1)) {
           bind { x = seen-in-register(s, o.value, o.kind); } {
             push!(borrow(args), calls::crossing(s, x.type, calls::crosses-as(s, x.type, 0), held::word-at(s, x, 0)));
             push!(borrow(at), as[u32](o.register));
@@ -479,11 +535,11 @@ fn run-with!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], all: mut[list[O
         };
       };
       for k in range(0, len(all)) {
-        when(all[k].role == OUTPUT and all[k].used and not(many) and for-emitter?(all[k].register) == (late == 0)) {
+        when(all[k].role == OUTPUT and all[k].used and not(many) and not(all[k].carried) and registers::for-emitter?(all[k].register) == (late == 0)) {
           push!(borrow(results), make Result { operand = k; register = all[k].register; type = calls::crosses-as(s, type-in-register(s, all[k].type, all[k].kind), 0); });
         };
       };
-      when(chooser >= 0 and for-emitter?(chooser) == (late == 0)) { push!(borrow(results), make Result { operand = 0 - 1; register = chooser; type = cop::T-I64; }); };
+      when(chooser >= 0 and registers::for-emitter?(chooser) == (late == 0)) { push!(borrow(results), make Result { operand = 0 - 1; register = chooser; type = cop::T-I64; }); };
     };
     for r in results { push!(borrow(types), as[u8](r.type)); push!(borrow(from), as[u32](r.register)); };
     bind { c = element(address(s, codes), code); } {
@@ -491,9 +547,16 @@ fn run-with!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], all: mut[list[O
                                  if(len(types) == 0, zero[ref[u8]], element(borrow(types), 0)), calls::first-of(borrow(from)), lost,
                                  element(address(c, bytes), 0), len(c.bytes)); } {
         when(text::unwinds?(llvm::LLVMGetCalledValue(i))) { to::assembly-throws(s.h, made); };
-        for x in c.fixes { to::assembly-fix(s.h, made, x.at, x.kind, symbol-of(s, i, borrow(all), x.name)); };
+        for x in c.fixes { when(x.part < 0) { to::assembly-fix(s.h, made, x.at, x.kind, symbol-of(s, i, borrow(all), x.name)); }; };
+        when(c.here >= 0) {
+          bind { var names = list[u32]; } {
+            for y in c.whole.symbols { push!(borrow(names), if(y.part >= 0, held::NO-WORD, symbol-of(s, i, borrow(all), y.name))); };
+            beside::used!(s, made, code, borrow(names));
+            free!(borrow(names));
+          };
+        };
         for k in range(0, len(results)) { when(results[k].operand < 0) { set way = to::result(s.h, made, k); }; };
-        bind { x = given-back(s, i, borrow(all), borrow(results), made, room); } {
+        bind { x = given-back(s, i, borrow(all), borrow(results), made, many, room); } {
           free!(borrow(args)); free!(borrow(at)); free!(borrow(results)); free!(borrow(types)); free!(borrow(from));
           x;
         };
@@ -501,17 +564,19 @@ fn run-with!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], all: mut[list[O
     };
   };
 }
-fn given-back(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], all: mut[list[Operand]], results: mut[list[Result]], made: u32, room: u32) -> held::Held {
+fn given-back(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], all: mut[list[Operand]], results: mut[list[Result]], made: u32, many: bool, room: u32) -> held::Held {
   bind { var words = list[u32]; } {
     for k in range(0, len(all)) {
       when(all[k].role == OUTPUT) {
-        bind { t = type-in-register(s, all[k].type, all[k].kind); } {
+        bind { t = if(all[k].carried, all[k].type, type-in-register(s, all[k].type, all[k].kind)); } {
           bind { y = choose {
             not(all[k].used) => held::number-value(s, t, 0);
-            room != held::NO-WORD => memory::loaded(s, t, to::offset(s.h, room, k * WIDE), 0);
+            many or all[k].carried => memory::loaded(s, t, to::offset(s.h, room, k * WIDE), 0);
             else => held::one(s, t, calls::crossed(s, t, 0, to::result(s.h, made, place-of(borrow(results), k))));
           }; } {
-            push!(borrow(words), held::word(s, if(t == all[k].type, y, held::apply1(s, ops::BITCAST, all[k].type, y, 0))));
+            bind { z = if(t == all[k].type, y, held::apply1(s, ops::BITCAST, all[k].type, y, 0)); } {
+              for j in range(0, held::words(s, z.type)) { push!(borrow(words), held::word-at(s, z, j)); };
+            };
           };
         };
       };

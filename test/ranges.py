@@ -17,7 +17,7 @@ root = Path(__file__).resolve().parents[1]
 build = Path(os.environ.get("SG_OUT", root.parent / "out/rustc"))
 env = {k: v for k, v in os.environ.items() if not k.startswith(("SG_", "DECLARATIVE_", "CARGO_PROFILE_"))}
 env = host.settings(env)
-channel = "+nightly-2026-08-20"
+channel = host.CHANNEL
 TYPES = {t: (t[0] == "i", int(t[1:])) for t in ("i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64")}
 
 

@@ -5,11 +5,13 @@
 library
 
 use "coil.primitive" as p;
+use "native-backend.target" as target;
 use "rustc.dwarf" as dw;
 use "rustc.bridge" as to;
 use "rustc.held" as held;
 use "rustc.llvm" as llvm only [LLVMOpaqueMetadata];
 use "rustc.metadata" as md;
+use "native-backend.machine" as machine;
 
 # A place in the program's text, in a function or in one put in place of a call:
 # then `above` is the place of the call.
@@ -52,6 +54,8 @@ record Spot { from: i64; to: i64; how: i64; where: i64; plus: i64; bit: i64; bit
 # A scope of the function that has code, and where that is.
 record Block { entry: u32; above: i64; first: i64; last: i64; }
 record Span { from: i64; to: i64; next: i64; }
+# An address in the sections, as dwarf.pass has one.
+record Fixed { part: i64; at: i64; symbol: u32; code: bool; into: i64; }
 record Covered { symbol: u32; at: i64; size: i64; }
 
 record Debug {
@@ -59,11 +63,11 @@ record Debug {
   context: ref[llvm::LLVMOpaqueContext] = s.context;
   unit: ref[LLVMOpaqueMetadata] = md::none();
   whole: bool;           # types and variables, and not only where lines are
+  in-full: bool;         # that of the function in hand
   fields: md::Fields = md::unknown();
   tree: dw::Tree = dw::tree() drop dw::free-tree!;
   lines: dw::Lines = dw::lines() drop dw::free-lines!;
-  ranges: dw::Section = dw::section() drop dw::free-section!;
-  locations: dw::Section = dw::section() drop dw::free-section!;
+  stub: dw::Tree = dw::tree() drop dw::free-tree!;   # what the object has of a unit in two parts
   # Nodes: their entries, files' numbers, places' and expressions'.
   known-slots: list[held::Slot];
   known-gen: u32 = typed[u32](1);
@@ -73,6 +77,7 @@ record Debug {
   under-gen: u32 = typed[u32](1);
   under-count: i64;
   scopes: list[ref[LLVMOpaqueMetadata]];
+  index: u32 = dw::NONE; # the type of what counts an array's elements
   operations: list[i64];
   findings: list[Finding];
   # The function's: its variables, what is said of them, its blocks and their code.
@@ -96,6 +101,9 @@ record Debug {
   first: u32 = dw::NONE;
   base: i64;
   end: i64;
+  parts: list[i64];      # the sections they are in, by dwarf.pass's numbers, and
+  starts: list[u32];     # what is at the beginning of each
+  fixes: list[Fixed];
 }
 construct Debug as debug(s: ref[held::State]);
 release Debug as free-debug!(d);
@@ -127,10 +135,12 @@ const NAME = 2;
 const LINKAGE-NAME = 3;
 const FUNCTION-TYPE = 4;
 const FUNCTION-UNIT = 5;
+const KEPT = 7;              # a function's variables, all that the program has
 const FUNCTION-TEMPLATES = 9;
 const BASE = 5;
 const ELEMENTS = 6;
 const VARIANT-VALUE = 6;
+const HOLDER = 7;
 const TEMPLATES = 8;
 const DISCRIMINANT = 10;
 const RESULTS = 5;
@@ -158,18 +168,23 @@ fn file(d: ref[Debug], f: ref[LLVMOpaqueMetadata]) -> i64 {
 
 # ---------------------------------------------------------------- constants
 
-fn constant!(d: ref[Debug], e: u32, name: i64, c: ref[llvm::LLVMOpaqueValue], signed: bool) -> void {
-  bind { wide = llvm::LLVMGetIntTypeWidth(llvm::LLVMTypeOf(c)) > typed[u32](64); t = address(d, tree); } {
-    bind {
-      low = p::cast(i64, if(wide, llvm::integer-word(c, 0), if(signed, p::cast(u64, llvm::LLVMConstIntGetSExtValue(c)), llvm::LLVMConstIntGetZExtValue(c))));
-      high = if(wide, p::cast(i64, llvm::integer-word(c, 1)), 0);
-    } { choose {
-      signed and (not(wide) or high == (low >> 63)) => dw::integer!(t, e, name, low);
-      not(signed) and high == 0 => dw::number!(t, e, name, low);
-      else => bind { var b = dw::section(); } { dw::put8!(borrow(b), low); dw::put8!(borrow(b), high); dw::block!(t, e, name, borrow(b)); dw::free-section!(borrow(b)); };
+# One of a type of more than 64 bits, which is `wide`, is said by its bytes, however small
+# it is, as LLVM does.
+fn constant!(d: ref[Debug], e: u32, name: i64, c: ref[llvm::LLVMOpaqueValue], signed: bool, wide: bool) -> void {
+  bind { own = wide?(c); t = address(d, tree); } {
+    bind { low = p::cast(i64, if(own, llvm::integer-word(c, 0), if(signed, p::cast(u64, llvm::LLVMConstIntGetSExtValue(c)), llvm::LLVMConstIntGetZExtValue(c)))); } { choose {
+      wide => bind { var b = dw::section(); } {
+        dw::put8!(borrow(b), low);
+        dw::put8!(borrow(b), if(own, p::cast(i64, llvm::integer-word(c, 1)), if(signed, low >> 63, 0)));
+        dw::block!(t, e, name, borrow(b));
+        dw::free-section!(borrow(b));
+      };
+      signed => dw::integer!(t, e, name, low);
+      else => dw::number!(t, e, name, low);
     }; };
   };
 }
+fn wide?(c: ref[llvm::LLVMOpaqueValue]) -> bool = llvm::LLVMGetIntTypeWidth(llvm::LLVMTypeOf(c)) > typed[u32](64);
 fn constant?(c: ref[llvm::LLVMOpaqueValue]) -> bool = not(llvm::nothing?(c)) and llvm::LLVMGetValueKind(c) == llvm::LLVMConstantIntValueKind;
 fn number-of(d: ref[Debug], n: ref[LLVMOpaqueMetadata], k: i64) -> i64 =
   let c = md::operand-value(d.context, n, k) in if(constant?(c), llvm::LLVMConstIntGetSExtValue(c), 0 - 1);
@@ -198,16 +213,31 @@ fn type(d: ref[Debug], t: ref[LLVMOpaqueMetadata]) -> u32 { choose {
 }; }
 fn forward?(t: ref[LLVMOpaqueMetadata]) -> bool = flagged?(t, llvm::LLVMDIFlagFwdDecl);
 fn flagged?(t: ref[LLVMOpaqueMetadata], flag: i32) -> bool = (as[i64](llvm::LLVMDITypeGetFlags(t)) & as[i64](flag)) != 0;
+# How large an array is its parts say.
+fn array?(t: ref[LLVMOpaqueMetadata]) -> bool = tag(t) == dw::TAG-array-type;
+fn pointer?(t: ref[LLVMOpaqueMetadata]) -> bool = tag(t) == dw::TAG-pointer-type;
+# Who may name it: LLVM counts from what is private, and DWARF from what is public.
+fn access(t: ref[LLVMOpaqueMetadata]) -> i64 =
+  let said = as[i64](llvm::LLVMDITypeGetFlags(t)) & as[i64](llvm::LLVMDIFlagPublic) in if(said == 0, 0, as[i64](llvm::LLVMDIFlagPublic) + 1 - said);
 entry type-itself(d: ref[Debug], of: u32, t: ref[LLVMOpaqueMetadata], kind: u32) under of : (tag(t)) {
   then know!(d, t, self);
   name = text(md::type-name(t));
-  decl-file = some(file(d, llvm::LLVMDIScopeGetFile(t)));
+  decl-file = some(file(d, llvm::LLVMDIScopeGetFile(t))) when llvm::LLVMDITypeGetLine(t) != typed[u32](0);
   decl-line = some(as[i64](llvm::LLVMDITypeGetLine(t)));
   declaration = flag() when forward?(t);
   byte-size = number((as[i64](llvm::LLVMDITypeGetSizeInBits(t)) + 7) / 8)
-    when kind != llvm::LLVMDISubroutineTypeMetadataKind and tag(t) != dw::TAG-variant-part and not(forward?(t));
+    when kind != llvm::LLVMDISubroutineTypeMetadataKind and tag(t) != dw::TAG-variant-part and not(array?(t)) and not(pointer?(t)) and not(forward?(t))
+     # Another name for a type may leave its size to that.
+     and not(kind == llvm::LLVMDIDerivedTypeMetadataKind and llvm::LLVMDITypeGetSizeInBits(t) == typed[u64](0));
+  alignment = some(as[i64](llvm::LLVMDITypeGetAlignInBits(t)) / 8)
+    when kind == llvm::LLVMDICompositeTypeMetadataKind and tag(t) != dw::TAG-variant-part and not(array?(t));
+  address-class = number(md::field(t, d.fields.address-space)) when pointer?(t);
+  accessibility = some(access(t));
+  enum-class = flag() when kind == llvm::LLVMDICompositeTypeMetadataKind and flagged?(t, llvm::LLVMDIFlagFixedEnum);
   encoding = some(encoding(d, t)) when kind == llvm::LLVMDIBasicTypeMetadataKind;
   type = refers(type(d, operand(d, t, BASE))) when kind == llvm::LLVMDIDerivedTypeMetadataKind or kind == llvm::LLVMDICompositeTypeMetadataKind;
+  # What a table of functions is of.
+  containing-type = refers(type(d, operand(d, t, HOLDER))) when kind == llvm::LLVMDICompositeTypeMetadataKind;
   then choose {
     kind == llvm::LLVMDICompositeTypeMetadataKind => composite!(d, self, t);
     kind == llvm::LLVMDISubroutineTypeMetadataKind => for k in range(0, parts(d, t, RESULTS)) { parameter-type!(d, self, part(d, t, RESULTS, k), k); };
@@ -218,21 +248,24 @@ fn encoding(d: ref[Debug], t: ref[LLVMOpaqueMetadata]) -> i64 = md::field(t, d.f
 
 fn composite!(d: ref[Debug], e: u32, t: ref[LLVMOpaqueMetadata]) -> void {
   unless(md::none?(operand(d, t, DISCRIMINANT))) { dw::refers!(address(d, tree), e, dw::AT-discr, member(d, e, operand(d, t, DISCRIMINANT))); };
-  for k in range(0, parts(d, t, ELEMENTS)) { element-of!(d, e, part(d, t, ELEMENTS, k), tag(t) == dw::TAG-variant-part); };
+  for k in range(0, parts(d, t, ELEMENTS)) { element-of!(d, e, part(d, t, ELEMENTS, k), tag(t) == dw::TAG-variant-part, llvm::LLVMDITypeGetSizeInBits(t) > typed[u64](64)); };
   for k in range(0, parts(d, t, TEMPLATES)) { template(d, e, part(d, t, TEMPLATES, k)); };
 }
-fn element-of!(d: ref[Debug], of: u32, x: ref[LLVMOpaqueMetadata], of-variants: bool) -> void { choose {
+# `wide` is whether what they are in has more than 64 bits.
+fn element-of!(d: ref[Debug], of: u32, x: ref[LLVMOpaqueMetadata], of-variants: bool, wide: bool) -> void { choose {
   kind(x) == llvm::LLVMDIDerivedTypeMetadataKind and tag(x) == dw::TAG-member => if(of-variants, variant(d, of, x), member(d, of, x));
-  kind(x) == llvm::LLVMDIEnumeratorMetadataKind => enumerator(d, of, x);
+  kind(x) == llvm::LLVMDIEnumeratorMetadataKind => enumerator(d, of, x, wide);
   kind(x) == llvm::LLVMDISubrangeMetadataKind => subrange(d, of, x);
   type?(x) => type(d, x);
   else => panic("part of a type in the debugging metadata: {}", md::printed(d.context, x));
 }; }
 entry member(d: ref[Debug], of: u32, m: ref[LLVMOpaqueMetadata]) under of : member {
   name = text(text(d, m, NAME));
-  decl-file = some(file(d, llvm::LLVMDIScopeGetFile(m)));
+  decl-file = some(file(d, llvm::LLVMDIScopeGetFile(m))) when llvm::LLVMDITypeGetLine(m) != typed[u32](0);
   decl-line = some(as[i64](llvm::LLVMDITypeGetLine(m)));
   artificial = flag() when flagged?(m, llvm::LLVMDIFlagArtificial);
+  accessibility = some(access(m));
+  alignment = some(as[i64](llvm::LLVMDITypeGetAlignInBits(m)) / 8);
   data-member-location = number(whole-bytes(d, m));
   type = refers(type(d, operand(d, m, BASE)));
 }
@@ -240,19 +273,30 @@ fn whole-bytes(d: ref[Debug], m: ref[LLVMOpaqueMetadata]) -> i64 {
   bind { bits = as[i64](llvm::LLVMDITypeGetOffsetInBits(m)); } { when(bits % 8 != 0) { panic("field of bits in the debugging metadata: {}", md::printed(d.context, m)); }; bits / 8; };
 }
 entry variant(d: ref[Debug], of: u32, m: ref[LLVMOpaqueMetadata]) under of : variant {
-  then bind { c = md::operand-value(d.context, m, VARIANT-VALUE); } { when(constant?(c)) { constant!(d, self, dw::AT-discr-value, c, false); }; };
+  then bind { c = md::operand-value(d.context, m, VARIANT-VALUE); } { when(constant?(c)) { constant!(d, self, dw::AT-discr-value, c, false, wide?(c)); }; };
   then member(d, self, m);
 }
-entry enumerator(d: ref[Debug], of: u32, x: ref[LLVMOpaqueMetadata]) under of : enumerator {
+entry enumerator(d: ref[Debug], of: u32, x: ref[LLVMOpaqueMetadata], wide: bool) under of : enumerator {
   name = text(text(d, x, 0));
   then bind { all = md::printed(d.context, x); } {
-    constant!(d, self, dw::AT-const-value, md::decimal(d.context, md::said(all, "value")), md::said(all, "isUnsigned") != "true");
+    constant!(d, self, dw::AT-const-value, md::decimal(d.context, md::said(all, "value")), md::said(all, "isUnsigned") != "true", wide);
     md::forget(all);
   };
 }
+# Elements are counted from 0 unless it is said, in Rust, and by a type of no name of
+# the program's: LLVM gives it this one.
+entry index(d: ref[Debug]) under dw::UNIT : base-type {
+  then set d.index = self;
+  name = text("__ARRAY_SIZE_TYPE__");
+  byte-size = number(8);
+  encoding = number(ATE-unsigned);
+}
+const ATE-unsigned = 0x07;
+fn index-type(d: ref[Debug]) -> u32 = if(d.index == dw::NONE, index(d), d.index);
 entry subrange(d: ref[Debug], of: u32, x: ref[LLVMOpaqueMetadata]) under of : subrange-type {
+  type = refers(index-type(d));
   count = number(number-of(d, x, 0)) when number-of(d, x, 0) >= 0;
-  lower-bound = integer(number-of(d, x, 1)) when constant?(md::operand-value(d.context, x, 1));
+  lower-bound = integer(number-of(d, x, 1)) when constant?(md::operand-value(d.context, x, 1)) and number-of(d, x, 1) != 0;
 }
 fn parameter-type!(d: ref[Debug], e: u32, t: ref[LLVMOpaqueMetadata], k: i64) -> void { choose {
   k == 0 => dw::refers!(address(d, tree), e, dw::AT-type, type(d, t));
@@ -265,7 +309,7 @@ entry template(d: ref[Debug], of: u32, x: ref[LLVMOpaqueMetadata]) under of : (t
   name = text(text(d, x, 0));
   type = refers(type(d, operand(d, x, 1)));
   then when(kind(x) == llvm::LLVMDITemplateValueParameterMetadataKind) {
-    bind { c = md::operand-value(d.context, x, 2); } { when(constant?(c)) { constant!(d, self, dw::AT-const-value, c, false); }; };
+    bind { c = md::operand-value(d.context, x, 2); } { when(constant?(c)) { constant!(d, self, dw::AT-const-value, c, false, wide?(c)); }; };
   };
 }
 
@@ -280,6 +324,7 @@ fn full-key(u: ref[LLVMOpaqueMetadata]) -> u64 = md::address-of(u) | typed[u64](
 fn flags!(d: ref[Debug], e: u32, f: ref[LLVMOpaqueMetadata]) -> void {
   unless(md::has?(f, d.fields.local)) { dw::flag!(address(d, tree), e, dw::AT-external); };
   when(md::has?(f, d.fields.artificial)) { dw::flag!(address(d, tree), e, dw::AT-artificial); };
+  when(md::has?(f, d.fields.never-returns)) { dw::flag!(address(d, tree), e, dw::AT-noreturn); };
 }
 
 # `shared` is what is said once of one that is put in place of calls to it.
@@ -292,8 +337,13 @@ entry subprogram(d: ref[Debug], of: u32, f: ref[LLVMOpaqueMetadata], full: bool,
   decl-file = some(file(d, llvm::LLVMDIScopeGetFile(f))) when full;
   decl-line = some(as[i64](llvm::LLVMDISubprogramGetLine(f))) when full;
   then when(full) { flags!(d, self, f); };
+  # A debugger goes no further up than the program's own.
+  main-subprogram = flag() when text(d, f, NAME) == "main" and main?(d, f);
   type = refers(result(d, operand(d, f, FUNCTION-TYPE))) when full;
   each k in range(0, if(full and md::count(d.context, f) > FUNCTION-TEMPLATES, parts(d, f, FUNCTION-TEMPLATES), 0)) : template(d, self, part(d, f, FUNCTION-TEMPLATES, k));
+}
+fn main?(d: ref[Debug], f: ref[LLVMOpaqueMetadata]) -> bool {
+  bind { all = md::printed(d.context, f); } { bind { r = md::names?(md::said(all, "spFlags"), "DISPFlagMainSubprogram"); } { md::forget(all); r; }; };
 }
 # What a function of type `t` gives back, if that is known and anything.
 fn result(d: ref[Debug], t: ref[LLVMOpaqueMetadata]) -> u32 { if(md::none?(t), dw::NONE, bind { all = operand(d, t, RESULTS); } {
@@ -366,7 +416,8 @@ fn block-of(d: ref[Debug], scope: u32, above: u32) -> i64 {
   bind { was = here-get(d, block-key(scope, above)); } {
     if(was != dw::NONE, as[i64](was), bind { n = d.scopes[as[i64](scope)]; } { choose {
       kind(n) == llvm::LLVMDILexicalBlockMetadataKind => bind { up = block-of(d, scope-number(d, operand(d, n, SCOPE)), above); } {
-        new-block!(d, block-key(scope, above), lexical-block(d, d.blocks[up].entry), up);
+        # Where nothing is said of variables a block is nothing.
+        if(d.in-full, new-block!(d, block-key(scope, above), lexical-block(d, d.blocks[up].entry), up), do { here-set!(d, block-key(scope, above), as[u32](up)); up; });
       };
       kind(n) == llvm::LLVMDISubprogramMetadataKind and above != dw::NONE => bind { call = d.places[as[i64](above)]; } {
         bind { up = block-of(d, call.scope, call.above); } { new-block!(d, block-key(scope, above), inlined(d, d.blocks[up].entry, n, call), up); };
@@ -395,24 +446,24 @@ fn place-blocks!(d: ref[Debug], symbol: u32) -> void {
   for b in d.blocks {
     when(b.above >= 0) {
       if(b.first == b.last, do { when(b.first >= 0) { covers!(d, b.entry, symbol, d.spans[b.first].from, d.spans[b.first].to); }; }, do {
-        dw::place!(address(d, tree), b.entry, dw::AT-ranges, dw::size(address(d, ranges)));
-        when(d.apart) { dw::count-from!(address(d, ranges), d.first, d.base); };
+        dw::place!(address(d, tree), b.entry, dw::AT-ranges, dw::begin-list!(address(d, tree), ranges(d)));
+        dw::count-from!(address(d, tree), ranges(d), d.first, d.base, d.apart);
         bind { var k = b.first; } {
           while(k >= 0) {
-            dw::put8!(address(d, ranges), d.spans[k].from - d.base);
-            dw::put8!(address(d, ranges), d.spans[k].to - d.base);
+            dw::stretch!(address(d, tree), ranges(d), d.spans[k].from - d.base, d.spans[k].to - d.base);
             set k = d.spans[k].next;
           };
         };
-        dw::end-list!(address(d, ranges));
+        dw::end-list!(address(d, tree), ranges(d));
       });
     };
   };
 }
 fn covers!(d: ref[Debug], e: u32, symbol: u32, from: i64, to: i64) -> void {
-  dw::code!(address(d, tree), e, dw::AT-low-pc, symbol, from);
-  dw::word!(address(d, tree), e, dw::AT-high-pc, to - from);
+  dw::covers!(address(d, tree), e, symbol, from, to);
 }
+fn ranges(d: ref[Debug]) -> ref[dw::Lists] = address(address(d, tree), ranges);
+fn locations(d: ref[Debug]) -> ref[dw::Lists] = address(address(d, tree), locations);
 
 # ---------------------------------------------------------------- what variables are
 
@@ -715,7 +766,8 @@ fn place-saying!(d: ref[Debug], v: i64, x: Saying, m: Moves, size: i64) -> void 
   x.number? => from-saying!(d, v, x, 0, size, to::KNOWN, p::cast(i64, x.number), 0);
   x.word == held::NO-WORD => do { };
   x.tracked < 0 => bind { at = to::stack-offset(d.h, x.word); } {
-    when(at != 0) { from-saying!(d, v, x, 0, size, if(x.means.memory, to::IN-FRAME, to::FRAME-ADDRESS), at + x.means.plus, 0); };
+    # What has no bytes may be said to be anywhere, and a debugger shows it only if it is.
+    when(at != 0 or empty?(d, d.variables[v].node)) { from-saying!(d, v, x, 0, size, if(x.means.memory, to::IN-FRAME, to::FRAME-ADDRESS), at + x.means.plus, 0); };
   };
   else => bind { var k = d.moves-first[x.tracked]; } {
     while(k >= 0) {
@@ -732,6 +784,8 @@ fn place-saying!(d: ref[Debug], v: i64, x: Saying, m: Moves, size: i64) -> void 
     };
   };
 }; }
+fn empty?(d: ref[Debug], v: ref[LLVMOpaqueMetadata]) -> bool =
+  let t = operand(d, v, VARIABLE-TYPE) in not(md::none?(t)) and not(forward?(t)) and llvm::LLVMDITypeGetSizeInBits(t) == typed[u64](0);
 fn from-saying!(d: ref[Debug], v: i64, x: Saying, from: i64, to: i64, how: i64, where: i64, plus: i64) -> void {
   spot!(d, v, make Spot { from = from; to = to; how = how; where = where; plus = plus; bit = x.means.bit; bits = x.means.bits; told = x.told; next = 0 - 1; });
 }
@@ -771,22 +825,21 @@ fn place-row!(d: ref[Debug], row: ref[i64], pairs: ref[u64], size: i64) -> void 
 
 # ---------------------------------------------------------------- as expressions
 
-# AArch64's: the general registers are 0 to 31, and the vectors', which a target
-# numbers from 32 on, are DWARF's from 64 on.
-const FRAME-REGISTER = 29;
+# A target numbers the vectors' registers from 32 on.
+const VECTORS = 32;
 fn register!(out: ref[dw::Section], r: i64) -> void {
-  if(r < 32, dw::byte!(out, dw::OP-reg0 + r), do { dw::byte!(out, dw::OP-regx); dw::unsigned!(out, dw::bits(r + 32)); });
+  bind { n = machine::dwarf-register(r); } { if(n < 32, dw::byte!(out, dw::OP-reg0 + n), do { dw::byte!(out, dw::OP-regx); dw::unsigned!(out, dw::bits(n)); }); };
 }
 fn from-register!(out: ref[dw::Section], r: i64, plus: i64) -> void {
-  when(r >= 32) { panic("a variable is found by an address or a number in vector register {}", r); };
-  dw::byte!(out, dw::OP-breg0 + r); dw::signed!(out, plus);
+  when(r >= VECTORS) { panic("a variable is found by an address or a number in vector register {}", r); };
+  dw::byte!(out, dw::OP-breg0 + machine::dwarf-register(r)); dw::signed!(out, plus);
 }
 fn from-frame!(out: ref[dw::Section], at: i64) -> void { dw::byte!(out, dw::OP-fbreg); dw::signed!(out, at); }
 fn added!(out: ref[dw::Section], n: i64) -> void { when(n != 0) { dw::byte!(out, dw::OP-consts); dw::signed!(out, n); dw::byte!(out, dw::OP-plus); }; }
 # Whether there is an expression for it: a vector register has no bytes that one
 # could take out.
 fn findable?(d: ref[Debug], x: Spot) -> bool =
-  let of = d.told[x.told] in not(x.how == to::IN-REGISTER and x.where >= 32 and (x.plus != 0 or not(of.means.direct)));
+  let of = d.told[x.told] in not(x.how == to::IN-REGISTER and x.where >= VECTORS and (x.plus != 0 or not(of.means.direct)));
 fn find!(d: ref[Debug], x: Spot, out: ref[dw::Section]) -> void {
   bind { t = d.told[x.told]; } {
     bind { direct = t.means.direct; } {
@@ -863,7 +916,7 @@ fn whole!(d: ref[Debug], pieces: mut[list[i64]], at: i64, out: ref[dw::Section])
   };
 }
 fn locate!(d: ref[Debug], e: u32, v: Variable, at: i64, size: i64) -> void {
-  bind { var pieces = list[i64]; var points = list[i64]; var how = dw::section(); out = address(d, locations); start = dw::size(address(d, locations)); var k = v.first; } {
+  bind { var pieces = list[i64]; var points = list[i64]; var how = dw::section(); t = address(d, tree); out = locations(d); which = dw::begin-list!(address(d, tree), locations(d)); var told = false; var k = v.first; } {
     while(k >= 0) {
       bind { x = d.spots[k]; var j = len(pieces); } {
         while(j > 0 and d.spots[pieces[max(j - 1, 0)]].bit > x.bit) { set j = j - 1; };
@@ -876,15 +929,12 @@ fn locate!(d: ref[Debug], e: u32, v: Variable, at: i64, size: i64) -> void {
       dw::empty!(borrow(how));
       when(whole!(d, borrow(pieces), points[k], borrow(how))) {
         if(len(points) == 2 and points[0] == 0 and points[1] == size, dw::expression!(address(d, tree), e, dw::AT-location, borrow(how), dw::NONE), do {
-          when(d.apart and dw::size(out) == start) { dw::count-from!(out, d.first, d.base); };
-          dw::put8!(out, at - d.base + points[k]);
-          dw::put8!(out, at - d.base + points[k + 1]);
-          dw::put2!(out, dw::size(borrow(how)));
-          dw::copied!(out, borrow(how), 0, dw::size(borrow(how)));
+          when(not(told)) { dw::count-from!(t, out, d.first, d.base, d.apart); set told = true; };
+          dw::found!(t, out, at - d.base + points[k], at - d.base + points[k + 1], borrow(how));
         });
       };
     };
-    when(dw::size(out) != start) { dw::end-list!(out); dw::place!(address(d, tree), e, dw::AT-location, start); };
+    if(told, do { dw::end-list!(t, out); dw::place!(t, e, dw::AT-location, which); }, dw::forget-list!(out));
     free!(borrow(pieces)); free!(borrow(points)); dw::free-section!(borrow(how));
   };
 }
@@ -893,6 +943,7 @@ entry local(d: ref[Debug], of: u32, v: ref[LLVMOpaqueMetadata], argument: bool, 
   decl-file = some(file(d, llvm::LLVMDIVariableGetFile(v)));
   decl-line = some(as[i64](llvm::LLVMDIVariableGetLine(v)));
   artificial = flag() when artificial;
+  alignment = some(md::field(v, d.fields.align) / 8);
   type = refers(type(d, operand(d, v, VARIABLE-TYPE)));
 }
 fn locals!(d: ref[Debug], at: i64, size: i64) -> void {
@@ -902,6 +953,20 @@ fn locals!(d: ref[Debug], at: i64, size: i64) -> void {
       unless(b == dw::NONE) {
         bind { e = local(d, d.blocks[as[i64](b)].entry, v.node, md::has?(v.node, d.fields.argument), md::has?(v.node, d.fields.variable-artificial)); } {
           locate!(d, e, v, at, size);
+        };
+      };
+    };
+  };
+}
+
+# The program's other variables in blocks that have code: a debugger is to know of them,
+# and that they are nowhere.
+fn nowhere!(d: ref[Debug], f: ref[LLVMOpaqueMetadata]) -> void {
+  for k in range(0, parts(d, f, KEPT)) {
+    bind { v = part(d, f, KEPT, k); } {
+      when(kind(v) == llvm::LLVMDILocalVariableMetadataKind and here-get(d, OF-VARIABLE | variable-key(d, v, dw::NONE)) == dw::NONE) {
+        bind { b = here-get(d, block-key(scope-number(d, operand(d, v, 0)), dw::NONE)); } {
+          unless(b == dw::NONE) { local(d, d.blocks[as[i64](b)].entry, v, md::has?(v, d.fields.argument), md::has?(v, d.fields.variable-artificial)); };
         };
       };
     };
@@ -923,17 +988,21 @@ fn describe!(d: ref[Debug], code: ref[llvm::LLVMOpaqueValue], f: ref[LLVMOpaqueM
     unless(md::none?(f)) {
       unless(with-locals and not(optimized)) { forget-function!(d); };
       clear!(borrow(d.blocks)); clear!(borrow(d.spans));
+      set d.in-full = full?(d, f);
       bind { e = described(d, f, false); } {
         covers!(d, e, symbol, at, at + size);
         bind { var frame = dw::section(); } {
-          dw::byte!(borrow(frame), dw::OP-reg0 + FRAME-REGISTER);
+          register!(borrow(frame), machine::FRAME-REGISTER);
           dw::expression!(address(d, tree), e, dw::AT-frame-base, borrow(frame), dw::NONE);
           dw::free-section!(borrow(frame));
         };
         new-block!(d, block-key(scope-number(d, f), dw::NONE), e, 0 - 1);
         lines!(d, f, symbol, at, size);
         place-blocks!(d, symbol);
-        when(with-locals) { if(optimized, place-located!(d, code, symbol, size), place-sayings!(d, symbol, size)); locals!(d, at, size); };
+        # Where there are only lines, a symbol tells as much of a function in which
+        # no other was put, and who reads ELF files looks there.
+        when(to::elf?(d.h) and not(d.in-full) and dw::bare?(address(d, tree), e)) { dw::leave-out!(address(d, tree), e); };
+        when(with-locals) { if(optimized, place-located!(d, code, symbol, size), place-sayings!(d, symbol, size)); locals!(d, at, size); nowhere!(d, f); };
       };
     };
   };
@@ -969,15 +1038,21 @@ fn begins!(d: ref[Debug], f: ref[LLVMOpaqueMetadata]) -> void {
 
 const RUST = 0x1C;
 const UNIT-PRODUCER = 1;
+const UNIT-APART = 3;       # the path of the file with the other part
 const UNIT-TYPES = 4;
 const UNIT-KEPT = 5;
 entry compile-unit(d: ref[Debug], u: ref[LLVMOpaqueMetadata], f: ref[LLVMOpaqueMetadata]) under dw::NONE : compile-unit {
   producer = text(text(d, u, UNIT-PRODUCER));
   language = half(RUST);
   name = text(text(d, f, 0));
-  comp-dir = text(text(d, f, 1));
   then file(d, f);
-  stmt-list = place(0);
+  comp-dir = text(text(d, f, 1)) when not(dw::apart?(address(d, tree)));
+  stmt-list = place(0) when not(dw::apart?(address(d, tree)));
+  addr-base = place(dw::ADDRESS-HEADER) when dw::numbered?(address(d, tree)) and not(dw::apart?(address(d, tree)));
+  then when(dw::apart?(address(d, tree)) and d.tree.version < 5) {
+    dw::text!(address(d, tree), self, dw::AT-GNU-dwo-name, text(d, u, UNIT-APART));
+    dw::says!(address(d, tree), self, dw::said(dw::AT-GNU-dwo-id, dw::FORM-data8, 0));
+  };
 }
 # Begun before any function, if the module has a unit; and whether it has variables
 # in it, and not only lines. Where modules were joined there are several of LLVM's
@@ -990,6 +1065,9 @@ fn begin!(d: ref[Debug], s: ref[held::State], apart: bool) -> void {
     when(says-all?(d, md::unit(s.module, k))) { set d.whole = true; known-set!(d, full-key(md::unit(s.module, k)), typed[u32](0)); };
   };
   to::enable-debug(s.h);
+  bind { version = md::flag-number(s.context, s.module, "Dwarf Version"); } { set d.tree.version = if(version < 0, 4, version); };
+  when(d.tree.version < 2 or d.tree.version > 5) { panic("no DWARF of version {}", d.tree.version); };
+  when(s.in-two) { set d.tree.part = dw::APART; set d.stub.part = dw::STUB; set d.stub.version = d.tree.version; };
   compile-unit(d, d.unit, llvm::LLVMDIScopeGetFile(d.unit));
   for k in range(0, md::units(s.module)) { types-of!(d, md::unit(s.module, k)); };
 }
@@ -1004,12 +1082,15 @@ fn says-all?(d: ref[Debug], u: ref[LLVMOpaqueMetadata]) -> bool {
 entry global(d: ref[Debug], of: u32, v: ref[LLVMOpaqueMetadata], how: ref[dw::Section], symbol: u32) under of : variable {
   name = text(text(d, v, VARIABLE-NAME));
   linkage-name = text(text(d, v, GLOBAL-LINKAGE-NAME));
-  decl-file = some(file(d, llvm::LLVMDIVariableGetFile(v)));
+  decl-file = some(file(d, llvm::LLVMDIVariableGetFile(v))) when llvm::LLVMDIVariableGetLine(v) != typed[u32](0);
   decl-line = some(as[i64](llvm::LLVMDIVariableGetLine(v)));
   external = flag() when not(md::has?(v, d.fields.global-local));
+  alignment = some(md::field(v, d.fields.align) / 8);
   type = refers(type(d, operand(d, v, VARIABLE-TYPE)));
-  location = expression(how, symbol);
+  location = expression(how, symbol) when dw::size(how) > 0;
 }
+# Where each thread has its own. Not every linker for AArch64 Linux can say that where a
+# debugger reads it, and LLVM leaves it out there too.
 fn globals!(d: ref[Debug], s: ref[held::State]) -> void {
   bind { var g = llvm::LLVMGetFirstGlobal(s.module); } {
     while(not(llvm::nothing?(g))) {
@@ -1017,9 +1098,11 @@ fn globals!(d: ref[Debug], s: ref[held::State]) -> void {
         bind { var k = 0; var x = md::attached(g, 0); own = llvm::LLVMIsThreadLocal(g) != typed[i32](0); } {
           while(not(md::none?(x))) {
             bind { var how = dw::section(); v = operand(d, x, 0); } {
-              dw::byte!(borrow(how), if(own, dw::OP-const8u, dw::OP-addr));
-              dw::put8!(borrow(how), 0);
-              when(own) { dw::byte!(borrow(how), dw::OP-form-tls-address); };
+              unless(own and to::elf?(s.h) and not(target::x64?())) {
+                dw::byte!(borrow(how), if(own, dw::OP-const8u, dw::OP-addr));
+                dw::put8!(borrow(how), 0);
+                when(own) { dw::byte!(borrow(how), if(to::elf?(s.h), dw::OP-push-tls-address, dw::OP-form-tls-address)); };
+              };
               global(d, space(d, operand(d, v, 0)), v, borrow(how), held::symbols-get(s, llvm::address-of(g)));
               dw::free-section!(borrow(how));
             };
@@ -1033,34 +1116,87 @@ fn globals!(d: ref[Debug], s: ref[held::State]) -> void {
   };
 }
 
-# When all is compiled: the sections.
+# When all is compiled: the sections. Where the unit's code is, the object says, and
+# if that is version 4 of one in two parts, so are all such lists.
 fn finish!(d: ref[Debug], s: ref[held::State]) -> void {
-  choose {
-    len(d.code) > 0 => do {
-      dw::place!(address(d, tree), dw::UNIT, dw::AT-ranges, dw::size(address(d, ranges)));
-      for c in d.code { dw::count-from!(address(d, ranges), c.symbol, c.at); dw::put8!(address(d, ranges), 0); dw::put8!(address(d, ranges), c.size); };
-      dw::end-list!(address(d, ranges));
+  bind { t = address(d, tree); in-two = dw::apart?(address(d, tree)); } {
+    bind { object = if(in-two, address(d, stub), t); } {
+      when(in-two) { dw::child!(object, dw::NONE, if(t.version >= 5, dw::TAG-skeleton-unit, dw::TAG-compile-unit)); };
+      bind { home = if(t.version >= 5, object, t); } { covered!(d, object, home, address(home, ranges)); };
+      globals!(d, s);
+      dw::finish!(t);
+      when(in-two) {
+        when(t.version < 5) { for at in t.ranges.starts { push!(borrow(d.stub.ranges.starts), at); }; dw::joined!(address(address(address(d, stub), ranges), all), address(ranges(d), all)); };
+        dw::stub!(t, object, text(d, llvm::LLVMDIScopeGetFile(d.unit), 1), text(d, d.unit, UNIT-APART));
+        apart!(d, t);
+      };
+      bind { var all = dw::section(); f = llvm::LLVMDIScopeGetFile(d.unit); } {
+        part!(d, "info", address(object, info));
+        part!(d, "abbrev", address(object, abbreviations));
+        part!(d, "str", address(address(object, strings), all));
+        dw::write-lines!(address(d, lines), t.version, text(d, f, 0), text(d, f, 1), borrow(all)); made!(d, "line", borrow(all));
+        dw::write-lists!(object, address(object, ranges), borrow(all)); made!(d, list-name(t, "ranges", "rnglists"), borrow(all));
+        dw::write-lists!(object, address(object, locations), borrow(all)); made!(d, list-name(t, "loc", "loclists"), borrow(all));
+        when(dw::numbered?(t)) { dw::write-addresses!(t, borrow(all)); }; made!(d, "addr", borrow(all));
+        when(to::elf?(d.h)) { stretches!(d, borrow(all)); }; made!(d, "aranges", borrow(all));
+        dw::free-section!(borrow(all));
+      };
+      addresses!(d);
     };
-    d.first != dw::NONE => covers!(d, dw::UNIT, d.first, d.base, d.end);
-    else => do { };
-  };
-  globals!(d, s);
-  dw::finish!(address(d, tree));
-  bind { var table = dw::section(); t = address(d, tree); } {
-    dw::write-lines!(address(d, lines), borrow(table));
-    section!(d, "__debug_info", address(t, info));
-    section!(d, "__debug_abbrev", address(t, abbreviations));
-    section!(d, "__debug_str", address(address(t, strings), all));
-    section!(d, "__debug_line", borrow(table));
-    section!(d, "__debug_ranges", address(d, ranges));
-    section!(d, "__debug_loc", address(d, locations));
-    dw::free-section!(borrow(table));
   };
 }
-fn section!(d: ref[Debug], name: String, x: ref[dw::Section]) -> void {
-  when(dw::size(x) > 0) {
-    bind { into = to::debug-section(d.h, name, x.bytes.data, dw::size(x)); } {
-      for r in x.relocs { if(r.code, to::debug-reloc(d.h, into, r.at, r.symbol), to::reloc(d.h, into, r.at, r.symbol, 0)); };
+fn list-name(t: ref[dw::Tree], before: String, since: String) -> String = if(t.version >= 5, since, before);
+# Where there is code of the unit.
+fn covered!(d: ref[Debug], object: ref[dw::Tree], home: ref[dw::Tree], l: ref[dw::Lists]) -> void { choose {
+  len(d.code) > 0 => do {
+    dw::place!(object, dw::UNIT, dw::AT-ranges, dw::begin-list!(home, l));
+    for c in d.code { dw::count-from!(home, l, c.symbol, c.at, true); dw::stretch!(home, l, 0, c.size); };
+    dw::end-list!(home, l);
+  };
+  d.first != dw::NONE => dw::covers!(object, dw::UNIT, d.first, d.base, d.end);
+  else => do { };
+}; }
+# The same for a debugger that looks for the unit of an address.
+fn stretches!(d: ref[Debug], out: ref[dw::Section]) -> void {
+  when(d.first != dw::NONE) {
+    dw::put4!(out, 0); dw::put2!(out, 2); dw::place-in!(out, dw::INFO, 0); dw::byte!(out, 8); dw::byte!(out, 0); dw::put4!(out, 0);
+    for c in d.code { dw::code-address!(out, c.symbol, c.at); dw::put8!(out, c.size); };
+    when(len(d.code) == 0) { dw::code-address!(out, d.first, d.base); dw::put8!(out, d.end - d.base); };
+    dw::put8!(out, 0); dw::put8!(out, 0);
+    dw::patch4!(out, 0, dw::size(out) - 4);
+  };
+}
+# In the order of their numbers (dwarf.pass); one with nothing in it is not there.
+fn part!(d: ref[Debug], name: String, x: ref[dw::Section]) -> void {
+  push!(borrow(d.parts), if(dw::size(x) > 0, to::debug-section(d.h, name, x.bytes.data, dw::size(x)), 0 - 1));
+  push!(borrow(d.starts), if(dw::size(x) > 0 and to::elf?(d.h), to::mark(d.h, d.parts[len(d.parts) - 1], 0), dw::NONE));
+  for r in x.relocs { push!(borrow(d.fixes), make Fixed { part = len(d.parts) - 1; at = r.at; symbol = r.symbol; code = r.code; into = r.into; }); };
+}
+fn made!(d: ref[Debug], name: String, x: ref[dw::Section]) -> void { part!(d, name, x); dw::empty!(x); }
+# The other file's, where nothing is for the linker.
+fn apart!(d: ref[Debug], t: ref[dw::Tree]) -> void {
+  bind { var all = dw::section(); } {
+    other!(d, "info", address(t, info));
+    other!(d, "abbrev", address(t, abbreviations));
+    other!(d, "str", address(address(t, strings), all));
+    dw::write-text-places!(t, borrow(all)); other!(d, "str_offsets", borrow(all)); dw::empty!(borrow(all));
+    dw::write-lists!(t, locations(d), borrow(all)); other!(d, list-name(t, "loc", "loclists"), borrow(all)); dw::empty!(borrow(all));
+    when(t.version >= 5) { dw::write-lists!(t, ranges(d), borrow(all)); other!(d, "rnglists", borrow(all)); };
+    dw::free-section!(borrow(all));
+  };
+}
+fn other!(d: ref[Debug], name: String, x: ref[dw::Section]) -> void {
+  when(len(x.relocs) > 0) { panic("an address in what no linker reads, of debugging information"); };
+  when(dw::size(x) > 0) { to::apart-section(d.h, name, x.bytes.data, dw::size(x)); };
+}
+fn addresses!(d: ref[Debug]) -> void {
+  for r in d.fixes {
+    choose {
+      # What is in a Mach-O file's sections stays there, and is joined to nothing.
+      r.into >= 0 => when(to::elf?(d.h)) { to::place-reloc(d.h, d.parts[r.part], r.at, d.starts[r.into]); };
+      r.code => to::debug-reloc(d.h, d.parts[r.part], r.at, r.symbol);
+      to::elf?(d.h) and to::each-threads?(d.h, r.symbol) => to::thread-reloc(d.h, d.parts[r.part], r.at, r.symbol);
+      else => to::reloc(d.h, d.parts[r.part], r.at, r.symbol, 0);
     };
   };
 }

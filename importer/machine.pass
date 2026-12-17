@@ -1,56 +1,120 @@
 # Instructions that stand where the program has them, with their operands in the
-# registers they ask for.
+# registers they ask for. Their bytes are said as the machine's manual does.
 
 library
 
+use "native-backend.target" as target;
 use "native.cir-ops" as cop;
+use "rustc.assembler" as text;
 use "rustc.bridge" as to;
 use "rustc.calls" as calls;
+use "rustc.features" as features;
 use "rustc.held" as held;
+use "rustc.registers" as registers;
 
-# One that has no operands, and may do anything to memory.
-fn instruction(s: ref[held::State], code: i64) -> void { bind { var none = list[u32]; made = placed(s, borrow(none), 0, code, 0 - 1, 0 - 1); } { free!(borrow(none)); }; }
+# One that has no operands, and may do anything to memory: a word of code.
+fn instruction(s: ref[held::State], code: i64) -> void { bind { var none = list[u32]; var bytes = list[u8]; } {
+  word!(code, borrow(bytes));
+  placed(s, borrow(none), borrow(bytes), "", cop::T-VOID, "");
+  free!(borrow(none)); free!(borrow(bytes));
+}; }
+fn word!(x: i64, out: mut[list[u8]]) -> void { for k in range(0, 4) { push!(borrow(out), as[u8]((x >> (8 * k)) & 255)); }; }
 
-# Up to three instructions, -1 for none, with `given` in x0 and on, and `results`
-# words from there.
-fn placed(s: ref[held::State], given: mut[list[u32]], results: i64, a: i64, b: i64, c: i64) -> u32 {
-  bind { var at = list[u32]; var types = list[u8]; var from = list[u32]; var code = list[u8]; } {
-    for k in range(0, len(given)) { push!(borrow(at), as[u32](k)); };
-    for k in range(0, results) { push!(borrow(types), as[u8](cop::T-I64)); push!(borrow(from), as[u32](k)); };
-    code!(a, borrow(code)); code!(b, borrow(code)); code!(c, borrow(code));
-    bind { made = to::assembly(s.h, len(given), calls::first-of(borrow(given)), calls::first-of(borrow(at)), results,
-                               if(results == 0, zero[ref[u8]], element(borrow(types), 0)), calls::first-of(borrow(from)), typed[u64](0),
+# `text` is bytes by two digits each, with `n` for the number given; the operands'
+# words are in the registers `in` names one after another, and the result's in those
+# of `out`, where others may follow that it writes as well.
+fn machine-code(s: ref[held::State], n: ref[held::Node], code: String, in: String, out: String) -> held::Held { code-with(s, n, code, 0, in, out); }
+fn code-with(s: ref[held::State], n: ref[held::Node], code: String, number: i64, in: String, out: String) -> held::Held {
+  bind { var given = list[u32]; var bytes = list[u8]; wanted = names-in(in); count = held::words(s, n.type); var k = 0; } {
+    while(len(given) < wanted) {
+      bind { x = held::operand(s, n, k); } { for j in range(0, held::words(s, x.type)) { push!(borrow(given), held::word-at(s, x, j)); }; };
+      set k = k + 1;
+    };
+    bytes!(code, number, borrow(bytes));
+    bind { made = placed(s, borrow(given), borrow(bytes), in, if(count == 0, cop::T-VOID, held::word-type(s, n.type, 0)), out); var all = list[u32]; } {
+      for j in range(1, count) { push!(borrow(all), to::result-also(s.h, made, held::word-type(s, n.type, j), registers::named(text::word-of(out, j)))); };
+      bind { x = if(count == 0, held::none(), if(count == 1, held::one(s, n.type, made), gathered(s, n.type, made, borrow(all)))); } {
+        free!(borrow(given)); free!(borrow(bytes)); free!(borrow(all)); x;
+      };
+    };
+  };
+}
+fn gathered(s: ref[held::State], t: u32, first: u32, more: mut[list[u32]]) -> held::Held {
+  bind { var all = list[u32]; } {
+    push!(borrow(all), first);
+    for x in more { push!(borrow(all), x); };
+    bind { x = held::gather(s, t, span-of(all)); } { free!(borrow(all)); x; };
+  };
+}
+fn names-in(names: String) -> i64 = text::words-in(names);
+fn bytes!(code: String, number: i64, out: mut[list[u8]]) -> void {
+  for k in range(0, text::words-in(code)) { bind { x = text::word-of(code, k); } { push!(borrow(out), as[u8](if(x == "n", number, text::hexadecimal(x)) & 255)); }; };
+}
+
+# That code, where what comes first in `out` is a word of CIR type `first`, if it
+# gives any.
+fn placed(s: ref[held::State], given: mut[list[u32]], code: mut[list[u8]], in: String, first: i64, out: String) -> u32 {
+  bind { var at = list[u32]; var types = list[u8]; var from = list[u32]; var writes = typed[u64](0); } {
+    for k in range(0, len(given)) { push!(borrow(at), as[u32](registers::named(text::word-of(in, k)))); };
+    for k in range(0, names-in(out)) { set writes = writes | (typed[u64](1) << as[u64](registers::named(text::word-of(out, k)))); };
+    when(first != cop::T-VOID) { push!(borrow(types), as[u8](first)); push!(borrow(from), as[u32](registers::named(text::word-of(out, 0)))); };
+    bind { made = to::assembly(s.h, len(given), calls::first-of(borrow(given)), calls::first-of(borrow(at)), len(types),
+                               if(len(types) == 0, zero[ref[u8]], element(borrow(types), 0)), calls::first-of(borrow(from)), writes,
                                element(borrow(code), 0), len(code)); } {
-      free!(borrow(at)); free!(borrow(types)); free!(borrow(from)); free!(borrow(code));
+      free!(borrow(at)); free!(borrow(types)); free!(borrow(from));
       made;
     };
   };
 }
-fn code!(x: i64, out: mut[list[u8]]) -> void { when(x >= 0) { for k in range(0, 4) { push!(borrow(out), as[u8]((x >> (8 * k)) & 255)); }; }; }
 
-# Sixteen bytes at once: read by a load of two words, which is one read where its
-# address is a multiple of sixteen; written the same way; and exchanged if they are
-# what they were. A barrier before or after keeps the order that is asked.
-const DMB-ISH = 0xD5033BBF;
-fn pair-loaded(s: ref[held::State], p: u32, lacks: i64) -> u32 {
-  bind { var given = list[u32]; } {
+# Sixteen bytes at once. AArch64 reads them by a load of two words, which is one
+# read where its address is a multiple of sixteen; writes them the same way; and
+# exchanges them if they are what they were. A barrier before or after keeps the
+# order that is asked. The first of those machines do all of it by an exclusive load,
+# which is one read if the exclusive store after it goes through, of whatever is to be
+# there then. x86-64 does all of it by the last, whose new low half has to be
+# in rbx, which the frame may be found by: so it is there for that alone.
+const BARRIER = "BF 3B 03 D5 ";
+# ldaxp x0, x1, [x4] ; stlxp w5, x0, x1, [x4] ; cbnz w5, again
+const READ-TRIED = "80 84 7F C8 80 84 25 C8 C5 FF FF 35";
+# ldaxp x3, x4, [x0] ; stlxp w5, x1, x2, [x0] ; cbnz w5, again
+const WRITTEN-TRIED = "03 90 7F C8 01 88 25 C8 C5 FF FF 35";
+# ldaxp x5, x6, [x4] ; eor x7, x5, x0 ; eor x8, x6, x1 ; orr x7, x7, x8 ; cmp x7, 0 ; csel x7, x2, x5, eq
+# csel x8, x3, x6, eq ; stlxp w9, x7, x8, [x4] ; cbnz w9, again ; mov x0, x5 ; mov x1, x6
+const EXCHANGED-TRIED = "85 98 7F C8 A7 00 00 CA C8 00 01 CA E7 00 08 AA FF 00 00 F1 47 00 85 9A 68 00 86 9A 87 A0 29 C8 09 FF FF 35 E0 03 05 AA E1 03 06 AA";
+fn pair-loaded(s: ref[held::State], p: u32, lacks: i64) -> u32 { choose {
+  target::x64?() => pair(s, p, held::NO-WORD, held::NO-WORD, "48 87 F3 F0 48 0F C7 0F 48 89 F3", "di ax dx si cx", "ax dx si");
+  features::not-said?(s, "lse2") => pair(s, p, held::NO-WORD, held::NO-WORD, READ-TRIED, "x4", "x0 x1 x5");
+  else => pair(s, p, held::NO-WORD, held::NO-WORD, barred("00 04 40 A9 ", (lacks & 4) == 0, (lacks & 1) == 0), "x0", "x0 x1");
+}; }
+fn pair-stored(s: ref[held::State], p: u32, x: u32, lacks: i64) -> void { choose {
+  target::x64?() => pair(s, p, x, held::NO-WORD, "48 8B 07 48 8B 57 08 48 87 F3 F0 48 0F C7 0F 75 F9 48 89 F3", "di si cx", "ax dx si");
+  features::not-said?(s, "lse2") => pair(s, p, x, held::NO-WORD, WRITTEN-TRIED, "x0 x1 x2", "x3 x4 x5");
+  else => pair(s, p, x, held::NO-WORD, barred("01 08 00 A9 ", (lacks & 2) == 0, (lacks & 4) == 0), "x0 x1 x2", "");
+}; }
+fn pair-exchanged(s: ref[held::State], p: u32, was: u32, next: u32) -> u32 { choose {
+  target::x64?() => pair(s, p, was, next, "48 87 F3 F0 48 0F C7 0F 48 89 F3", "di ax dx si cx", "ax dx si");
+  features::not-said?(s, "lse") => pair(s, p, was, next, EXCHANGED-TRIED, "x4 x0 x1 x2 x3", "x0 x1 x5 x6 x7 x8 x9");
+  else => pair(s, p, was, next, "82 FC 60 48", "x4 x0 x1 x2 x3", "x0 x1");
+}; }
+fn barred(code: String, before: bool, after: bool) -> String = choose {
+  before and after => text::joined(BARRIER, code, BARRIER);
+  before => text::joined(BARRIER, code, "");
+  after => text::joined(code, BARRIER, "");
+  else => code;
+};
+# The place and then the halves of both, zeros for one that is not given but that
+# has registers; what comes is two words, if the first two that are written are read.
+fn pair(s: ref[held::State], p: u32, x: u32, y: u32, code: String, in: String, out: String) -> u32 {
+  bind { var given = list[u32]; var bytes = list[u8]; some = names-in(out) > 0 and (x == held::NO-WORD or y != held::NO-WORD); } {
     push!(borrow(given), p);
-    bind { made = placed(s, borrow(given), 2, if((lacks & 4) == 0, DMB-ISH, 0 - 1), 0xA9400400, if((lacks & 1) == 0, DMB-ISH, 0 - 1)); } { free!(borrow(given)); paired(s, made); };
-  };
-}
-fn pair-stored(s: ref[held::State], p: u32, x: u32, lacks: i64) -> void {
-  bind { var given = list[u32]; } {
-    push!(borrow(given), p); push!(borrow(given), half(s, x, cop::OP-LO)); push!(borrow(given), half(s, x, cop::OP-HI));
-    bind { made = placed(s, borrow(given), 0, if((lacks & 2) == 0, DMB-ISH, 0 - 1), 0xA9000801, if((lacks & 4) == 0, DMB-ISH, 0 - 1)); } { free!(borrow(given)); };
-  };
-}
-fn pair-exchanged(s: ref[held::State], p: u32, was: u32, next: u32) -> u32 {
-  bind { var given = list[u32]; } {
-    push!(borrow(given), half(s, was, cop::OP-LO)); push!(borrow(given), half(s, was, cop::OP-HI));
-    push!(borrow(given), half(s, next, cop::OP-LO)); push!(borrow(given), half(s, next, cop::OP-HI)); push!(borrow(given), p);
-    bind { made = placed(s, borrow(given), 2, 0x4860FC82, 0 - 1, 0 - 1); } { free!(borrow(given)); paired(s, made); };
+    for k in range(1, names-in(in)) { push!(borrow(given), bind { w = if(k <= 2, x, y); } { if(w == held::NO-WORD, held::number-word(s, 0), half(s, w, if((k & 1) == 1, cop::OP-LO, cop::OP-HI))); }); };
+    bytes!(code, 0, borrow(bytes));
+    bind { made = placed(s, borrow(given), borrow(bytes), in, if(some, cop::T-I64, cop::T-VOID), out); } {
+      bind { r = if(some, held::emit(s, cop::OP-PAIR, cop::T-I128, made, to::result-also(s.h, made, cop::T-I64, registers::named(text::word-of(out, 1))), held::NO-WORD, 0, 0), made); } {
+        free!(borrow(given)); free!(borrow(bytes)); r;
+      };
+    };
   };
 }
 fn half(s: ref[held::State], x: u32, code: i64) -> u32 = held::emit(s, code, cop::T-I64, x, held::NO-WORD, held::NO-WORD, 0, 0);
-fn paired(s: ref[held::State], made: u32) -> u32 =
-  held::emit(s, cop::OP-PAIR, cop::T-I128, to::result(s.h, made, 0), to::result(s.h, made, 1), held::NO-WORD, 0, 0);

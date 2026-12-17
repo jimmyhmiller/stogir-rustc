@@ -4,7 +4,8 @@ Each is built and run as its directives say, in the folder given of rustc's
 sources (tests/ui of the nightly's commit). One that stock rustc does not pass
 here is left out. Stogir's program must end as that does and print the same;
 nothing may go to LLVM. `--level` is given before the test's own flags, which
-may say another.
+may say another. With `--lto` the crates a test is built with are linked into it
+and joined with it, where they are not dylibs by what they say themselves.
 """
 
 import argparse
@@ -20,13 +21,14 @@ import host
 
 root = Path(__file__).resolve().parents[1]
 build = Path(os.environ.get("SG_OUT", root.parent / "out/rustc")).resolve()
-channel = "+nightly-2026-08-20"
+channel = host.CHANNEL
 triple = host.TARGET
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("sources", type=Path, help="rustc's tests/ui")
 parser.add_argument("only", nargs="*", help="only tests whose path has one of these in it")
 parser.add_argument("--level", default=["0", "3"], nargs="+")
 parser.add_argument("--flags", default=[], nargs="+", help="more for both compilers")
+parser.add_argument("--lto", choices=("thin", "fat"), help="join each program with the crates in it, linked into it and not beside it")
 parser.add_argument("--jobs", type=int, default=8)
 parser.add_argument("--limit", type=int, default=120, help="seconds for one build or run")
 args = parser.parse_args()
@@ -130,7 +132,7 @@ def auxiliaries(path, said, folder, native, level, seen):
                 theirs = directives(source)
                 into = auxiliaries(source, theirs, folder, native, level, seen)
                 text = source.read_text(errors="replace")
-                plain = "no-prefer-dynamic" in theirs
+                plain = "no-prefer-dynamic" in theirs or args.lto is not None
                 if kind == "proc-macro":
                     into += ["--crate-type=proc-macro", "--extern", "proc_macro"]
                 elif kind == "aux-bin":
@@ -150,13 +152,17 @@ def auxiliaries(path, said, folder, native, level, seen):
     return externs
 
 
+# What `rustc/README.md` says stays LLVM's, which a strict run refuses.
+LEFT_TO_LLVM = ("stack-protector=",)
+
+
 def outcome(path, said, native, level, revision):
     with tempfile.TemporaryDirectory(prefix="ui-", dir=build) as tmp:
         folder = Path(tmp)
         externs = auxiliaries(path, said, folder, native, level, set())
         program = folder / "test"
         compile_one(path, said, folder, native, level, revision,
-                    externs + ([] if "no-prefer-dynamic" in said else ["-Cprefer-dynamic"]) + ["-o", program])
+                    externs + ([f"-Clto={args.lto}"] if args.lto else [] if "no-prefer-dynamic" in said else ["-Cprefer-dynamic"]) + ["-o", program])
         env = dict(base, RUSTC=sysroot + "/bin/rustc", RUST_TEST_THREADS="1")
         env[host.LIBRARIES] = f"{folder}:{sysroot}/lib:{sysroot}/lib/rustlib/{triple}/lib"
         for x in said.get("exec-env", []):
@@ -173,7 +179,8 @@ def outcome(path, said, native, level, revision):
         # Which calls an optimized program's backtrace still shows is the inliner's choice;
         # and LLVM's stops where a function that cannot unwind has no description.
         if str(level) != "0" or "panic=abort" in " ".join(said.get("compile-flags", [])):
-            shown = [re.sub(rb"(?m)^ +(\d+: .*|at .*|\[?\.\.\. .*omitted.*)\n", b"", t) for t in shown]
+            # (A program that shows what another printed, as a string's debug form, has it on one line.)
+            shown = [re.sub(rb"(?m)^ +(\d+: .*|at .*|\[?\.\.\. .*omitted.*)\n", b"", t.replace(b"\\n", b"\n")) for t in shown]
         return done.returncode, *shown
 
 
@@ -188,6 +195,8 @@ def check(job):
     fine = stock[0] == 0 if "run-pass" in said else stock[0] != 0
     if not fine:
         return name, "left out", f"stock rustc's program ends with {stock[0]}: {stock[2][-300:]}"
+    if any(f in x for f in LEFT_TO_LLVM for x in said.get("compile-flags", [])):
+        return name, "left out", "Stogir leaves this to LLVM, and says so"
     try:
         ours = outcome(path, said, True, level, revision)
     except Wrong as e:

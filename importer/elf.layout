@@ -5,7 +5,7 @@ file f: elf::File
 
 block header {
   u8 0x7f  text "ELF"
-  u8 2  u8 1  u8 1  u8 0  u64 0       # 64-bit, little end first, System V
+  u8 2  u8 1  u8 1  u8 elf::system(f)  u64 0   # 64-bit, little end first, and whose system's
   u16 1                               # a relocatable object
   u16 elf::machine()
   u32 1
@@ -16,9 +16,13 @@ block header {
 
 block contents {
   each p in f.parts {
-    when (elf::stored?(p)) { align p.align }
+    when (elf::stored?(p) or p.lists > 0) { align p.align }
     mark
     when (elf::stored?(p)) { bytes p.from, p.size }
+    when (p.lists > 0) {
+      u32 if(f.groups[p.lists - 1].once, 1, 0)
+      each k in range(f.groups[p.lists - 1].from, f.groups[p.lists - 1].from + f.groups[p.lists - 1].count) { u32 f.grouped[k] }
+    }
   }
 }
 
@@ -62,7 +66,9 @@ block sections {
     u32 place(strings, elf::named-by(f, k)) + elf::before-family(f, k) - strings.at
     u32 f.parts[k].type  u64 f.parts[k].flags  u64 0
     when (f.parts[k].work < 0) {
-      u64 place(contents, k)  u64 f.parts[k].size  u32 0  u32 0  u64 f.parts[k].align  u64 0
+      u64 place(contents, k)  u64 f.parts[k].size
+      u32 if(f.parts[k].lists > 0, elf::symbols-part(f), 0)  u32 if(f.parts[k].lists > 0, f.groups[max(f.parts[k].lists - 1, 0)].symbol, 0)
+      u64 f.parts[k].align  u64 if(f.parts[k].lists > 0, 4, if(elf::joined?(f.parts[k]), 1, 0))
     }
     when (f.parts[k].work >= 0) {
       u64 fixes.at + 24 * elf::begins(f, f.parts[k])  u64 24 * elf::how-many(f, f.parts[k])

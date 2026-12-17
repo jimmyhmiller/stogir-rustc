@@ -6,6 +6,26 @@
 use std::arch::{aarch64::*, asm};
 use std::hint::black_box as hide;
 
+// How an address is said, and a section, for each system's assembler.
+#[cfg(target_os = "macos")]
+#[macro_use]
+mod said {
+    macro_rules! page { ($r:literal, $s:literal) => { concat!("adrp ", $r, ", ", $s, "@PAGE") } }
+    macro_rules! low { ($s:literal) => { concat!($s, "@PAGEOFF") } }
+    macro_rules! table_page { ($r:literal, $s:literal) => { concat!("adrp ", $r, ", ", $s, "@GOTPAGE") } }
+    macro_rules! table_low { ($s:literal) => { concat!($s, "@GOTPAGEOFF") } }
+    macro_rules! section { ($mac:literal, $elf:literal) => { concat!(".pushsection ", $mac) } }
+}
+#[cfg(target_os = "linux")]
+#[macro_use]
+mod said {
+    macro_rules! page { ($r:literal, $s:literal) => { concat!("adrp ", $r, ", ", $s) } }
+    macro_rules! low { ($s:literal) => { concat!(":lo12:", $s) } }
+    macro_rules! table_page { ($r:literal, $s:literal) => { concat!("adrp ", $r, ", :got:", $s) } }
+    macro_rules! table_low { ($s:literal) => { concat!(":got_lo12:", $s) } }
+    macro_rules! section { ($mac:literal, $elf:literal) => { concat!(".pushsection ", $elf) } }
+}
+
 static TABLE: [u32; 4] = [11, 22, 33, 44];
 static mut COUNT: u64 = 5;
 extern "C" fn helper(a: u64, b: u64) -> u64 {
@@ -132,8 +152,8 @@ fn calls_rust(a: u64) -> u64 {
 fn addresses(k: usize) -> (u32, u64) {
     let (x, y);
     unsafe {
-        asm!("adrp {0}, {2}@PAGE", "add {0}, {0}, {2}@PAGEOFF", "ldr {0:w}, [{0}, {1}, lsl #2]", out(reg) x, in(reg) k, sym TABLE);
-        asm!("adrp {t}, {1}@GOTPAGE", "ldr {t}, [{t}, {1}@GOTPAGEOFF]", "ldr {0}, [{t}]", "add {0}, {0}, #1", "str {0}, [{t}]",
+        asm!(page!("{0}", "{2}"), concat!("add {0}, {0}, ", low!("{2}")), "ldr {0:w}, [{0}, {1}, lsl #2]", out(reg) x, in(reg) k, sym TABLE);
+        asm!(table_page!("{t}", "{1}"), concat!("ldr {t}, [{t}, ", table_low!("{1}"), "]"), "ldr {0}, [{t}]", "add {0}, {0}, #1", "str {0}, [{t}]",
              out(reg) y, sym COUNT, t = out(reg) _);
     }
     (x, y)
@@ -193,7 +213,7 @@ fn every_register(a: u64) -> u64 {
     let mut r = a;
     unsafe {
         asm!("add x10, x10, #1", "mov x8, #0", "mov x17, #0", "mov x28, #0", "mov x16, #0", "mov x15, #0", inout("x10") r, clobber_abi("C"), out("x20") _, out("x21") _,
-             out("x22") _, out("x23") _, out("x24") _, out("x25") _, out("x26") _, out("x27") _)
+             out("x22") _, out("x23") _, out("x24") _, out("x25") _, out("x26") _, out("x27") _, out("x28") _)
     };
     r + kept[3] + kept[7]
 }
@@ -324,6 +344,42 @@ fn eight(a: u64, f: f64) -> ([u64; 8], f64) {
     ([r9, r10, r11, r12, r13, r14, r15, r16], f + r9 as f64)
 }
 
+// What is in other sections: a word that the code reads, a note of where the code is and of a
+// function, and code seldom gone to; and all of it once for each place the code is in.
+fn noted_function() -> u64 { 5 }
+unsafe extern "C" {
+    #[cfg_attr(target_os = "macos", link_name = "\u{1}section$start$__DATA$__notes")]
+    #[cfg_attr(target_os = "linux", link_name = "__start_stogir_notes")]
+    static FIRST: [usize; 2];
+    #[cfg_attr(target_os = "macos", link_name = "\u{1}section$end$__DATA$__notes")]
+    #[cfg_attr(target_os = "linux", link_name = "__stop_stogir_notes")]
+    static LAST: [usize; 2];
+}
+#[inline(always)]
+fn noted(a: u64) -> u64 {
+    let r: u64;
+    unsafe {
+        asm!(
+            "2: hint #42", page!("{r}", "3f"), concat!("ldr {r}, [{r}, ", low!("3f"), "]"), "add {r}, {r}, {a}", "tbz {a}, #0, 5f", "b 4f", "5:",
+            section!("__DATA,__word", ".data.word,\"aw\""), ".p2align 3", "3: .quad 1000", ".popsection",
+            section!("__DATA,__notes,regular,no_dead_strip", "stogir_notes,\"awR\""), ".p2align 3", ".quad 2b, {f}", ".popsection",
+            section!("__TEXT,__seldom,regular,pure_instructions", ".text.seldom,\"ax\""), ".p2align 2", "4: add {r}, {r}, #7", "b 5b", ".popsection",
+            a = in(reg) a, r = out(reg) r, f = sym noted_function,
+        )
+    };
+    r
+}
+fn notes() -> &'static [[usize; 2]] {
+    let (from, to) = (&raw const FIRST, &raw const LAST);
+    unsafe { std::slice::from_raw_parts(from, to.offset_from(from) as usize) }
+}
+fn elsewhere(a: u64) {
+    let mut sum = noted(a);
+    for k in 0..a { sum = sum.wrapping_mul(3) + noted(k) }
+    let there = |x: usize, n: u32| unsafe { (x as *const u32).read_unaligned() & u32::MAX } == n;
+    let good = notes().iter().filter(|n| there(n[0], 0xd503_255f) && n[1] == noted_function as *const () as usize).count();
+    println!("elsewhere {sum} {} {} {}", !notes().is_empty(), good == notes().len(), noted_function());
+}
 fn main() {
     let h = hide::<u64>;
     println!("plain {}", plain(h(3), h(4)));
@@ -367,5 +423,6 @@ fn main() {
     println!("all general {:?}", all_general(h(100)));
     println!("all vector {:?}", all_vector());
     println!("eight {:?}", eight(h(1000), hide(0.5)));
+    elsewhere(h(6));
     println!("same thread {}", counter() == counter());
 }

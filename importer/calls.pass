@@ -6,7 +6,9 @@
 
 library
 
+use "native-backend.target" as target;
 use "native.cir-ops" as cop;
+use "rustc.assembler" as text;
 use "rustc.bridge" as to;
 use "rustc.held" as held;
 use "rustc.llvm" as llvm;
@@ -78,7 +80,7 @@ fn crossed(s: ref[held::State], t: u32, k: i64, w: u32) -> u32 = let at = scalar
 fn size-code(w: i64) -> i64 = choose { w > 32 => 0; w > 16 => 3; w > 8 => 2; else => 1; };
 fn flags-of(s: ref[held::State], t: u32, k: i64, signed: bool) -> i64 = let at = scalar-at(s, t, k) in choose {
   held::kind(s, at) == held::K-INTEGER => (size-code(held::width(s, at)) << 24) | if(signed and held::width(s, at) < 64, SIGNED, 0);
-  held::kind(s, at) == held::K-REAL and held::width(s, at) == 16 => 2 << 24;
+  held::kind(s, at) == held::K-BFLOAT or (held::kind(s, at) == held::K-REAL and held::width(s, at) == 16) => 2 << 24;
   else => 0;
 };
 # How many more words go with word `k`: those of an array, from its first on.
@@ -97,6 +99,21 @@ fn pass!(s: ref[held::State], c: mut[Call], x: held::Held, signed: bool, more: i
     };
   };
 }
+# Whether parameter `at` (from 1) is in no register for arguments: on the stack as a
+# copy, or the address for a result where that has a register of its own.
+fn elsewhere?(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], at: i64) -> bool =
+  has?(f, s.numbers.attributes.byval, at) or (not(target::x64?()) and has?(f, s.numbers.attributes.sret, at));
+fn has?(f: ref[llvm::LLVMOpaqueValue], kind: u32, at: i64) -> bool = not(llvm::no-attribute?(llvm::LLVMGetEnumAttributeAtIndex(f, as[u32](at), kind)));
+# The address of what is passed as a copy of it, which the convention has on the stack.
+const MOST-COPIED = 0xFFFFF;
+const MOST-ALIGNED = 1024;
+fn copy-flags(s: ref[held::State], of: ref[llvm::LLVMOpaqueAttributeRef], aligned: ref[llvm::LLVMOpaqueAttributeRef]) -> u32 {
+  bind { t = held::type-of-number(s, held::llvm-type(s, llvm::LLVMGetTypeAttributeValue(of))); align = if(llvm::no-attribute?(aligned), 8, as[i64](llvm::LLVMGetEnumAttributeValue(aligned))); } {
+    when(t.bytes > MOST-COPIED or align > MOST-ALIGNED) { held::fault!(s, "size of an argument passed as a copy", llvm::nothing()); };
+    to::copied-flags(t.bytes, align);
+  };
+}
+fn copied!(c: mut[Call], at: u32, flags: u32) -> void { push!(borrow(c.args), at); push!(borrow(c.flags), flags); }
 fn expect!(s: ref[held::State], c: mut[Call], t: u32) -> void {
   for k in range(0, held::words(s, t)) { push!(borrow(c.results), as[u8](crosses-as(s, t, k))); };
 }
@@ -124,8 +141,17 @@ fn routine(s: ref[held::State], name: String) -> u32 {
     if(found != held::NO-WORD, found, declare-routine!(s, name));
   };
 }
-fn declare-routine!(s: ref[held::State], name: String) -> u32 {
+# The module may have it by the name that C would give it, or after \1 by the whole of
+# what it is called in the file.
+fn known-as(s: ref[held::State], name: String) -> ref[llvm::LLVMOpaqueValue] {
   bind { known = llvm::named(s.module, name); } {
+    if(not(llvm::nothing?(known)), known, bind { whole = text::joined("\x1;", if(to::elf?(s.h), "", "_"), name); } {
+      bind { marked = llvm::named(s.module, whole); } { text::forget(whole); marked; };
+    });
+  };
+}
+fn declare-routine!(s: ref[held::State], name: String) -> u32 {
+  bind { known = known-as(s, name); } {
     bind { symbol = if(llvm::nothing?(known), to::sym(s.h, llvm::kept-name(name), typed[u8](1), typed[u8](0)), held::symbols-get(s, llvm::address-of(known))); } {
       push!(borrow(s.routines), make held::Routine { name = name; symbol = symbol; });
       symbol;

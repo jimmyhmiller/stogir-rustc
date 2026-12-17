@@ -1,6 +1,7 @@
 (module rustc.bridge)
 (import "coil.alloc" :as alloc :use [malloc-allocator box!])
 (import "coil.arraylist" :use [ArrayList])
+(import "coil.cc" :as cc)
 (import "coil.primitive" :as p)
 (import "coil.libc" :as libc)
 (import "coil.string" :as str)
@@ -10,8 +11,10 @@
 (import "native.asm" :as asm)
 (import "native-backend.machine" :as a64)
 (import "native-backend.dump" :as dump)
+(import "native-backend.target" :as target)
 (import "native-backend.rt.graph" :as graph)
 (import "native-backend.rt.said" :as said)
+(import "rustc.llvm" :as llvm)
 (import "rustc.elf" :as elf)
 (import "rustc.elf-layout" :as elf-layout)
 (import "rustc.macho" :as macho)
@@ -25,13 +28,19 @@
    (same (ArrayList u32))   ; for a symbol, the one whose code is its, if there is another
    (personality u32)   ; what every function with a handler names, once one has been seen
    (vis (ArrayList u8)) (out (ArrayList u8)) (eh unwind/Tables)
-   (elf bool)])   ; what kind of file it is to be: that, or Mach-O
+   (apart asm/Asm) (inside bool)   ; what no linker reads of the debugging information, and if it is in this file too
+   (elf bool)   ; what kind of file it is to be: that, or Mach-O
+   (machine (ptr u8)) (has (fnptr (cc/NativeCc::C) [(ptr u8) (ptr i8)] bool))])   ; rustc's, and what tells its features
 (defn u :inline (Always) [(h u64)] (-> (ptr Unit)) (p/cast (ptr Unit) h))
 (defn f :inline (Always) [(h u64)] (-> (ptr cir/Func)) (field (u h) func))
 (defn a :inline (Always) [(h u64)] (-> (ptr asm/Asm)) (field (u h) ta))
 
+;;; What is compiled so far, in the assembler's hands.
+(defn assembler [(h u64)] (-> (ptr asm/Asm)) (a h))
+(defn no-name [] (-> (ptr i8)) c"")
 (defn elf? [(h u64)] (-> bool) (.elf (u h)))
 
+(defn unasked :cc (cc/NativeCc::C) [(_machine (ptr u8)) (_name (ptr i8))] (-> bool) (panic "the machine's features were asked before it was known"))
 (defn create [(level i32) (size i32) (elf bool)] (-> u64)
   (let [unit (box! (malloc-allocator) Unit
                (Unit :ta (asm/Asm::new) :level level :func (cir/Func::new)
@@ -40,7 +49,8 @@
                                  (box! (malloc-allocator) a64/Module (a64/module-create)))
                      :functions (ArrayList::new [FunctionInfo] (malloc-allocator)) :debug false
                      :same (ArrayList::new [u32] (malloc-allocator)) :personality (cir/none)
-                     :vis (ArrayList::new [u8] (malloc-allocator)) :out (ArrayList::new [u8] (malloc-allocator)) :eh (unwind/tables) :elf elf))]
+                     :vis (ArrayList::new [u8] (malloc-allocator)) :out (ArrayList::new [u8] (malloc-allocator)) :eh (unwind/tables) :apart (asm/Asm::new) :inside false :elf elf
+                     :machine (p/cast (ptr u8) 0) :has (fnptr-of unasked)))]
     ;; Keep the full optimizing pipeline for -Os and -Oz. At -Os only
     ;; duplicate tiny accessors. At -Oz allow single-use and explicit
     ;; inlining only, so ordinary calls never duplicate a function body.
@@ -49,6 +59,8 @@
             limit (if (= size 1) 12 0)]
         (when (> (.small settings) limit) (set! (.small settings) limit))))
     (when (> level 1) (set! (.exact-floats (.settings (.module unit))) true))
+    ;; Arm's own convention, and how it has symbols; Apple's differs.
+    (set! (.aapcs64 (field unit ta)) (and elf (not (target/x64?))))
     (unwind/begin! (field unit ta) (field unit eh) elf)
     (p/cast u64 unit)))
 (defn allow-threads [(h u64) (count (ptr i64))] (-> void)
@@ -57,7 +69,7 @@
   (if (< (.level (u h)) 2)
       (a64/work-free! (.work (u h)))
       (let [m (.module (u h))]
-        (for s (.order m)
+        (for [s (.order m)]
           (let [saved (get (.functions m) (cast i64 s))]
             (cir/func-free! saved)
             (alloc/destroy [cir/Func] (malloc-allocator) saved)))
@@ -67,6 +79,7 @@
   (free! (field (u h) same))
   (cir/func-free! (f h))
   (asm/asm-free! (a h))
+  (asm/asm-free! (field (u h) apart))
   (free! (field (u h) vis))
   (free! (mut (.out (u h))))
   (alloc/destroy [Unit] (malloc-allocator) (u h)))
@@ -75,7 +88,21 @@
   (while (< (len (.vis (u h))) (cast i64 (asm/sym-count (a h))))
     (push! (mut (field (u h) vis)) (: 0 u8)))
   (push! (mut (field (u h) vis)) vis)
-  (asm/sym-add-undef! (a h) (str/from-cstr name) binding))
+  (let [k (asm/sym-add-undef! (a h) (str/from-cstr name) binding)]
+    (when (!= (& vis (cast u8 objects/REPLACED)) (: 0 u8)) (set! (.replaceable (asm/sym-at (a h) k)) true))
+    k))
+;;; Whether rustc was told that the machine can do `name`.
+(defn machine-has? [(h u64) (name String)] (-> bool)
+  (let [text (llvm/kept-name name)
+        has (p/call-ptr (.has (u h)) (.machine (u h)) text)]
+    (llvm/forget text)
+    has))
+(defn ask-machine [(h u64) (machine (ptr u8)) (has (fnptr (cc/NativeCc::C) [(ptr u8) (ptr i8)] bool))] (-> void)
+  (set! (.machine (u h)) machine) (set! (.has (u h)) has))
+;;; The features that the function at hand has and the whole program may not.
+(defn needs [(h u64) (low u64) (high u64) (no-lzcnt bool) (no-updates bool)] (-> void)
+  (set! (.needs-low (f h)) low) (set! (.needs-high (f h)) high) (set! (.no-lzcnt (f h)) no-lzcnt)
+  (set! (.no-updates (f h)) no-updates))
 ;;; What rustc promised of a function's parameters: see a64/module-promises!.
 (defn promises [(h u64) (s u32) (sole u64) (unwritten u64) (lets-go u64) (forgets u64)] (-> void)
   (when (>= (.level (u h)) 2) (a64/module-promises! (.module (u h)) s sole unwritten lets-go forgets)))
@@ -88,7 +115,7 @@
 ;;; have it, if not the same is said of them.
 (defn section-for [(h u64) (segment (ptr i8)) (name (ptr i8)) (flags u32)] (-> i64)
   (let [(mut found) -1]
-    (for k (range 0 (len (.sects (a h))))
+    (for [k (range 0 (len (.sects (a h))))]
       (let [s (asm/sect-at (a h) k)]
         (when (and (= (.segname s) (str/from-cstr segment)) (= (.sectname s) (str/from-cstr name))
                    (or (not (elf? h)) (= (.flags s) flags)))
@@ -97,9 +124,19 @@
 ;;; Bytes with no symbol of their own yet: where in the section they are.
 (defn append [(h u64) (sect i64) (b (ptr u8)) (n i64) (align i64)] (-> i64)
   (if (= sect asm/SEC-BSS) (asm/bss-reserve! (a h) n align) (asm/sect-append! (a h) sect b n align)))
+;;; What is there, or the symbol `of`, is in the group by the name of `symbol`.
+(defn group-place [(h u64) (sect i64) (at i64) (symbol u32) (once bool)] (-> void) (asm/group! (a h) sect at symbol symbol once))
+(defn group [(h u64) (of u32) (symbol u32) (once bool)] (-> void) (asm/group! (a h) -1 0 of symbol once))
+;;; Zeros that the file does not have, in a section of their own.
+(defn append-zeros [(h u64) (sect i64) (n i64) (align i64)] (-> i64)
+  (let [s (asm/sect-at (a h) sect)] (set! (.zsize s) n) (while (< (<< 1 (.align s)) align) (set! (.align s) (+ (.align s) 1))) 0))
+(defn sized [(h u64) (s u32) (n i64)] (-> void) (set! (.size (asm/sym-at (a h) s)) n))
 ;;; A symbol for a place, without a name.
 (defn mark [(h u64) (sect i64) (at i64)] (-> u32)
   (let [s (sym h c"" (: 0 u8) (: 3 u8))] (asm/sym-def! (a h) s sect at 0) s))
+;;; One in the middle of something.
+(defn mark-within [(h u64) (sect i64) (at i64)] (-> u32)
+  (let [s (sym h c"" (: 0 u8) (cast u8 (| objects/PRIVATE objects/WITHIN)))] (asm/sym-def! (a h) s sect at 0) s))
 ;;; `s`, declared before, is there after all: with what its definition says of it.
 (defn define [(h u64) (s u32) (sect i64) (at i64) (binding u8) (vis u8)] (-> void)
   (asm/sym-def! (a h) s sect at 0)
@@ -112,9 +149,10 @@
 (const LESS-64 objects/LESS-64)
 (const LESS-32 objects/LESS-32)
 (const TABLE-32 objects/TABLE-32)
-;;; The linker puts `target` at `at` so; what is there already becomes `more` more.
+;;; The linker puts `target` at `at` so. Of a place in a section Mach-O has the whole
+;;; distance from its start there, which becomes `more` more; ELF counts from `target`.
 (defn fix [(h u64) (sect i64) (at i64) (target u32) (kind i64) (plus i64) (more i64)] (-> void)
-  (when (!= more 0)
+  (when (and (!= more 0) (not (elf? h)))
     (let [b (asm/sect-buf (a h) sect)] (buf/patch64! b at (+ (buf/read64 b at) (p/cast u64 more)))))
   (asm/reloc! (a h) sect at target kind plus))
 (defn memory-routine [(h u64) (code i64)] (-> u32)
@@ -157,7 +195,7 @@
       (let [m (.module (u h))
             (mut roots) (ArrayList::new [u32] (malloc-allocator))]
         (a64/module-count! m)
-        (for s (.order m) (unless (get (.private m) (cast i64 s)) (push! (mut roots) s)))
+        (for [s (.order m)] (unless (get (.private m) (cast i64 s)) (push! (mut roots) s)))
         (a64/compile-reached! m (a h) (.level (u h)) 1 (slice roots))
         (free! (mut roots)))))
 
@@ -195,7 +233,7 @@
   (if (< (.level (u h)) 2) 0
       (let [m (.module (u h))
             (mut count) 0]
-        (for s (.order m)
+        (for [s (.order m)]
           (let [i (cast i64 s)]
             (when (and (a64/reached? m i) (= (placed-as h s) s))
               (let [body (elem (mut (.compiled m)) i)
@@ -204,7 +242,7 @@
                 (a64/place-code-in! (a h) s body (.text info) (.align info))
                 ; A handler can come with a function put in place of a call.
                 (unwind/record! (a h) (field (u h) eh) s (.personality (u h)) (.unwind body))))))
-        (for s (.order m)
+        (for [s (.order m)]
           (when (and (a64/reached? m (cast i64 s)) (!= (placed-as h s) s))
             (define-alias h s (placed-as h s))))
         count)))
@@ -222,6 +260,8 @@
 (defn block [(h u64)] (-> u32) (cir/new-block! (f h)))
 (defn position [(h u64) (bid u32)] (-> void) (cir/set-block! (f h) bid))
 (defn arg [(h u64) (ty i64) (fl u32)] (-> u32) (cir/arg-flagged! (f h) ty (!= (& fl (: 256 u32)) 0) fl))
+;;; The flags of an address whose `bytes` bytes are passed as a copy on the stack.
+(defn copied-flags [(bytes i64) (align i64)] (-> u32) (cir/af-byval bytes align))
 (defn vaarea [(h u64)] (-> u32) (cir/arg-flagged! (f h) op/T-I64 false (| (cast u32 cir/AF-VARIADIC) (cir/af-byval 8 8))))
 (defn addr [(h u64) (s u32) (add i64)] (-> u32) (cir/sym! (f h) s add))
 (defn slot [(h u64) (n i64) (align i64)] (-> u32) (cir/alloca! (f h) n align))
@@ -246,14 +286,14 @@
 (defn never [(h u64)] (-> void) (cir/never! (f h)))
 (defn switchbr [(h u64) (x u32) (d u32) (n i64) (vals (ptr u64)) (targets (ptr u32))] (-> void)
   (let [(mut vs) (ArrayList::new [u64] (malloc-allocator)) (mut ts) (ArrayList::new [u32] (malloc-allocator))]
-    (for i (range 0 n) (push! (mut vs) (p/load (p/index vals i))) (push! (mut ts) (p/load (p/index targets i))))
+    (for [i (range 0 n)] (push! (mut vs) (p/load (p/index vals i))) (push! (mut ts) (p/load (p/index targets i))))
     (cir/switch! (f h) x d (p/cast (ptr (ArrayList u64)) (mut vs)) (p/cast (ptr (ArrayList u32)) (mut ts)))
     (free! (mut vs)) (free! (mut ts)) (do)))
 (defn call [(h u64) (target u32) (callee u32) (action i64) (nr i64) (types (ptr u8)) (n i64) (vals (ptr u32)) (flags (ptr u32))] (-> u32)
   (let [(mut vs) (ArrayList::new [u32] (malloc-allocator)) (mut fs) (ArrayList::new [u32] (malloc-allocator))
         (mut rs) (ArrayList::new [u8] (malloc-allocator))]
-    (for i (range 0 n) (push! (mut vs) (p/load (p/index vals i))) (push! (mut fs) (p/load (p/index flags i))))
-    (for i (range 0 nr) (push! (mut rs) (p/load (p/index types i))))
+    (for [i (range 0 n)] (push! (mut vs) (p/load (p/index vals i))) (push! (mut fs) (p/load (p/index flags i))))
+    (for [i (range 0 nr)] (push! (mut rs) (p/load (p/index types i))))
     (let [v (cir/call! (f h) target callee (p/cast (ptr (ArrayList u32)) (mut vs)) (p/cast (ptr (ArrayList u32)) (mut fs))
                           (p/cast (ptr (ArrayList u8)) (mut rs)) (!= (& action graph/CALL-LAST) 0))]
       (set! (.imm2 (cir/val (f h) v)) action)
@@ -270,18 +310,20 @@
   (let [(mut vs) (ArrayList::new [u32] (malloc-allocator))
         (mut regs) (ArrayList::new [u32] (malloc-allocator))
         (mut text) (ArrayList::new [u8] (malloc-allocator))]
-    (for i (range 0 bytes) (push! (mut text) (p/load (p/index code i))))
-    (for i (range 0 n)
+    (for [i (range 0 bytes)] (push! (mut text) (p/load (p/index code i))))
+    (for [i (range 0 n)]
       (push! (mut vs) (p/load (p/index args i)))
       (push! (mut regs) (p/load (p/index at i))))
     (let [call (cir/shimcall! (f h) (cir/none) (p/cast (ptr (ArrayList u32)) (mut vs))
                               (p/cast (ptr (ArrayList u32)) (mut regs))
                               (if (> results 0) (p/load from) (: 255 u32)) clobbers (slice text)
                               (if (> results 0) (cast i64 (p/load types)) op/T-VOID))]
-      (for i (range 1 results)
+      (for [i (range 1 results)]
         (cir/shim-result! (f h) call (cast i64 (p/load (p/index types i))) (p/load (p/index from i))))
       (free! (mut vs)) (free! (mut regs)) (free! (mut text))
       call)))
+;;; One more result of the call just made, in register `at`.
+(defn result-also [(h u64) (call u32) (type i64) (at i64)] (-> u32) (cir/shim-result! (f h) call type (cast u32 at)))
 ;;; An exception can come out of it.
 (defn assembly-throws [(h u64) (call u32)] (-> void) (cir/shim-throws! (f h) call))
 ;;; The word `at` bytes into that code names `symbol`, by the assembler's `kind`.
@@ -291,7 +333,7 @@
 ;;; A return of several values, each in the next register of its kind.
 (defn returns [(h u64) (n i64) (vals (ptr u32))] (-> void)
   (let [(mut vs) (ArrayList::new [u32] (malloc-allocator))]
-    (for i (range 0 n) (push! (mut vs) (p/load (p/index vals i))))
+    (for [i (range 0 n)] (push! (mut vs) (p/load (p/index vals i))))
     (cir/ret! (f h) (p/cast (ptr (ArrayList u32)) (mut vs)))
     (free! (mut vs)) (do)))
 (defn result [(h u64) (callv u32) (ordinal i64)] (-> u32) (cir/call-result (f h) callv ordinal))
@@ -370,11 +412,45 @@
         (if (= n 0) (p/cast (ptr u64) 0) (elem pairs 0)))))
 (defn debug-section [(h u64) (name String) (data (ptr u8)) (n i64)] (-> i64)
   (let [sect (len (.sects (a h)))]
-    (push! (mut (.sects (a h))) (asm/mk-section "__DWARF" name 0 (: 0x02000000 u32)))
+    (push! (mut (.sects (a h)))
+      (if (elf? h)
+          ; Texts that are the same in several files are one in the end.
+          (asm/mk-section "" (str/format (malloc-allocator) ".debug_{}" name) 0 (if (= name "str") (cast u32 objects/JOINED-TEXTS) (: 0 u32)))
+          (asm/mk-section "__DWARF" (str/format (malloc-allocator) "__debug_{}" name) 0 (: 0x02000000 u32))))
     (buf/emit-bytes! (asm/sect-buf (a h) sect) data n)
     sect))
+;;; The same of the other part of a unit in two, which no linker reads: for a file of
+;;; its own, or for this one if that is where it is to be.
+(defn apart-section [(h u64) (name String) (data (ptr u8)) (n i64)] (-> void)
+  (let [flags (| objects/LEFT-OUT (if (= name "str") objects/JOINED-TEXTS 0))
+        (mut x) (asm/mk-section "" (str/format (malloc-allocator) ".debug_{}.dwo" name) 0 (cast u32 flags))]
+    (buf/emit-bytes! (field x data) data n)
+    (push! (mut (.sects (if (.inside (u h)) (a h) (field (u h) apart)))) x)))
+;;; The other part as a file: how many bytes `bytes` then are.
+(defn apart-object [(h u64)] (-> i64)
+  (free! (mut (.out (u h))))
+  (let [none (ArrayList::new [u8] (malloc-allocator)) (mut file) (elf/arranged (field (u h) apart) none)]
+    (set! (.out (u h)) (elf-layout/write (p/cast (ptr elf/File) (mut file))))
+    (elf/free-file! (mut file))
+    (len (.out (u h)))))
+;;; It is to be in this file, or, if that was made without it, in one made again.
+(defn keep-inside [(h u64)] (-> void) (set! (.inside (u h)) true))
+(defn bring-inside [(h u64)] (-> i64)
+  (for [x (.sects (field (u h) apart))] (when (> (.len (.data x)) 0) (push! (mut (.sects (a h))) x)))
+  (clear! (mut (.sects (field (u h) apart))))
+  (object h))
 (defn debug-reloc [(h u64) (sect i64) (off i64) (symbol u32)] (-> void)
-  (asm/reloc! (a h) sect off symbol objects/IN-SECTION 0))
+  (asm/reloc! (a h) sect off symbol objects/IN-SECTION
+    (if (elf? h) (- (p/cast i64 (buf/read64 (asm/sect-buf (a h) sect) off)) (symbol-offset h symbol)) 0)))
+;;; Four bytes say a place in another section, which begins at `into`, and now
+;;; where that is in it.
+(defn place-reloc [(h u64) (sect i64) (off i64) (into u32)] (-> void)
+  (asm/reloc! (a h) sect off into asm/R-ABS32 (cast i64 (buf/read32 (asm/sect-buf (a h) sect) off))))
+;;; Eight bytes say how far a thread's variable is in its module's.
+(defn thread-reloc [(h u64) (sect i64) (off i64) (symbol u32)] (-> void)
+  (asm/reloc! (a h) sect off symbol objects/FAR-IN-THREAD-X64 0))
+(defn each-threads? [(h u64) (symbol u32)] (-> bool)
+  (and (< (cast i64 symbol) (len (.vis (u h)))) (!= (& (get (.vis (u h)) (cast i64 symbol)) (cast u8 objects/THREADS)) (: 0 u8))))
 ;;; Every function of the unit has a frame record, for who walks the stack by them.
 (defn keep-frames [(h u64)] (-> void) (set! (.keep-frame-pointer (a h)) true))
 ;;; The function begun may be what a library routine is made of.

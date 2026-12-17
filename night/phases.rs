@@ -136,10 +136,10 @@ pub(crate) fn observe(providers: &mut Providers) {
         let _span = start("expand");
         (ORIGINAL.get().unwrap().queries.resolver_for_lowering_raw)(tcx, key)
     };
-    q.analysis = |tcx, key| {
+    q.required_analysis = |tcx, key| {
         let span = start("analysis");
         ANALYZING.store(true, Ordering::Relaxed);
-        (ORIGINAL.get().unwrap().queries.analysis)(tcx, key);
+        (ORIGINAL.get().unwrap().queries.required_analysis)(tcx, key);
         ANALYZING.store(false, Ordering::Relaxed);
         drop(span);
         let line = format!(

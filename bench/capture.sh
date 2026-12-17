@@ -2,6 +2,7 @@
 # Save every target unit's unoptimized bitcode for replay, in out/bc/APP-PROFILE.
 set -euo pipefail
 source "$(dirname "$0")/../env.sh"
+use_llvm
 bc="$(cd "$build/.." && pwd)/bc"
 mkdir -p "$bc"
 for app in ${APPS:-tokio brotli corpus regex}; do

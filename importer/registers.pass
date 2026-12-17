@@ -1,0 +1,138 @@
+# Registers as assembly has them: what LLVM calls each where it says the operands of
+# some, what each is called in the text, and in what order they are given out. One
+# register has one number, as the machine's .isa file numbers them: the general ones
+# first, and the vector ones from 32.
+
+library
+
+use "native-backend.target" as target;
+use "rustc.assembler" as text;
+
+# What an operand may be in.
+const GENERAL = 0;
+const VECTOR = 1;
+const LOW-VECTOR = 2;    # one of the first sixteen, which some of AArch64's instructions need
+const WITH-HALVES = 3;   # one of the four of x86-64 whose second byte has a name too
+const LANES = 4;         # a mask of x86-64's, which this backend keeps nothing in
+const NO-REGISTER = 5;   # none: an address, a number, or a block
+
+const VECTORS = 32;      # where the numbers of vector registers begin,
+const MASKS = 64;        # and of masks'
+const UNUSED = 128;      # one that nothing compiled here uses, or knows the state of
+
+fn vector?(kind: i64) -> bool = kind == VECTOR or kind == LOW-VECTOR;
+fn general?(kind: i64) -> bool = kind == GENERAL or kind == WITH-HALVES;
+
+# What the letters between an operand's `=` and the next comma allow it, or -1.
+fn kind-said(code: String) -> i64 = choose {
+  code == "r" => GENERAL;
+  code == "s" or code == "i" or code == "S" => NO-REGISTER;
+  target::x64?() => choose {
+    code == "q" => GENERAL;
+    code == "Q" => WITH-HALVES;
+    code == "x" or code == "v" => VECTOR;
+    code == "^Yk" => LANES;
+    else => 0 - 1;
+  };
+  code == "w" => VECTOR;
+  code == "x" => LOW-VECTOR;
+  else => 0 - 1;
+};
+fn kind-of(register: i64) -> i64 = choose {
+  register >= MASKS and register < UNUSED => LANES;
+  register >= VECTORS and register < MASKS => VECTOR;
+  else => GENERAL;
+};
+
+# ---------------------------------------------------------------- names
+
+# x86-64's first eight have names, of two letters where they are 16 bits.
+fn numbered(name: String, from: i64) -> i64 = if(text::digits?(text::piece(name, from, len(name))), text::number-in(text::piece(name, from, len(name))), 0 - 1);
+fn starts?(name: String, with: String) -> bool = len(name) > len(with) and text::piece(name, 0, len(with)) == with;
+
+# The register of a name LLVM says, or -1 if it has none of it.
+fn named(name: String) -> i64 = if(len(name) == 0, 0 - 1, if(target::x64?(), x64-named(name), a64-named(name)));
+fn a64-named(name: String) -> i64 = choose {
+  name == "lr" => 30;
+  name == "fp" => 29;
+  let c = text::at(name, 0) in c == 120 or c == 119 => numbered(name, 1);
+  let c = text::at(name, 0) in c == 118 or c == 113 or c == 100 or c == 115 or c == 104 or c == 98 or c == 122 =>
+    let n = numbered(name, 1) in if(n < 0, n, VECTORS + n);
+  # What a vector of no length known has for its lanes.
+  text::at(name, 0) == 112 and numbered(name, 1) >= 0 or name == "ffr" => UNUSED;
+  else => 0 - 1;
+};
+fn x64-named(name: String) -> i64 = choose {
+  starts?(name, "xmm") or starts?(name, "ymm") or starts?(name, "zmm") =>
+    let n = numbered(name, 3) in if(n >= 16, UNUSED, if(n < 0, n, VECTORS + n));
+  text::at(name, 0) == 107 => let n = numbered(name, 1) in if(n < 0, n, MASKS + n);
+  starts?(name, "mm") or starts?(name, "tmm") or starts?(name, "st") => UNUSED;
+  # `r8` to `r15`, and their low parts by a letter after that.
+  text::at(name, 0) == 114 and text::digit-at?(name, 1) => numbered(text::piece(name, 0, if(text::digit-at?(name, len(name) - 1), len(name), len(name) - 1)), 1);
+  else => named-from(name, 0);
+};
+fn named-from(name: String, k: i64) -> i64 = if(k == 8, 0 - 1, if(called?(name, k), k, named-from(name, k + 1)));
+# `rax`, `eax`, `ax` or `al`; `dil` for those that have two letters of their own.
+fn called?(name: String, k: i64) -> bool = let ends = text::NAMES[k] in
+  name == ends or (len(name) == 3 and text::piece(name, 1, 3) == ends) or low-byte?(name, k);
+fn low-byte?(name: String, k: i64) -> bool =
+  if(k < 4, len(name) == 2 and text::at(name, 0) == text::at(text::NAMES[k], 0) and (text::at(name, 1) == 108 or text::at(name, 1) == 104),
+     len(name) == 3 and text::piece(name, 0, 2) == text::NAMES[k] and text::at(name, 2) == 108);
+
+# ---------------------------------------------------------------- in the text
+
+# The name of register `r` by the part of it that the letter `how` asks for, 0 if
+# none does; `bits` is how large what is in it is, and `sign` whether `%` comes first.
+fn written!(r: i64, how: i64, bits: i64, sign: bool, out: mut[list[u8]]) -> void {
+  when(sign) { push!(borrow(out), as[u8](37)); };
+  if(target::x64?(), x64-written!(r, if(how == 0, letter-of(r, bits), how), borrow(out)), choose {
+    r >= VECTORS => do { push!(borrow(out), as[u8](if(how == 0, 118, how))); text::add-number!(borrow(out), r - VECTORS); };
+    else => do { push!(borrow(out), as[u8](if(how == 119, 119, 120))); text::add-number!(borrow(out), r); };
+  });
+}
+# b, h, w, k and q: the low byte, the one after it, and 16, 32 and 64 bits; x, t
+# and g: 128, 256 and 512.
+fn letter-of(r: i64, bits: i64) -> i64 = choose {
+  r >= MASKS => 0;
+  r >= VECTORS => if(bits > 256, 103, if(bits > 128, 116, 120));
+  else => if(bits <= 8, 98, if(bits <= 16, 119, if(bits <= 32, 107, 113)));
+};
+fn x64-written!(r: i64, how: i64, out: mut[list[u8]]) -> void { choose {
+  r >= MASKS => do { text::add!(borrow(out), "k"); text::add-number!(borrow(out), r - MASKS); };
+  r >= VECTORS => do { text::add!(borrow(out), if(how == 103, "zmm", if(how == 116, "ymm", "xmm"))); text::add-number!(borrow(out), r - VECTORS); };
+  r >= 8 => do {
+    text::add!(borrow(out), "r"); text::add-number!(borrow(out), r);
+    text::add!(borrow(out), choose { how == 98 => "b"; how == 119 => "w"; how == 107 => "d"; else => ""; });
+  };
+  how == 98 and r >= 4 => do { text::add!(borrow(out), text::NAMES[r]); text::add!(borrow(out), "l"); };
+  how == 98 or how == 104 => do { text::add!(borrow(out), text::piece(text::NAMES[r], 0, 1)); text::add!(borrow(out), if(how == 98, "l", "h")); };
+  else => do { text::add!(borrow(out), choose { how == 119 => ""; how == 107 => "e"; else => "r"; }); text::add!(borrow(out), text::NAMES[r]); };
+}; }
+
+# ---------------------------------------------------------------- which are given out
+
+# First those no one else is likely to want, then those that have to be saved, and
+# then what the code around may use of its own. On AArch64 the platform has x18, LLVM
+# takes no x19 for an operand, and x29 is the frame's; on x86-64 LLVM takes no rbx,
+# and rsp and rbp are the frame's.
+
+fn choices(kind: i64) -> i64 = choose {
+  kind == LANES => 7;
+  vector?(kind) => if(target::x64?(), len(text::X64-VECTORS), len(text::A64-VECTORS));
+  else => if(target::x64?(), len(text::X64-GENERALS), len(text::A64-GENERALS));
+};
+fn choice(kind: i64, k: i64) -> i64 = choose {
+  kind == LANES => MASKS + 1 + k;
+  vector?(kind) => VECTORS + if(target::x64?(), text::X64-VECTORS[k], text::A64-VECTORS[k]);
+  else => if(target::x64?(), text::X64-GENERALS[k], text::A64-GENERALS[k]);
+};
+fn allowed?(kind: i64, r: i64) -> bool = choose {
+  kind == LOW-VECTOR => r < VECTORS + 16;
+  kind == WITH-HALVES => r < 4;
+  else => true;
+};
+# What moves a value may write these besides where it goes.
+fn for-emitter?(r: i64) -> bool =
+  if(target::x64?(), r == 10 or r == 11 or r == VECTORS + 15, r == 15 or r == 16 or r == 17 or r == VECTORS + 31);
+# One that no operand may be in.
+fn keeper() -> i64 = if(target::x64?(), 3, 19);

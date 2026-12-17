@@ -11,6 +11,7 @@ use "rustc.calls" as calls;
 use "rustc.held" as held;
 use "rustc.llvm" as llvm;
 use "rustc.llvm-ops" as ops;
+use "rustc.machine" as machine;
 use "rustc.metadata" as md;
 
 fn word1(s: ref[held::State], code: i64, t: i64, a: u32, imm: i64) -> u32 = held::emit(s, code, t, a, held::NO-WORD, held::NO-WORD, imm, 0);
@@ -228,21 +229,6 @@ fn field-put(s: ref[held::State], n: ref[held::Node]) -> held::Held {
 
 # ---------------------------------------------------------------- the rest
 
-fn variadic-area(s: ref[held::State]) -> u32 {
-  if(s.variadic != held::NO-WORD, s.variadic, do { held::fault!(s, "variable arguments in a function without any", llvm::nothing()); held::number-word(s, 0); });
-}
-# The argument a list is at, and the list moved past it: slots of 8 bytes.
-fn next-variadic(s: ref[held::State], list-at: u32, t: u32) -> held::Held {
-  bind { at = to::loadmem(s.h, cop::T-I64, list-at, 0, 8, typed[i32](0)); } {
-    bind { here = if(held::type-of-number(s, t).align <= 8, at, word2(s, cop::OP-AND, cop::T-I64, to::offset(s.h, at, 15), held::number-word(s, 0 - 16))); } {
-      bind { x = loaded(s, t, here, 0); } {
-        to::storemem(s.h, list-at, to::offset(s.h, here, (held::memory-bytes(s, t) + 7) / 8 * 8), 0, 8, typed[i32](0));
-        x;
-      };
-    };
-  };
-}
-
 # Where this thread's own variable is. On Macs: what the function its descriptor
 # starts with gives for the descriptor.
 fn thread-address(s: ref[held::State], n: ref[held::Node]) -> held::Held {
@@ -272,7 +258,9 @@ const WHERE-ITS-PAIR-IS = 0x3D8D4866;
 const ASK = 0xE8486666;
 const BY-CALLS = typed[u64](0xFFFF00000FC7);          # what a call may write: x64.isa's caller-saved
 fn asked-for(s: ref[held::State], symbol: u32) -> u32 {
-  unless(target::x64?()) { panic("a thread's variable in a shared object for AArch64 is not found yet"); };
+  if(target::x64?(), asked-by-call(s, symbol), asked-by-descriptor(s, symbol));
+}
+fn asked-by-call(s: ref[held::State], symbol: u32) -> u32 {
   bind { var code = list[u8]; var types = list[u8]; var from = list[u32]; } {
     for k in range(0, 16) { push!(borrow(code), as[u8]((if(k < 8, WHERE-ITS-PAIR-IS, ASK) >> (8 * (k % 8))) & 0xFF)); };
     push!(borrow(types), as[u8](cop::T-I64)); push!(borrow(from), typed[u32](0));
@@ -281,6 +269,24 @@ fn asked-for(s: ref[held::State], symbol: u32) -> u32 {
       to::assembly-fix(s.h, made, typed[u32](12), as[u32](asm::R-PLT32), calls::routine(s, "__tls_get_addr"));
       free!(borrow(code)); free!(borrow(types)); free!(borrow(from));
       to::result(s.h, made, 0);
+    };
+  };
+}
+
+# The same, where a pair of words says whom to ask, how, and what about. Whoever it is
+# leaves in x0 how far from the thread's own place it is, and all but x1 and x30 as they were.
+# adrp x0, :tlsdesc:SYMBOL ; ldr x1, [x0, :tlsdesc_lo12:SYMBOL] ; add x0, x0, :tlsdesc_lo12:SYMBOL
+# .tlsdesccall SYMBOL ; blr x1 ; mrs x1, TPIDR_EL0 ; add x0, x1, x0
+const DESCRIPTOR = "00 00 00 90 01 00 40 F9 00 00 00 91 20 00 3F D6 41 D0 3B D5 20 00 00 8B";
+const TLSDESC = asm::OF-FORMAT + 562;                 # and one more for each instruction, but the call's is
+const TLSDESC-CALL = asm::OF-FORMAT + 569;
+fn asked-by-descriptor(s: ref[held::State], symbol: u32) -> u32 {
+  bind { var code = list[u8]; var given = list[u32]; } {
+    machine::bytes!(DESCRIPTOR, 0, borrow(code));
+    bind { made = machine::placed(s, borrow(given), borrow(code), "", cop::T-I64, "x0 x1 x30"); } {
+      for k in range(0, 4) { to::assembly-fix(s.h, made, as[u32](4 * k), as[u32](if(k < 3, TLSDESC + k, TLSDESC-CALL)), symbol); };
+      free!(borrow(code)); free!(borrow(given));
+      made;
     };
   };
 }

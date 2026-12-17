@@ -1,0 +1,266 @@
+# Calls by another convention than C's on this machine: Windows' on x86-64, one for
+# vectors, an interrupt's. LLVM knows them all, so it writes the two sides of each:
+# for a call, a function that is called C's way and makes it; and for a function, one
+# of its name that is called as it has to be and calls the rest, which is C's. These
+# are in a module of their own, whose code is put with what is compiled here
+# (embedded.pass).
+#
+# So too for C's on x86-64 where a vector of more than 128 bits is passed or given
+# back: that is in one wide register, and here it is in several of 128 bits, which is
+# how the two sides have it between them.
+
+library
+
+use "native-backend.target" as target;
+use "rustc.assembler" as text;
+use "rustc.bridge" as to;
+use "rustc.calls" as calls;
+use "rustc.held" as held;
+use "rustc.llvm" as llvm;
+use "rustc.object" as object;
+
+# ---------------------------------------------------------------- which are C's here
+
+# What LLVM may choose for a function no one outside sees is C's convention here,
+# so a call by it is one only of a function that is here.
+const CONVENTION-C = typed[u32](0);
+const CONVENTION-FAST = typed[u32](8);
+const CONVENTION-COLD = typed[u32](9);
+# System V's by name, on x86-64: C's there.
+const CONVENTION-SYSTEM-V = typed[u32](78);
+# These differ from C's in which registers are kept, and for the last in who gives
+# back the stack: only speed is lost by C's, if both sides have it, so a module
+# that says them is not LLVM's to make.
+const CONVENTION-PRESERVE-MOST = typed[u32](14);
+const CONVENTION-PRESERVE-NONE = typed[u32](21);
+const CONVENTION-TAIL = typed[u32](18);
+fn cs?(how: u32) -> bool = how == CONVENTION-C or (target::x64?() and how == CONVENTION-SYSTEM-V);
+fn as-ours?(how: u32) -> bool = how == CONVENTION-PRESERVE-MOST or how == CONVENTION-PRESERVE-NONE or how == CONVENTION-TAIL;
+fn within?(how: u32) -> bool = how == CONVENTION-FAST or how == CONVENTION-COLD;
+fn foreign?(how: u32) -> bool = not(cs?(how) or as-ours?(how) or within?(how));
+
+# How many of 128 bits a value of type `t` is in between the two sides.
+const PIECE = 128;
+fn pieces(s: ref[held::State], t: ref[llvm::LLVMOpaqueType]) -> i64 =
+  if(llvm::LLVMGetTypeKind(t) != llvm::LLVMVectorTypeKind, 1, let x = held::type-of-number(s, held::llvm-type(s, t)) in if(not(target::x64?()) or x.bytes * 8 <= PIECE, 1, x.bytes * 8 / PIECE));
+fn wide-type?(s: ref[held::State], t: ref[llvm::LLVMOpaqueType]) -> bool = pieces(s, t) > 1;
+# Only code that has such registers passes anything in them.
+fn wide-call?(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue]) -> bool =
+  s.wide and (wide-type?(s, llvm::LLVMTypeOf(i)) or (any k in range(0, as[i64](llvm::LLVMGetNumArgOperands(i))) : wide-type?(s, llvm::LLVMTypeOf(llvm::LLVMGetOperand(i, as[u32](k))))));
+fn wide-function?(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> bool =
+  target::x64?() and (wide-type?(s, llvm::LLVMGetReturnType(llvm::LLVMGlobalGetValueType(f))) or (any k in range(0, as[i64](llvm::LLVMCountParams(f))) : wide-type?(s, llvm::LLVMTypeOf(llvm::LLVMGetParam(f, as[u32](k))))));
+fn foreign-call?(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue]) -> bool = foreign?(llvm::LLVMGetInstructionCallConv(i)) or wide-call?(s, i);
+
+fn function?(v: ref[llvm::LLVMOpaqueValue]) -> bool = llvm::LLVMGetValueKind(v) == llvm::LLVMFunctionValueKind;
+fn void?(t: ref[llvm::LLVMOpaqueType]) -> bool = llvm::LLVMGetTypeKind(t) == llvm::LLVMVoidTypeKind;
+
+# ---------------------------------------------------------------- the module
+
+const CALLS = "stogir.call.";
+const REST = "stogir.rest.";
+
+fn beside(s: ref[held::State]) -> ref[llvm::LLVMOpaqueModule] {
+  when(llvm::no-module?(s.bridges)) { set s.bridges = llvm::beside(s.module); };
+  s.bridges;
+}
+fn pointer(s: ref[held::State]) -> ref[llvm::LLVMOpaqueType] = llvm::LLVMPointerTypeInContext(llvm::LLVMGetModuleContext(s.module), typed[u32](0));
+fn first-of(all: mut[list[ref[llvm::LLVMOpaqueValue]]]) -> ref[ref[llvm::LLVMOpaqueValue]] = if(len(all) == 0, zero[ref[ref[llvm::LLVMOpaqueValue]]], element(all, 0));
+fn builder-in(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> ref[llvm::LLVMOpaqueBuilder] {
+  bind { context = llvm::LLVMGetModuleContext(s.module); } { bind { build = llvm::LLVMCreateBuilderInContext(context); } {
+    llvm::LLVMPositionBuilderAtEnd(build, llvm::LLVMAppendBasicBlockInContext(context, f, llvm::no-name()));
+    build;
+  }; };
+}
+# What is called, where it is said by name: the same name there.
+fn same-there(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> ref[llvm::LLVMOpaqueValue] {
+  bind { known = llvm::LLVMGetNamedFunction(beside(s), llvm::value-name(f)); } {
+    if(not(llvm::nothing?(known)), known, bind { r = llvm::LLVMAddFunction(beside(s), llvm::value-name(f), llvm::LLVMGlobalGetValueType(f)); } {
+      llvm::LLVMSetFunctionCallConv(r, llvm::LLVMGetFunctionCallConv(f));
+      llvm::LLVMSetVisibility(r, if(llvm::LLVMGetLinkage(f) == llvm::LLVMInternalLinkage or llvm::LLVMGetLinkage(f) == llvm::LLVMPrivateLinkage, llvm::LLVMHiddenVisibility, llvm::LLVMGetVisibility(f)));
+      r;
+    });
+  };
+}
+
+# A wide vector as its pieces, the lowest first, and those as one again.
+fn piece-type(s: ref[held::State], t: ref[llvm::LLVMOpaqueType]) -> ref[llvm::LLVMOpaqueType] =
+  if(pieces(s, t) == 1, t, llvm::LLVMVectorType(llvm::LLVMGetElementType(t), llvm::LLVMGetVectorSize(t) / as[u32](pieces(s, t))));
+fn add-types!(s: ref[held::State], types: mut[list[ref[llvm::LLVMOpaqueType]]], t: ref[llvm::LLVMOpaqueType]) -> void {
+  for _j in range(0, pieces(s, t)) { push!(borrow(types), piece-type(s, t)); };
+}
+fn apart!(s: ref[held::State], build: ref[llvm::LLVMOpaqueBuilder], to: mut[list[ref[llvm::LLVMOpaqueValue]]], x: ref[llvm::LLVMOpaqueValue]) -> void {
+  bind { t = llvm::LLVMTypeOf(x); } { bind { n = pieces(s, t); } {
+    if(n == 1, push!(borrow(to), x), bind { lanes = as[i64](llvm::LLVMGetVectorSize(t)) / n; } {
+      for j in range(0, n) { push!(borrow(to), llvm::lanes-of(build, x, x, j * lanes, lanes)); };
+    });
+  }; };
+}
+fn together(build: ref[llvm::LLVMOpaqueBuilder], all: mut[list[ref[llvm::LLVMOpaqueValue]]], from: i64, n: i64) -> ref[llvm::LLVMOpaqueValue] {
+  if(n == 1, all[from], bind { a = together(build, borrow(all), from, n / 2); b = together(build, borrow(all), from + n / 2, n / 2); } {
+    llvm::lanes-of(build, a, b, 0, 2 * as[i64](llvm::LLVMGetVectorSize(llvm::LLVMTypeOf(a))));
+  });
+}
+
+# ---------------------------------------------------------------- calls
+
+# The function that makes call `i`. It is given where the result goes, what is called
+# if that is not said by name, and the arguments.
+fn call!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue]) -> ref[llvm::LLVMOpaqueValue] {
+  bind {
+    callee = llvm::LLVMGetCalledValue(i);
+    n = as[i64](llvm::LLVMGetNumArgOperands(i));
+    name = text::numbered(CALLS, s.bridged);
+    var types = list[ref[llvm::LLVMOpaqueType]];
+    var args = list[ref[llvm::LLVMOpaqueValue]];
+  } {
+    set s.bridged = s.bridged + 1;
+    bind { before = if(function?(callee), 1, 2); from = llvm::LLVMGetBasicBlockParent(llvm::LLVMGetInstructionParent(i)); said = llvm::kept-name(name); } {
+      for k in range(0, before) { push!(borrow(types), pointer(s)); };
+      for k in range(0, n) { add-types!(s, borrow(types), llvm::LLVMTypeOf(llvm::LLVMGetOperand(i, as[u32](k)))); };
+      bind { f = llvm::LLVMAddFunction(beside(s), said, llvm::LLVMFunctionType(llvm::LLVMVoidTypeInContext(llvm::LLVMGetModuleContext(s.module)), element(borrow(types), 0), as[u32](len(types)), typed[i32](0))); var given = list[ref[llvm::LLVMOpaqueValue]]; } {
+        for k in range(0, len(types)) { push!(borrow(given), llvm::LLVMGetParam(f, as[u32](k))); };
+        llvm::LLVMSetVisibility(f, llvm::LLVMHiddenVisibility);
+        llvm::same-text!(f, from, "target-cpu");
+        llvm::same-text!(f, from, "target-features");
+        llvm::say-value!(f, "uwtable", UNWINDS);
+        bind { build = builder-in(s, f); } {
+          bind { var at = before; } {
+            for k in range(0, n) {
+              bind { m = pieces(s, llvm::LLVMTypeOf(llvm::LLVMGetOperand(i, as[u32](k)))); } { push!(borrow(args), together(build, borrow(given), at, m)); set at = at + m; };
+            };
+          };
+          bind { x = llvm::LLVMBuildCall2(build, llvm::LLVMGetCalledFunctionType(i), if(function?(callee), same-there(s, callee), llvm::LLVMGetParam(f, typed[u32](1))), first-of(borrow(args)), as[u32](n), llvm::no-name()); } {
+            llvm::LLVMSetInstructionCallConv(x, llvm::LLVMGetInstructionCallConv(i));
+            for k in range(0, n + 1) { llvm::same-of-call!(x, i, k); };
+            unless(void?(llvm::LLVMTypeOf(i))) { llvm::LLVMSetAlignment(llvm::LLVMBuildStore(build, x, llvm::LLVMGetParam(f, typed[u32](0))), typed[u32](1)); };
+          };
+          llvm::LLVMBuildRetVoid(build);
+          llvm::LLVMDisposeBuilder(build);
+        };
+        held::symbols-set!(s, llvm::address-of(f), calls::routine(s, name));
+        free!(borrow(types)); free!(borrow(args)); free!(borrow(given));
+        f;
+      };
+    };
+  };
+}
+const UNWINDS = typed[u64](2);      # tables for every instruction, as rustc asks for
+
+# ---------------------------------------------------------------- functions
+
+# Before anything is read: each function of another convention gives its name and who
+# calls it to a declaration, which the other module defines, and is C's itself.
+fn begin!(s: ref[held::State]) -> void {
+  bind { var f = llvm::LLVMGetFirstFunction(s.module); var all = list[ref[llvm::LLVMOpaqueValue]]; } {
+    while(not(llvm::nothing?(f))) {
+      when(llvm::LLVMGetIntrinsicID(f) == typed[u32](0) and (foreign?(llvm::LLVMGetFunctionCallConv(f)) or wide-function?(s, f)) and llvm::LLVMIsDeclaration(f) == typed[i32](0) and llvm::LLVMGetLinkage(f) != llvm::LLVMAvailableExternallyLinkage) { push!(borrow(all), f); };
+      set f = llvm::LLVMGetNextFunction(f);
+    };
+    for x in all { turn!(s, x); };
+    free!(borrow(all));
+  };
+}
+fn turn!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {
+  bind { name = text::copied(llvm::name-text(f)); how = llvm::LLVMGetFunctionCallConv(f); linkage = llvm::LLVMGetLinkage(f); seen = llvm::LLVMGetVisibility(f); type = llvm::LLVMGlobalGetValueType(f); } {
+    bind { rest = text::numbered(REST, len(s.turned)); kept = llvm::kept-name(name); } {
+      llvm::rename!(f, rest);
+      bind { stands = llvm::LLVMAddFunction(s.module, kept, type); enters = llvm::LLVMAddFunction(beside(s), kept, type); within = llvm::LLVMAddFunction(beside(s), llvm::kept-name(rest), between(s, type)); } {
+        llvm::LLVMSetFunctionCallConv(stands, how);
+        llvm::LLVMReplaceAllUsesWith(f, stands);
+        llvm::LLVMSetVisibility(within, llvm::LLVMHiddenVisibility);
+        enter!(s, f, enters, within, type, between(s, type));
+        llvm::LLVMSetFunctionCallConv(enters, how);
+        llvm::LLVMSetLinkage(enters, linkage);
+        llvm::LLVMSetVisibility(enters, seen);
+        llvm::LLVMSetFunctionCallConv(f, CONVENTION-C);
+        llvm::LLVMSetLinkage(f, llvm::LLVMInternalLinkage);
+        # The other module is the only one to call it, perhaps.
+        held::facts-known-set!(s, llvm::address-of(f), typed[u32](1));
+        push!(borrow(s.turned), make held::Turned { of = f; stands = stands; how = how; linkage = linkage; seen = seen; });
+      };
+    };
+  };
+}
+# The type of the rest as the other side has it.
+fn between(s: ref[held::State], type: ref[llvm::LLVMOpaqueType]) -> ref[llvm::LLVMOpaqueType] {
+  bind { n = as[i64](llvm::LLVMCountParamTypes(type)); gives = llvm::LLVMGetReturnType(type); var were = list[ref[llvm::LLVMOpaqueType]]; var are = list[ref[llvm::LLVMOpaqueType]]; } {
+    for _k in range(0, n) { push!(borrow(were), gives); };
+    when(n > 0) { llvm::LLVMGetParamTypes(type, element(borrow(were), 0)); };
+    for t in were { add-types!(s, borrow(are), t); };
+    bind { m = len(are); } {
+      when(wide-type?(s, gives)) { add-types!(s, borrow(are), gives); };
+      when(len(are) == 0) { push!(borrow(are), gives); };
+      bind { r = llvm::LLVMFunctionType(if(wide-type?(s, gives), llvm::LLVMStructTypeInContext(llvm::LLVMGetModuleContext(s.module), element(borrow(are), min(m, len(are) - 1)), as[u32](pieces(s, gives)), typed[i32](0)), gives),
+                                        element(borrow(are), 0), as[u32](m), llvm::LLVMIsFunctionVarArg(type)); } {
+        free!(borrow(were)); free!(borrow(are));
+        r;
+      };
+    };
+  };
+}
+# What has the name: it is given its arguments as it has to be, and gives them on.
+# Those without a name it has in order, and gives on where they are.
+fn enter!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], enters: ref[llvm::LLVMOpaqueValue], within: ref[llvm::LLVMOpaqueValue], type: ref[llvm::LLVMOpaqueType], inside: ref[llvm::LLVMOpaqueType]) -> void {
+  bind { n = as[i64](llvm::LLVMCountParams(f)); build = builder-in(s, enters); more = llvm::LLVMIsFunctionVarArg(type) != typed[i32](0); var args = list[ref[llvm::LLVMOpaqueValue]]; } {
+    bind { var at = 1; gives = llvm::LLVMGetReturnType(type); } {
+      for k in range(0, n + 1) {
+        llvm::same-of-function!(enters, f, k);
+        # What is in pieces has nothing said of it.
+        bind { m = pieces(s, if(k == 0, gives, llvm::LLVMTypeOf(llvm::LLVMGetParam(f, as[u32](max(k, 1) - 1))))); } {
+          when(m == 1) { llvm::same-in-function!(within, if(k == 0, 0, at), f, k); };
+          when(k > 0) { set at = at + m; };
+        };
+      };
+    };
+    llvm::same-text!(enters, f, "target-cpu");
+    llvm::same-text!(enters, f, "target-features");
+    llvm::say-value!(enters, "uwtable", UNWINDS);
+    for k in range(0, n) { apart!(s, build, borrow(args), llvm::LLVMGetParam(enters, as[u32](k))); };
+    when(more) {
+      bind { room = llvm::LLVMBuildAlloca(build, pointer(s), llvm::no-name()); } {
+        llvm::start-unnamed!(build, beside(s), room);
+        push!(borrow(args), llvm::LLVMBuildLoad2(build, pointer(s), room, llvm::no-name()));
+      };
+    };
+    bind { x = llvm::LLVMBuildCall2(build, inside, within, first-of(borrow(args)), as[u32](len(args)), llvm::no-name()); m = pieces(s, llvm::LLVMGetReturnType(type)); } {
+      for k in range(0, as[i64](llvm::LLVMCountParams(within)) + 1) { llvm::same-for-call!(x, within, k); };
+      choose {
+        m > 1 => bind { var all = list[ref[llvm::LLVMOpaqueValue]]; } {
+          for j in range(0, m) { push!(borrow(all), llvm::LLVMBuildExtractValue(build, x, as[u32](j), llvm::no-name())); };
+          llvm::LLVMBuildRet(build, together(build, borrow(all), 0, m));
+          free!(borrow(all));
+        };
+        void?(llvm::LLVMTypeOf(x)) => do { llvm::LLVMBuildRetVoid(build); };
+        else => do { llvm::LLVMBuildRet(build, x); };
+      };
+    };
+    llvm::LLVMDisposeBuilder(build);
+    free!(borrow(args));
+  };
+}
+# Whether `f` is what is left of such a function.
+fn turned?(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> bool = (any k in range(0, len(s.turned)) : s.turned[k].of == f);
+
+# Once all is read: the other module's code.
+fn make!(s: ref[held::State]) -> void {
+  unless(llvm::no-module?(s.bridges)) {
+    bind { o = address(s, bridge); } { bind { wrong = text::written(s.bridges, text::triple(s.module), s.cpu, s.features, address(o, file)); } {
+      if(len(wrong) > 0, held::fault!(s, wrong, llvm::nothing()), do { object::read!(o); });
+    }; };
+  };
+}
+# The program is as it was, whoever compiles it.
+fn end!(s: ref[held::State]) -> void {
+  for x in s.turned {
+    bind { name = text::copied(llvm::name-text(x.stands)); } {
+      llvm::LLVMReplaceAllUsesWith(x.stands, x.of);
+      llvm::LLVMDeleteFunction(x.stands);
+      llvm::rename!(x.of, name);
+      llvm::LLVMSetFunctionCallConv(x.of, x.how);
+      llvm::LLVMSetLinkage(x.of, x.linkage);
+      llvm::LLVMSetVisibility(x.of, x.seen);
+      text::forget(name);
+    };
+  };
+  unless(llvm::no-module?(s.bridges)) { llvm::LLVMDisposeModule(s.bridges); };
+}

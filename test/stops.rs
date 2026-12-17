@@ -2,7 +2,7 @@
 // is one that the compiler may take not to be.
 #![feature(core_intrinsics)]
 #![allow(internal_features)]
-use std::intrinsics::abort;
+use std::intrinsics::abort_immediate as abort;
 
 #[inline(never)]
 fn few(x: u32) -> u32 {

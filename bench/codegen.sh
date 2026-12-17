@@ -3,6 +3,7 @@
 # codegen.sh [APP-PROFILE:LEVEL...]; SKIP_LLVM=1 reuses the last LLVM numbers.
 set -euo pipefail
 source "$(dirname "$0")/../env.sh"
+use_llvm
 out="$(cd "$build/.." && pwd)"
 replay="$build/night/replay"; "$root/bench/tools.sh" replay "$replay"
 sets=("$@"); [[ $# == 0 ]] && sets=(tokio-release:3 brotli-release:3 corpus-release:3 regex-release:3 tokio-debug:0 brotli-debug:0 corpus-debug:0 regex-debug:0 tokio-release:1)

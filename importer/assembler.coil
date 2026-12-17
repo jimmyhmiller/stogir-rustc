@@ -11,38 +11,73 @@
 (cimport "llvm-c/Core.h" :use [
   LLVMContextCreate LLVMContextDispose LLVMContextSetDiagnosticHandler LLVMGetDiagInfoDescription LLVMGetDiagInfoSeverity LLVMDSError
   LLVMModuleCreateWithNameInContext LLVMDisposeModule LLVMSetTarget LLVMSetModuleInlineAsm2 LLVMGetTarget LLVMDisposeMessage
-  LLVMGetBufferStart LLVMGetBufferSize LLVMDisposeMemoryBuffer
-  LLVMGetInlineAsmAsmString LLVMGetInlineAsmConstraintString LLVMGetInlineAsmCanUnwind LLVMGetModuleInlineAsm
+  LLVMCreateMemoryBufferWithMemoryRangeCopy LLVMGetBufferStart LLVMGetBufferSize LLVMDisposeMemoryBuffer
+  LLVMGetInlineAsmAsmString LLVMGetInlineAsmConstraintString LLVMGetInlineAsmCanUnwind LLVMGetInlineAsmDialect LLVMInlineAsmDialectATT LLVMAppendModuleInlineAsm LLVMGetModuleContext
   LLVMGetCallBrDefaultDest LLVMGetCallBrNumIndirectDests LLVMGetCallBrIndirectDest])
+(cimport "llvm-c/IRReader.h" :use [LLVMParseIRInContext])
 (cimport "llvm-c/TargetMachine.h" :use [
   LLVMGetTargetFromTriple LLVMCreateTargetMachine LLVMDisposeTargetMachine LLVMTargetMachineEmitToMemoryBuffer
-  LLVMCodeGenLevelNone LLVMRelocPIC LLVMCodeModelDefault LLVMObjectFile])
+  LLVMCodeGenLevelNone LLVMCodeGenLevelDefault LLVMRelocPIC LLVMCodeModelDefault LLVMObjectFile])
 (cimport "llvm-c/Disassembler.h" :use [
   LLVMCreateDisasmCPUFeatures LLVMDisasmDispose LLVMDisasmInstruction LLVMOpInfo1 LLVMDisassembler_ReferenceType_In_Branch])
 (extern LLVMInitializeAArch64Disassembler :cc (cc/NativeCc::C) [] (-> void))
+(extern LLVMInitializeX86Disassembler :cc (cc/NativeCc::C) [] (-> void))
 
 (defn text-in [(p (ptr i8)) (n u64)] (-> String)
   (String::copy (malloc-allocator) (slice::new (cast (ptr u8) p) (cast i64 n))))
 (defn asm-text [(v (ptr llvm/LLVMOpaqueValue))] (-> String) (let [(mut n) (: 0 u64) p (LLVMGetInlineAsmAsmString v (mut n))] (text-in p n)))
 (defn constraints [(v (ptr llvm/LLVMOpaqueValue))] (-> String) (let [(mut n) (: 0 u64) p (LLVMGetInlineAsmConstraintString v (mut n))] (text-in p n)))
 (defn unwinds? [(v (ptr llvm/LLVMOpaqueValue))] (-> bool) (!= (LLVMGetInlineAsmCanUnwind v) 0))
-(defn module-text [(m (ptr llvm/LLVMOpaqueModule))] (-> String) (let [(mut n) (: 0 u64) p (LLVMGetModuleInlineAsm m (mut n))] (text-in p n)))
+;;; Whether registers are said with `%` before them, where there are two ways.
+(defn signed? [(v (ptr llvm/LLVMOpaqueValue))] (-> bool) (= (LLVMGetInlineAsmDialect v) LLVMInlineAsmDialectATT))
 (defn triple [(m (ptr llvm/LLVMOpaqueModule))] (-> String) (str/from-cstr (LLVMGetTarget m)))
 
 ;;; Text being put together.
-(defn add! [(out (mut (ArrayList u8))) (text String)] (-> void) (for b (cast (slice u8) text) (push! (mut out) b)))
+(defn add! [(out (mut (ArrayList u8))) (text String)] (-> void) (for [b (cast (slice u8) text)] (push! (mut out) b)))
 (defn add-number! [(out (mut (ArrayList u8))) (n i64)] (-> void)
   (let [text (str/format (malloc-allocator) "{}" n)] (add! (mut out) text) (String::free! (malloc-allocator) text)))
+(defn copied [(text String)] (-> String) (String::copy (malloc-allocator) (cast (slice u8) text)))
+(defn numbered [(name String) (n i64)] (-> String) (str/format (malloc-allocator) "{}{}" name n))
+;;; Text of LLVM's, which is let go.
+(defn take! [(out (mut (ArrayList u8))) (text (ptr i8))] (-> void) (add! (mut out) (str/from-cstr text)) (LLVMDisposeMessage text))
 (defn keep! [(out (mut (ArrayList u8))) (from (ptr u8)) (n i64)] (-> void) (extend! (mut out) from n))
 (defn made [(out (mut (ArrayList u8)))] (-> String) (String::copy (malloc-allocator) (slice out)))
 (defn forget [(text String)] (-> void) (String::free! (malloc-allocator) text))
 (defn digit? [(b u8)] (-> bool) (and (>= b #\0) (<= b #\9)))
+(defn digit-at? [(text String) (i i64)] (-> bool) (and (>= i 0) (< i (len text)) (digit? (byte-at text i))))
 (defn at [(text String) (i i64)] (-> i64) (if (< i (len text)) (cast i64 (byte-at text i)) 0))
 (defn piece [(text String) (from i64) (to i64)] (-> String) (sub text from to))
+;;; Where the next `c` is from `from` on, or the end.
+(defn past [(text String) (from i64) (c i64)] (-> i64)
+  (let [(mut k) from] (while (and (< k (len text)) (!= (at text k) c)) (set! k (+ k 1))) k))
 (defn number-in [(text String)] (-> i64)
-  (let [(mut n) 0] (for b (cast (slice u8) text) (set! n (+ (* n 10) (cast i64 (- b #\0))))) n))
+  (let [(mut n) 0] (for [b (cast (slice u8) text)] (set! n (+ (* n 10) (cast i64 (- b #\0))))) n))
+;;; What spaces divide, by number.
+(defn words-in [(text String)] (-> i64)
+  (let [(mut n) 0 (mut k) 0]
+    (while (< k (len text))
+      (while (and (< k (len text)) (= (at text k) 32)) (set! k (+ k 1)))
+      (when (< k (len text)) (set! n (+ n 1)) (set! k (past text k 32))))
+    n))
+(defn word-of [(text String) (i i64)] (-> String)
+  (let [(mut n) 0 (mut k) 0 (mut found) ""]
+    (while (< k (len text))
+      (while (and (< k (len text)) (= (at text k) 32)) (set! k (+ k 1)))
+      (let [from k]
+        (set! k (past text k 32))
+        (when (and (< from k) (= n i)) (set! found (sub text from k)))
+        (set! n (+ n 1))))
+    found))
+(defn hexadecimal [(text String)] (-> i64)
+  (let [(mut n) 0]
+    (for [b (cast (slice u8) text)]
+      (unless (or (digit? b) (and (>= b #\A) (<= b #\F))) (panic "{} is no byte" text))
+      (set! n (+ (* n 16) (cast i64 (if (digit? b) (- b #\0) (+ (- b #\A) (: 10 u8)))))))
+    n))
+;;; Three texts as one, which is kept.
+(defn joined [(a String) (b String) (c String)] (-> String) (str/format (malloc-allocator) "{}{}{}" a b c))
 (defn digits? [(text String)] (-> bool)
-  (let [(mut ok) (> (len text) 0)] (for b (cast (slice u8) text) (when (not (digit? b)) (set! ok false))) ok))
+  (let [(mut ok) (> (len text) 0)] (for [b (cast (slice u8) text)] (when (not (digit? b)) (set! ok false))) ok))
 (defn blank? [(text String)] (-> bool) (= (len (trim text)) 0))
 
 ;;; The first complaint, kept for whoever asked.
@@ -56,31 +91,97 @@
 ;;; `text` for `triple`, with what the machine `cpu` has and `features` say, as
 ;;; an object file added to `out`. Nothing, or what is wrong with it.
 (defn assemble [(text String) (triple String) (cpu String) (features String) (out (mut (ArrayList u8)))] (-> String)
+  (object-of (cast (slice u8) text) false triple cpu features (mut out)))
+;;; The same of a module in LLVM's own language.
+(defn compile [(text (slice u8)) (triple String) (cpu String) (features String) (out (mut (ArrayList u8)))] (-> String)
+  (object-of text true triple cpu features (mut out)))
+(defn object-of [(bytes (slice u8)) (module bool) (triple String) (cpu String) (features String) (out (mut (ArrayList u8)))] (-> String)
   (let [context (LLVMContextCreate)
-        m (LLVMModuleCreateWithNameInContext c"assembly" context)
-        for-triple (llvm/kept-name triple) for-cpu (llvm/kept-name cpu) for-features (llvm/kept-name features)
-        (mut complaint) (Complaint :text "" :wrong false)
+        m (if module (module-read bytes context) (LLVMModuleCreateWithNameInContext c"assembly" context))]
+    (unless module
+      (let [for-triple (llvm/kept-name triple)] (LLVMSetTarget m for-triple) (llvm/forget for-triple))
+      (LLVMSetModuleInlineAsm2 m (cast (ptr i8) (data bytes)) (cast u64 (len bytes))))
+    (let [wrong (object-from m module context triple cpu features (mut out))]
+      (LLVMDisposeModule m)
+      (LLVMContextDispose context)
+      wrong)))
+;;; Of a module alone in its context.
+(defn object-from [(m (ptr LLVMOpaqueModule)) (module bool) (context (ptr LLVMOpaqueContext)) (triple String) (cpu String) (features String) (out (mut (ArrayList u8)))] (-> String)
+  (let [(mut complaint) (Complaint :text "" :wrong false)]
+    (LLVMContextSetDiagnosticHandler context (fnptr-of complained) (primitive/cast (ptr i8) (mut complaint)))
+    (let [wrong (emitted m module triple cpu features (mut out))]
+      (if (.wrong complaint) (.text complaint) wrong))))
+;;; The object file of a module that is there, and what was wrong with it.
+(defn written [(m (ptr llvm/LLVMOpaqueModule)) (triple String) (cpu String) (features String) (out (mut (ArrayList u8)))] (-> String)
+  (emitted (primitive/cast (ptr LLVMOpaqueModule) m) true triple cpu features (mut out)))
+(defn emitted [(m (ptr LLVMOpaqueModule)) (module bool) (triple String) (cpu String) (features String) (out (mut (ArrayList u8)))] (-> String)
+  (let [for-triple (llvm/kept-name triple) for-cpu (llvm/kept-name cpu) for-features (llvm/kept-name features)
+        (mut wrong) ""
         (mut target) (cast (ptr LLVMTarget) 0)
         (mut message) (cast (ptr i8) 0)
-        (mut object) (cast (ptr LLVMOpaqueMemoryBuffer) 0)
-        bytes (cast (slice u8) text)]
-    (LLVMContextSetDiagnosticHandler context (fnptr-of complained) (primitive/cast (ptr i8) (mut complaint)))
-    (LLVMSetTarget m for-triple)
-    (LLVMSetModuleInlineAsm2 m (cast (ptr i8) (data bytes)) (cast u64 (len text)))
+        (mut object) (cast (ptr LLVMOpaqueMemoryBuffer) 0)]
     (when (!= (LLVMGetTargetFromTriple for-triple (mut target) (mut message)) 0)
       (panic "LLVM has no assembler for {}: {}" triple (str/from-cstr message)))
-    (let [machine (LLVMCreateTargetMachine target for-triple for-cpu for-features LLVMCodeGenLevelNone LLVMRelocPIC LLVMCodeModelDefault)
+    (let [machine (LLVMCreateTargetMachine target for-triple for-cpu for-features (if module LLVMCodeGenLevelDefault LLVMCodeGenLevelNone) LLVMRelocPIC LLVMCodeModelDefault)
           failed (!= (LLVMTargetMachineEmitToMemoryBuffer machine m LLVMObjectFile (mut message) (mut object)) 0)]
       (cond
-        failed (unless (.wrong complaint) (set! complaint (Complaint :text (llvm/taken message) :wrong true)))
+        failed (set! wrong (llvm/taken message))
         :else
           (do (extend! (mut out) (cast (ptr u8) (LLVMGetBufferStart object)) (cast i64 (LLVMGetBufferSize object)))
               (LLVMDisposeMemoryBuffer object)))
       (LLVMDisposeTargetMachine machine))
-    (LLVMDisposeModule m)
-    (LLVMContextDispose context)
     (llvm/forget for-triple) (llvm/forget for-cpu) (llvm/forget for-features)
-    (if (.wrong complaint) (.text complaint) "")))
+    wrong))
+
+;;; Assembly that is a module's own is a list in it, each entry text with the machine
+;;; and the features it is for. The C interface reads a list of one, and only its text.
+;;; So the list is lent to a module with nothing else in it, whose object file is the
+;;; assembly's. Where a module keeps it is learnt, of one that is given its first entry:
+;;; an address, which was of what is behind the list, and then how many there are.
+(const LONGEST 32)
+(defn word-at [(m (ptr LLVMOpaqueModule)) (k i64)] (-> (ptr u64)) (primitive/index (primitive/cast (ptr u64) m) k))
+(defn entries [(m (ptr LLVMOpaqueModule)) (place i64)] (-> i64) (cast i64 (& (load (word-at m (+ place 1))) (: 0xFFFFFFFF u64))))
+(defn assembly-place [(context (ptr LLVMOpaqueContext))] (-> i64)
+  (let [m (LLVMModuleCreateWithNameInContext c"place" context)
+        (mut before) (ArrayList::new [u64] (malloc-allocator))
+        (mut place) 0]
+    (defer (free! (mut before)))
+    (for [k (range 0 LONGEST)] (push! (mut before) (load (word-at m k))))
+    (LLVMAppendModuleInlineAsm m c"\n" (: 1 u64))
+    (while (and (< place (- LONGEST 1))
+                (not (and (= (get before place) (primitive/cast u64 (word-at m (+ place 2)))) (= (get before (+ place 1)) (: 0 u64))
+                          (!= (load (word-at m place)) (get before place)) (= (entries m place) 1))))
+      (set! place (+ place 1)))
+    (when (= place (- LONGEST 1)) (panic "where LLVM keeps a module's assembly is not known"))
+    (LLVMDisposeModule m)
+    place))
+;;; The object file of module `of`'s assembly added to `out`, which gets nothing if
+;;; there is none; and what is wrong with it, or nothing.
+(defn module-assembled [(of (ptr llvm/LLVMOpaqueModule)) (triple String) (cpu String) (features String) (out (mut (ArrayList u8)))] (-> String)
+  (let [from (primitive/cast (ptr LLVMOpaqueModule) of)
+        place (assembly-place (LLVMGetModuleContext from))]
+    (if (= (entries from place) 0) ""
+        (let [context (LLVMContextCreate)
+              m (LLVMModuleCreateWithNameInContext c"assembly" context)
+              for-triple (llvm/kept-name triple)
+              own (load (word-at m place)) none (load (word-at m (+ place 1)))]
+          (LLVMSetTarget m for-triple) (llvm/forget for-triple)
+          (store! (word-at m place) (load (word-at from place)))
+          (store! (word-at m (+ place 1)) (load (word-at from (+ place 1))))
+          (let [wrong (object-from m false context triple cpu features (mut out))]
+            (store! (word-at m place) own)
+            (store! (word-at m (+ place 1)) none)
+            (LLVMDisposeModule m)
+            (LLVMContextDispose context)
+            wrong)))))
+
+(defn module-read [(bytes (slice u8)) (context (ptr LLVMOpaqueContext))] (-> (ptr LLVMOpaqueModule))
+  (let [(mut m) (cast (ptr LLVMOpaqueModule) 0)
+        (mut message) (cast (ptr i8) 0)
+        buffer (LLVMCreateMemoryBufferWithMemoryRangeCopy (cast (ptr i8) (data bytes)) (cast u64 (len bytes)) c"aside")]
+    (when (!= (LLVMParseIRInContext context buffer (mut m) (mut message)) 0)
+      (panic "LLVM does not read what was written for it: {}\n{}" (str/from-cstr message) (cast String bytes)))
+    m))
 
 (defn at-byte [(b (ptr u8)) (n i64)] (-> i64) (cast i64 (primitive/load (primitive/index b n))))
 (defn at-word [(b (ptr u8)) (n i64)] (-> i64)
@@ -98,6 +199,7 @@
   [(machine (ptr i8))
    (symbol (ptr i8))           ; whose address the instruction in hand has, or null: that and
    (plus i64) (kind i64)       ; this many bytes, as LLVM's number for how says (its VariantKind)
+   (place i64)                 ; how far into the instruction it is, or -1 if it can be in one place only
    (label (ptr i8))            ; what is at the place it goes to, or null
    (to i64)                    ; where it goes to, or -1
    (line (ArrayList u8))])
@@ -105,7 +207,7 @@
 (defn tells-symbol :cc (cc/NativeCc::C) [(from (ptr i8)) (pc u64) (offset u64) (size u64) (whole u64) (kind i32) (to (ptr i8))] (-> i32)
   (let [r (primitive/cast (ptr Reader) from)
         o (primitive/cast (ptr LLVMOpInfo1) to)]
-    (if (or (= kind 0) (= (.symbol r) (cast (ptr i8) 0)))
+    (if (or (= kind 0) (= (.symbol r) (cast (ptr i8) 0)) (and (>= (.place r) 0) (!= (.place r) (cast i64 offset))))
         (: 0 i32)
         (do (set! (.. o AddSymbol Present) (: 1 u64))
             (set! (.. o AddSymbol Name) (.symbol r))
@@ -120,10 +222,11 @@
     (if branch (do (set! (.to r) (cast i64 place)) (.label r)) (cast (ptr i8) 0))))
 
 (defn reader [(triple String) (cpu String) (features String)] (-> (ptr Reader))
-  (LLVMInitializeAArch64Disassembler)
+  (if (starts-with? triple "x86_64") (LLVMInitializeX86Disassembler) (LLVMInitializeAArch64Disassembler))
   (let [r (alloc/box! (malloc-allocator) Reader (zeroed Reader))
         for-triple (llvm/kept-name triple) for-cpu (llvm/kept-name cpu) for-features (llvm/kept-name features)]
     (set! (.line r) (ArrayList::new [u8] (malloc-allocator)))
+    (set! (.place r) -1)
     (set! (.machine r) (primitive/cast (ptr i8)
       (LLVMCreateDisasmCPUFeatures for-triple for-cpu for-features (primitive/cast (ptr i8) r) (: 1 i32) (fnptr-of tells-symbol) (fnptr-of tells-label))))
     (when (= (.machine r) (cast (ptr i8) 0)) (panic "LLVM reads no machine code for {}" triple))
@@ -144,6 +247,11 @@
     (cast i64 (LLVMDisasmInstruction (.machine r) b (cast u64 most) (cast u64 place)
                                      (primitive/cast (ptr i8) (elem (mut (.line r)) 0)) (cast u64 (len (.line r)))))))
 (defn line-read [(r (ptr Reader))] (-> String) (str/from-cstr (primitive/cast (ptr i8) (elem (mut (.line r)) 0))))
+;;; Whether LLVM was told to say x86-64's instructions as Intel does: `mov ecx, eax`.
+(defn intels? [(r (ptr Reader))] (-> bool)
+  (let [(mut move) (: 0xC189 u16)]
+    (read-instruction! r (primitive/cast (ptr u8) (mut move)) 2 0)
+    (not (contains? (line-read r) "%"))))
 (defn text-length [(p (ptr i8))] (-> i64) (if (= p (cast (ptr i8) 0)) 0 (len (str/from-cstr p))))
 
 ;;; A name, with its number if that is not -1, or a label by its, as C has text:
@@ -161,12 +269,14 @@
   (push! (mut room) (: 0 u8))
   (primitive/cast (ptr i8) (elem (mut room) 0)))
 
+;;; Where `what` is in `text`, or -1.
+(defn place-of [(text String) (what String)] (-> i64) (match (find text what) (Some [k] (cast i64 k)) (None [] -1)))
 ;;; The text in `room`, while it is there.
 (defn view [(room (mut (ArrayList u8)))] (-> String) (cast String (slice room)))
 ;;; Which of `names` another has too.
 (defn note-repeated! [(names (mut (ArrayList String))) (repeated (mut (ArrayList bool)))] (-> void)
   (let [(mut first) (HashMap::new [String i64] (malloc-allocator))]
-    (for k (range 0 (len names))
+    (for [k (range 0 (len names))]
       (let [slot (get-or-put! (mut first) (get names k))]
         (push! (mut repeated) (.found slot))
         (if (.found slot) (set! (mut repeated) (load (.value slot)) true) (store! (.value slot) k))))
@@ -177,15 +287,16 @@
   (let [(mut k) 1] (while (>= (at-byte b (+ n (- k 1))) 128) (set! k (+ k 1))) k))
 (defn unsigned-at [(b (ptr u8)) (n i64)] (-> i64)
   (let [(mut r) 0]
-    (for k (range 0 (min (length-at b n) 9)) (set! r (| r (<< (& (at-byte b (+ n k)) 127) (* 7 k)))))
+    (for [k (range 0 (min (length-at b n) 9))] (set! r (| r (<< (& (at-byte b (+ n k)) 127) (* 7 k)))))
     r))
 (defn signed-at [(b (ptr u8)) (n i64)] (-> i64)
   (let [bits (* 7 (length-at b n)) r (unsigned-at b n)]
     (if (and (< bits 63) (!= (& r (<< 1 (- bits 1))) 0)) (- r (<< 1 bits)) r)))
 
-;;; In what order registers are taken for assembly's operands: first those no one
-;;; else is likely to want, then those that have to be saved, and then what the
-;;; code around may use of its own. The platform has x18, LLVM takes no x19 for an
-;;; operand, and x29 is the frame's.
-(const GENERALS [9 10 11 12 13 14 8 7 6 5 4 3 2 1 0 20 21 22 23 24 25 26 27 28 30 15 16 17])
-(const VECTORS [16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 7 6 5 4 3 2 1 0 8 9 10 11 12 13 14 15 31])
+;;; What registers.pass says of registers: in what order they are given out, and the
+;;; names of x86-64's first eight, where they are 16 bits.
+(const A64-GENERALS [9 10 11 12 13 14 8 7 6 5 4 3 2 1 0 20 21 22 23 24 25 26 27 28 30 15 16 17])
+(const A64-VECTORS [16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 7 6 5 4 3 2 1 0 8 9 10 11 12 13 14 15 31])
+(const X64-GENERALS [1 2 0 8 9 6 7 12 13 14 15 11 10])
+(const X64-VECTORS [14 13 12 11 10 9 8 7 6 5 4 3 2 1 0 15])
+(def NAMES ["ax" "cx" "dx" "bx" "sp" "bp" "si" "di"])

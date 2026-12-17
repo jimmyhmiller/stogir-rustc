@@ -1,18 +1,23 @@
-# A Mach-O object file, as the assembler makes one: its sections, its symbols, and
-# where its bytes hold what the linker puts there.
+# An object file, Mach-O or ELF, as the assembler makes one: its sections, its
+# symbols, and where its bytes hold what the linker puts there.
 
 library
 
+use "rustc.objects" as objects;
 use "rustc.assembler" as bytes;
 
 record Part {
   segment: String;
   name: String;
-  flags: i64;
+  flags: i64;     # as the file format says them; of ELF in the way of objects.pass
+  zeros: bool;    # which the file does not have
   align: i64;     # in bytes
   address: i64;   # where the file says it is, which symbols' places count from
   size: i64;
   at: i64;        # its contents in the file, unless it has none
+  entry: i64;     # how large each thing in it is, if that is said
+  group: i64;     # of ELF: the symbol that names the group it is in, + 1, and
+  once: bool;     # whether the linker keeps one of several
 }
 record Symbol {
   name: String;
@@ -23,8 +28,14 @@ record Symbol {
   optional: bool; # nothing need define it
   hidden: bool;
   kept: bool;     # by the linker, though nothing refers to it
+  within: bool;   # something, which it does not divide
+  size: i64;      # if that is said
+  thread: bool;   # each thread has its own
+  type: i64;      # of ELF: what is there, and who sees it
+  seen: i64;
 }
-# How a word holds what it names, by the file format's own numbers.
+# How a word holds what it names, by Mach-O's numbers; those of ELF are OF-FORMAT more.
+const OF-FORMAT = objects::OF-FORMAT;
 const FIX-ADDRESS = 0;
 const FIX-DIFFERENCE = 1;
 const FIX-BRANCH = 2;
@@ -47,6 +58,7 @@ record Fix {
 }
 record Object {
   file: list[u8];
+  elf: bool;
   parts: list[Part];
   symbols: list[Symbol];
   fixes: list[Fix];
@@ -66,17 +78,24 @@ const NOT-DEFINED = 0;
 const TYPE = 0x0E;
 const IN-PART = 0x0E;
 const KEPT = 0x20;
+const ALTERNATE = 0x200;
 const WEAK = 0x80;
 const OPTIONAL = 0x40;
 const NO-CONTENTS = 1;
 
 fn part-at(o: ref[Object], k: i64) -> ref[Part] = element(address(o, parts), k);
 fn contents(o: ref[Object], p: ref[Part]) -> ref[u8] = element(address(o, file), p.at);
-fn empty?(p: ref[Part]) -> bool = (p.flags & 255) == NO-CONTENTS;
+fn empty?(p: ref[Part]) -> bool = p.zeros;
 
 fn read!(o: ref[Object]) -> void {
+  bind { magic = bytes::at-word(element(address(o, file), 0), 0); } { choose {
+    magic == MAGIC => read-macho!(o);
+    magic == ELF-MAGIC => read-elf!(o);
+    else => panic("the assembler made no object file that is known");
+  }; };
+}
+fn read-macho!(o: ref[Object]) -> void {
   bind { b = element(address(o, file), 0); var at = 32; } {
-    unless(bytes::at-word(b, 0) == MAGIC) { panic("the assembler made no Mach-O object"); };
     for _c in range(0, bytes::at-word(b, 16)) {
       bind { kind = bytes::at-word(b, at); } {
         when(kind == COMMAND-PARTS) { for k in range(0, bytes::at-word(b, at + 64)) { read-part!(o, b, at + 72 + 80 * k, k); }; };
@@ -93,8 +112,8 @@ fn read!(o: ref[Object]) -> void {
 }
 fn read-part!(o: ref[Object], b: ref[u8], at: i64, k: i64) -> void {
   push!(address(o, parts), make Part {
-    segment = bytes::text-at(b, at + 16, 16); name = bytes::text-at(b, at, 16); flags = bytes::at-word(b, at + 64); align = 1 << bytes::at-word(b, at + 52);
-    address = bytes::at-long(b, at + 32); size = bytes::at-long(b, at + 40); at = bytes::at-word(b, at + 48); });
+    segment = bytes::text-at(b, at + 16, 16); name = bytes::text-at(b, at, 16); flags = bytes::at-word(b, at + 64); zeros = (bytes::at-word(b, at + 64) & 255) == NO-CONTENTS; align = 1 << bytes::at-word(b, at + 52);
+    address = bytes::at-long(b, at + 32); size = bytes::at-long(b, at + 40); at = bytes::at-word(b, at + 48); entry = 0; group = 0; once = false; });
   bind { var plus = 0; } {
     for r in range(0, bytes::at-word(b, at + 60)) {
       bind { where = bytes::at-word(b, at + 56) + 8 * r; } {
@@ -114,7 +133,7 @@ fn signed-24(x: i64) -> i64 = if(x >= 0x800000, x - 0x1000000, x);
 fn read-symbols!(o: ref[Object], b: ref[u8], at: i64, count: i64, names: i64) -> void {
   for k in range(0, count) {
     bind { where = at + 16 * k; } {
-      bind { kind = bytes::at-byte(b, where + 4); more = bytes::at-byte(b, where + 6); } {
+      bind { kind = bytes::at-byte(b, where + 4); more = half-at(b, where + 6); } {
         push!(address(o, symbols), make Symbol {
           name = bytes::text-at(b, names + bytes::at-word(b, where), 1 << 30);
           part = choose {
@@ -122,11 +141,127 @@ fn read-symbols!(o: ref[Object], b: ref[u8], at: i64, count: i64, names: i64) ->
             (kind & TYPE) == NOT-DEFINED and bytes::at-long(b, where + 8) == 0 => 0 - 1;
             else => 0 - 2;
           }; at = bytes::at-long(b, where + 8);
-          outside = (kind & OUTSIDE) != 0; weak = (more & WEAK) != 0; optional = (more & OPTIONAL) != 0; hidden = (kind & HIDDEN) != 0; kept = (more & KEPT) != 0; });
+          outside = (kind & OUTSIDE) != 0; weak = (more & WEAK) != 0; optional = (more & OPTIONAL) != 0; hidden = (kind & HIDDEN) != 0; kept = (more & KEPT) != 0; within = (more & ALTERNATE) != 0; size = 0; thread = false; type = 0; seen = 0; });
       };
     };
   };
 }
+
+# ---------------------------------------------------------------- ELF
+
+const ELF-MAGIC = 0x464C457F;
+const SECTION-BYTES = 64;
+const SYMBOL-BYTES = 24;
+const FIX-BYTES = 24;
+const TYPE-SYMBOLS = 2;
+const TYPE-STRINGS = 3;
+const TYPE-FIXES = 4;
+const TYPE-NOTE = 7;
+const TYPE-ZEROS = 8;
+const TYPE-FIRST-CALLS = 14;
+const TYPE-LAST-CALLS = 15;
+const TYPE-GROUP = 17;
+const TYPE-FRAMES = 0x70000001;
+const TYPE-ADDRESSES = 0x6FFF4C03;   # what LLVM tells a linker that folds functions
+const FLAG-GROUPED = 0x200;
+const NAME-OF-SECTION = 3;
+const NAME-OF-FILE = 4;
+const NAME-OF-THREADS = 6;
+const NUMBER-ITSELF = 0xFF00;        # and above: a symbol that is in no section
+
+fn half-at(b: ref[u8], at: i64) -> i64 = bytes::at-byte(b, at) + (bytes::at-byte(b, at + 1) << 8);
+record Places { table: i64; parts: list[i64]; symbols: list[i64]; }
+construct Places as places();
+release Places as free-places!(p);
+fn header(b: ref[u8], p: ref[Places], k: i64) -> i64 = p.table + SECTION-BYTES * k;
+fn type-of(b: ref[u8], at: i64) -> i64 = bytes::at-word(b, at + 4);
+# Those that are of the file and not of the program, and a word that code needs no
+# stack that runs.
+fn of-file?(type: i64, name: String) -> bool =
+  type == 0 or type == TYPE-SYMBOLS or type == TYPE-STRINGS or type == TYPE-FIXES or type == TYPE-ADDRESSES or name == ".note.GNU-stack" or type == TYPE-GROUP;
+fn section-type(type: i64) -> i64 { choose {
+  type == 1 => 0;
+  type == TYPE-ZEROS => objects::ZEROS;
+  type == TYPE-FIRST-CALLS => objects::FIRST-CALLS;
+  type == TYPE-LAST-CALLS => objects::LAST-CALLS;
+  type == TYPE-NOTE => objects::NOTE;
+  type == TYPE-FRAMES => objects::FRAMES;
+  else => do { panic("assembly has a section of type {}, which is not known", type); 0; };
+}; }
+fn read-elf!(o: ref[Object]) -> void {
+  set o.elf = true;
+  bind { b = element(address(o, file), 0); var p = places(); } {
+    bind { count = half-at(b, 60); names = half-at(b, 62); } {
+      set p.table = bytes::at-long(b, 40);
+      when(count == 0 or names >= NUMBER-ITSELF) { panic("assembly has more sections than are counted in two bytes"); };
+      bind { texts = bytes::at-long(b, header(b, address-of-places(borrow(p)), names) + 24); } {
+        for k in range(0, count) {
+          bind { at = p.table + SECTION-BYTES * k; } {
+            bind { name = bytes::text-at(b, texts + bytes::at-word(b, at), 1 << 30); type = type-of(b, at); } {
+              if(of-file?(type, name), do { push!(borrow(p.parts), 0 - 1); bytes::forget(name); }, do {
+                push!(borrow(p.parts), len(o.parts));
+                push!(address(o, parts), make Part {
+                  segment = bytes::text-at(b, texts, 0); name = name; flags = bytes::at-long(b, at + 8) & (0 - 1 - FLAG-GROUPED) | section-type(type); zeros = type == TYPE-ZEROS;
+                  align = max(1, bytes::at-long(b, at + 48)); address = 0; size = bytes::at-long(b, at + 32); at = bytes::at-long(b, at + 24); entry = bytes::at-long(b, at + 56); group = 0; once = false; });
+              });
+            };
+          };
+        };
+      };
+      for k in range(0, count) { bind { at = p.table + SECTION-BYTES * k; } { when(type-of(b, at) == TYPE-SYMBOLS) { read-elf-symbols!(o, b, borrow(p), at); }; }; };
+      for k in range(0, count) { bind { at = p.table + SECTION-BYTES * k; } { when(type-of(b, at) == TYPE-FIXES) { read-elf-fixes!(o, b, borrow(p), at); }; }; };
+      for k in range(0, count) { bind { at = p.table + SECTION-BYTES * k; } { when(type-of(b, at) == TYPE-GROUP) { read-group!(o, b, borrow(p), at); }; }; };
+    };
+    free-places!(borrow(p));
+  };
+}
+# The first word says whether one of several is enough, and the others what is in it.
+fn read-group!(o: ref[Object], b: ref[u8], p: mut[Places], at: i64) -> void {
+  bind { from = bytes::at-long(b, at + 24); named = p.symbols[bytes::at-word(b, at + 44)]; } {
+    when(named < 0) { panic("a group of sections is named by a section"); };
+    for k in range(1, bytes::at-long(b, at + 32) / 4) {
+      bind { part = p.parts[bytes::at-word(b, from + 4 * k)]; } {
+        when(part >= 0) { bind { x = element(address(o, parts), part); } { set x.group = named + 1; set x.once = (bytes::at-word(b, from) & 1) != 0; }; };
+      };
+    };
+  };
+}
+fn address-of-places(p: mut[Places]) -> ref[Places] = as[ref[Places]](p);
+# Those that stand for a section are told apart: what names one names that.
+fn read-elf-symbols!(o: ref[Object], b: ref[u8], p: mut[Places], table: i64) -> void {
+  bind { from = bytes::at-long(b, table + 24); names = bytes::at-long(b, p.table + SECTION-BYTES * bytes::at-word(b, table + 40) + 24); } {
+    for k in range(0, bytes::at-long(b, table + 32) / SYMBOL-BYTES) {
+      bind { at = from + SYMBOL-BYTES * k; } {
+        bind { info = bytes::at-byte(b, at + 4); seen = bytes::at-byte(b, at + 5) & 3; place = half-at(b, at + 6); } { choose {
+          k == 0 or (info & 15) == NAME-OF-FILE => push!(borrow(p.symbols), 0);
+          (info & 15) == NAME-OF-SECTION => push!(borrow(p.symbols), 0 - 1 - p.parts[place]);
+          else => do {
+            push!(borrow(p.symbols), len(o.symbols));
+            push!(address(o, symbols), make Symbol {
+              name = bytes::text-at(b, names + bytes::at-word(b, at), 1 << 30); part = if(place == 0, 0 - 1, if(place >= NUMBER-ITSELF, 0 - 2, p.parts[place])); at = bytes::at-long(b, at + 8);
+              outside = (info >> 4) != 0; weak = (info >> 4) == 2 and place != 0; optional = (info >> 4) == 2 and place == 0; hidden = seen == 1 or seen == 2; kept = false; within = false;
+              size = bytes::at-long(b, at + 16); thread = (info & 15) == NAME-OF-THREADS; type = info & 15; seen = seen; });
+          };
+        }; };
+      };
+    };
+  };
+}
+fn read-elf-fixes!(o: ref[Object], b: ref[u8], p: mut[Places], table: i64) -> void {
+  bind { from = bytes::at-long(b, table + 24); part = p.parts[bytes::at-word(b, table + 44)]; } {
+    when(part >= 0) {
+      for k in range(0, bytes::at-long(b, table + 32) / FIX-BYTES) {
+        bind { at = from + FIX-BYTES * k; } {
+          bind { to = p.symbols[bytes::at-word(b, at + 12)]; } {
+            push!(address(o, fixes), make Fix {
+              part = part; at = bytes::at-long(b, at); kind = OF-FORMAT + bytes::at-word(b, at + 8); symbol = if(to < 0, 0 - 1 - to, to); of-part = to < 0; size = 0; plus = bytes::at-long(b, at + 16); });
+          };
+        };
+      };
+    };
+  };
+}
+
 fn release!(o: mut[Object]) -> void {
   for p in o.parts { bytes::forget(p.segment); bytes::forget(p.name); };
   for y in o.symbols { bytes::forget(y.name); };

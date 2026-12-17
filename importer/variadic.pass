@@ -1,0 +1,103 @@
+# A function that takes any number of arguments: where those without a name are, and
+# the list that is read through. Apple has them all on the stack, and the list is the
+# address of the next. Elsewhere those that fit are in the registers the named ones
+# left, so the function puts all of these where they can be read in order, and makes
+# the record that says so. A list that begins is a copy of that.
+
+library
+
+use "native.cir-ops" as cop;
+use "native-backend.target" as target;
+use "rustc.bridge" as to;
+use "rustc.calls" as calls;
+use "rustc.held" as held;
+use "rustc.llvm" as llvm;
+use "rustc.memory" as memory;
+
+# How many registers of each kind take arguments, and the bytes of the record.
+fn whole-registers() -> i64 = if(target::x64?(), 6, 8);
+fn real-registers() -> i64 = 8;
+fn as-record?(s: ref[held::State]) -> bool = target::x64?() or to::elf?(s.h);
+fn list-bytes(s: ref[held::State]) -> i64 = choose { not(as-record?(s)) => 8; target::x64?() => 24; else => 32; };
+
+# How many of each the named ones are in. What is of several words is in registers
+# if all of it is.
+record Taken { whole: i64; real: i64; }
+construct Taken as none-taken();
+fn taken-by-named(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> Taken {
+  bind { var r = none-taken(); } {
+    for i in range(0, as[i64](llvm::LLVMCountParams(f))) {
+      bind { t = held::llvm-type(s, llvm::LLVMTypeOf(llvm::LLVMGetParam(f, as[u32](i)))); var k = 0; } {
+        unless(calls::elsewhere?(s, f, i + 1)) {
+          while(k < held::words(s, t)) {
+            bind { n = calls::going-with(s, t, k) + 1; is = calls::crosses-as(s, t, k); } {
+              bind { whole = choose { is == cop::T-I64 => n; is == cop::T-I128 => 2 * n; else => 0; }; } {
+                when(whole > 0 and r.whole + whole <= whole-registers()) { set r.whole = r.whole + whole; };
+                when(whole == 0 and r.real + n <= real-registers()) { set r.real = r.real + n; };
+                set k = k + n;
+              };
+            };
+          };
+        };
+      };
+    };
+    r;
+  };
+}
+
+# After the named parameters: the rest of the registers, and where the rest is.
+fn parameters!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {
+  when(as-record?(s)) {
+    bind { named = taken-by-named(s, f); } {
+      for k in range(named.whole, whole-registers()) { push!(borrow(s.unnamed-words), to::arg(s.h, cop::T-I64, typed[u32](0))); };
+      for k in range(named.real, real-registers()) { push!(borrow(s.unnamed-words), to::arg(s.h, cop::T-V128, typed[u32](0))); };
+      set s.unnamed-whole = whole-registers() - named.whole;
+    };
+  };
+  set s.variadic = to::vaarea(s.h);
+}
+
+# As the function begins: the registers are kept, and the record made.
+fn received!(s: ref[held::State]) -> void {
+  when(as-record?(s)) {
+    bind { whole = whole-registers() * 8; all = len(s.unnamed-words); } {
+      bind { room = to::slot(s.h, whole + real-registers() * 16, 16); first = to::slot(s.h, list-bytes(s), 8); reals = real-registers() - (all - s.unnamed-whole); } {
+        for k in range(0, s.unnamed-whole) { keep!(s, room, whole - 8 * (s.unnamed-whole - k), s.unnamed-words[k], 8); };
+        for k in range(s.unnamed-whole, all) { keep!(s, room, whole + 16 * (reals + k - s.unnamed-whole), s.unnamed-words[k], 16); };
+        if(target::x64?(), do {
+          # How far into the room the next of each kind is, the stack, and the room.
+          keep!(s, first, 0, held::number-word(s, whole - 8 * s.unnamed-whole), 4);
+          keep!(s, first, 4, held::number-word(s, whole + 16 * reals), 4);
+          keep!(s, first, 8, s.variadic, 8);
+          keep!(s, first, 16, room, 8);
+        }, do {
+          # The stack, where each kind ends in the room, and how far before that the next is.
+          keep!(s, first, 0, s.variadic, 8);
+          keep!(s, first, 8, to::offset(s.h, room, whole), 8);
+          keep!(s, first, 16, to::offset(s.h, room, whole + real-registers() * 16), 8);
+          keep!(s, first, 24, held::number-word(s, 0 - 8 * s.unnamed-whole), 4);
+          keep!(s, first, 28, held::number-word(s, 0 - 16 * (real-registers() - reals)), 4);
+        });
+        set s.variadic = first;
+      };
+    };
+  };
+}
+fn keep!(s: ref[held::State], room: u32, at: i64, w: u32, bytes: i64) -> void { to::storemem(s.h, room, w, at, bytes, typed[i32](0)); }
+
+fn unnamed-list(s: ref[held::State]) -> u32 {
+  if(s.variadic != held::NO-WORD, s.variadic, do { held::fault!(s, "variable arguments in a function without any", llvm::nothing()); held::number-word(s, 0); });
+}
+# The argument a list is at, and the list moved past it: slots of 8 bytes. (What
+# reads a record is said in the program itself.)
+fn next-unnamed(s: ref[held::State], list-at: u32, t: u32) -> held::Held {
+  when(as-record?(s)) { held::fault!(s, "reading of a variable argument", llvm::nothing()); };
+  bind { at = to::loadmem(s.h, cop::T-I64, list-at, 0, 8, typed[i32](0)); } {
+    bind { here = if(held::type-of-number(s, t).align <= 8, at, memory::word2(s, cop::OP-AND, cop::T-I64, to::offset(s.h, at, 15), held::number-word(s, 0 - 16))); } {
+      bind { x = memory::loaded(s, t, here, 0); } {
+        to::storemem(s.h, list-at, to::offset(s.h, here, (held::memory-bytes(s, t) + 7) / 8 * 8), 0, 8, typed[i32](0));
+        x;
+      };
+    };
+  };
+}

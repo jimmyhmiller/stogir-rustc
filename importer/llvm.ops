@@ -153,6 +153,7 @@ op masked-store "llvm.masked.store" (x, p, mask) : nothing
 op masked-gather "llvm.masked.gather" (p, mask, otherwise) : otherwise
 op masked-scatter "llvm.masked.scatter" (x, p, mask) : nothing
 op threadlocal "llvm.threadlocal.address" (p)
+op checked-load "llvm.type.checked.load" (p, at, kind)
 op stacksave "llvm.stacksave" ()
 op stackrestore "llvm.stackrestore" (p) : nothing
 op ptrmask "llvm.ptrmask" (p, mask) : p
@@ -261,3 +262,103 @@ op [sha1c, sha1m, sha1p, sha1su0, sha256h, sha256h2, sha256su1, sha512h, sha512h
     sm3ss1, eor3s, eor3u, bcaxs, bcaxu] "llvm.aarch64.crypto.*" (x, y, z)
 op xar "llvm.aarch64.crypto.xar" (x, y, n)
 op [sm3tt1a, sm3tt1b, sm3tt2a, sm3tt2b] "llvm.aarch64.crypto.*" (x, y, z, n)
+
+# x86-64's own (x86.translate). What says nothing of values, and what is of general
+# registers.
+op x86-pause "llvm.x86.sse2.pause" () : nothing
+op x86-sfence "llvm.x86.sse.sfence" () : nothing
+op x86-lfence "llvm.x86.sse2.lfence" () : nothing
+op x86-mfence "llvm.x86.sse2.mfence" () : nothing
+op x86-zeroupper "llvm.x86.avx.vzeroupper llvm.x86.avx.vzeroall" () : nothing
+op clflush "llvm.x86.sse2.clflush" (p) : nothing
+op clflushopt "llvm.x86.clflushopt" (p) : nothing
+op stmxcsr "llvm.x86.sse.stmxcsr" (p) : nothing
+op ldmxcsr "llvm.x86.sse.ldmxcsr" (p) : nothing
+op [fxsave, fxrstor, fxsave64, fxrstor64] "llvm.x86.*" (p) : nothing
+op [xsave, xrstor, xsaveopt, xsavec, xsaves, xrstors, xsave64, xrstor64, xsaveopt64, xsavec64, xsaves64, xrstors64] "llvm.x86.*" (p, high, low) : nothing
+op xsetbv "llvm.x86.xsetbv" (which, high, low) : nothing
+op xgetbv "llvm.x86.xgetbv" (which)
+op [rdtsc, rdtscp] "llvm.x86.*" ()
+op [rdrand-16, rdrand-32, rdrand-64, rdseed-16, rdseed-32, rdseed-64] "llvm.x86.*" ()
+op [addcarry-32, addcarry-64, subborrow-32, subborrow-64] "llvm.x86.*" (c, x, y)
+op [bmi-bextr-32, bmi-bextr-64, bmi-bzhi-32, bmi-bzhi-64] "llvm.x86.*" (x, y)
+op pdep "llvm.pdep llvm.x86.bmi.pdep.32 llvm.x86.bmi.pdep.64" (x, y)
+op pext "llvm.pext llvm.x86.bmi.pext.32 llvm.x86.bmi.pext.64" (x, y)
+op tbm-bextri "llvm.x86.tbm.bextri.u32 llvm.x86.tbm.bextri.u64" (x, n)
+op [sse42-crc32-32-8, sse42-crc32-32-16, sse42-crc32-32-32, sse42-crc32-64-64] "llvm.x86.*" (crc, x)
+# Of vectors, the same to each 128 bits.
+op x86-lddqu "llvm.x86.sse3.ldu.dq llvm.x86.avx.ldu.dq.256" (p)
+op rcpps "llvm.x86.sse.rcp.ps llvm.x86.avx.rcp.ps.256" (x) piecewise
+op rsqrtps "llvm.x86.sse.rsqrt.ps llvm.x86.avx.rsqrt.ps.256" (x) piecewise
+op rcpss "llvm.x86.sse.rcp.ss" (x)
+op rsqrtss "llvm.x86.sse.rsqrt.ss" (x)
+op x86-min "llvm.x86.sse.min.ps llvm.x86.sse2.min.pd llvm.x86.avx.min.ps.256 llvm.x86.avx.min.pd.256" (x, y) piecewise
+op x86-max "llvm.x86.sse.max.ps llvm.x86.sse2.max.pd llvm.x86.avx.max.ps.256 llvm.x86.avx.max.pd.256" (x, y) piecewise
+op x86-min-low "llvm.x86.sse.min.ss llvm.x86.sse2.min.sd" (x, y)
+op x86-max-low "llvm.x86.sse.max.ss llvm.x86.sse2.max.sd" (x, y)
+op x86-cmp "llvm.x86.sse.cmp.ps llvm.x86.sse2.cmp.pd llvm.x86.avx.cmp.ps.256 llvm.x86.avx.cmp.pd.256" (x, y, n) piecewise
+op x86-cmp-low "llvm.x86.sse.cmp.ss llvm.x86.sse2.cmp.sd" (x, y, n)
+op comieq "llvm.x86.sse.comieq.ss llvm.x86.sse2.comieq.sd llvm.x86.sse.ucomieq.ss llvm.x86.sse2.ucomieq.sd" (x, y)
+op comineq "llvm.x86.sse.comineq.ss llvm.x86.sse2.comineq.sd llvm.x86.sse.ucomineq.ss llvm.x86.sse2.ucomineq.sd" (x, y)
+op comilt "llvm.x86.sse.comilt.ss llvm.x86.sse2.comilt.sd llvm.x86.sse.ucomilt.ss llvm.x86.sse2.ucomilt.sd" (x, y)
+op comile "llvm.x86.sse.comile.ss llvm.x86.sse2.comile.sd llvm.x86.sse.ucomile.ss llvm.x86.sse2.ucomile.sd" (x, y)
+op comigt "llvm.x86.sse.comigt.ss llvm.x86.sse2.comigt.sd llvm.x86.sse.ucomigt.ss llvm.x86.sse2.ucomigt.sd" (x, y)
+op comige "llvm.x86.sse.comige.ss llvm.x86.sse2.comige.sd llvm.x86.sse.ucomige.ss llvm.x86.sse2.ucomige.sd" (x, y)
+op cvtss2si "llvm.x86.sse.cvtss2si llvm.x86.sse.cvtss2si64" (x)
+op cvttss2si "llvm.x86.sse.cvttss2si llvm.x86.sse.cvttss2si64" (x)
+op cvtsd2si "llvm.x86.sse2.cvtsd2si llvm.x86.sse2.cvtsd2si64" (x)
+op cvttsd2si "llvm.x86.sse2.cvttsd2si llvm.x86.sse2.cvttsd2si64" (x)
+op cvtsd2ss "llvm.x86.sse2.cvtsd2ss" (x, y)
+op cvtps2dq "llvm.x86.sse2.cvtps2dq llvm.x86.avx.cvt.ps2dq.256" (x) piecewise
+op cvttps2dq "llvm.x86.sse2.cvttps2dq llvm.x86.avx.cvtt.ps2dq.256" (x) piecewise
+op cvtpd2dq "llvm.x86.sse2.cvtpd2dq llvm.x86.avx.cvt.pd2dq.256" (x) piecewise
+op cvttpd2dq "llvm.x86.sse2.cvttpd2dq llvm.x86.avx.cvtt.pd2dq.256" (x) piecewise
+op pmaddwd "llvm.x86.sse2.pmadd.wd llvm.x86.avx2.pmadd.wd" (x, y) piecewise
+op psadbw "llvm.x86.sse2.psad.bw llvm.x86.avx2.psad.bw" (x, y) piecewise
+op psllw "llvm.x86.sse2.psll.w llvm.x86.avx2.psll.w" (x, n) piecewise
+op pslld "llvm.x86.sse2.psll.d llvm.x86.avx2.psll.d" (x, n) piecewise
+op psllq "llvm.x86.sse2.psll.q llvm.x86.avx2.psll.q" (x, n) piecewise
+op psraw "llvm.x86.sse2.psra.w llvm.x86.avx2.psra.w" (x, n) piecewise
+op psrad "llvm.x86.sse2.psra.d llvm.x86.avx2.psra.d" (x, n) piecewise
+op psrlw "llvm.x86.sse2.psrl.w llvm.x86.avx2.psrl.w" (x, n) piecewise
+op psrld "llvm.x86.sse2.psrl.d llvm.x86.avx2.psrl.d" (x, n) piecewise
+op psrlq "llvm.x86.sse2.psrl.q llvm.x86.avx2.psrl.q" (x, n) piecewise
+op maskmovdqu "llvm.x86.sse2.maskmov.dqu" (x, mask, p) : nothing
+op pshufb "llvm.x86.ssse3.pshuf.b.128 llvm.x86.avx2.pshuf.b" (x, at) piecewise
+op pmaddubsw "llvm.x86.ssse3.pmadd.ub.sw.128 llvm.x86.avx2.pmadd.ub.sw" (x, y) piecewise
+op pmulhrsw "llvm.x86.ssse3.pmul.hr.sw.128 llvm.x86.avx2.pmul.hr.sw" (x, y) piecewise
+op psignb "llvm.x86.ssse3.psign.b.128 llvm.x86.avx2.psign.b" (x, y) piecewise
+op psignw "llvm.x86.ssse3.psign.w.128 llvm.x86.avx2.psign.w" (x, y) piecewise
+op psignd "llvm.x86.ssse3.psign.d.128 llvm.x86.avx2.psign.d" (x, y) piecewise
+op insertps "llvm.x86.sse41.insertps" (x, y, n)
+op dppd "llvm.x86.sse41.dppd" (x, y, n)
+op dpps "llvm.x86.sse41.dpps llvm.x86.avx.dp.ps.256" (x, y, n) piecewise
+op x86-round "llvm.x86.sse41.round.ps llvm.x86.sse41.round.pd llvm.x86.avx.round.ps.256 llvm.x86.avx.round.pd.256" (x, n) piecewise
+op x86-round-low "llvm.x86.sse41.round.ss llvm.x86.sse41.round.sd" (x, y, n)
+op phminposuw "llvm.x86.sse41.phminposuw" (x)
+op mpsadbw "llvm.x86.sse41.mpsadbw" (x, y, n)
+op ptestnzc "llvm.x86.sse41.ptestnzc llvm.x86.avx.ptestnzc.256" (x, y)
+op vtestz "llvm.x86.avx.vtestz.ps llvm.x86.avx.vtestz.pd llvm.x86.avx.vtestz.ps.256 llvm.x86.avx.vtestz.pd.256" (x, y)
+op vtestc "llvm.x86.avx.vtestc.ps llvm.x86.avx.vtestc.pd llvm.x86.avx.vtestc.ps.256 llvm.x86.avx.vtestc.pd.256" (x, y)
+op vtestnzc "llvm.x86.avx.vtestnzc.ps llvm.x86.avx.vtestnzc.pd llvm.x86.avx.vtestnzc.ps.256 llvm.x86.avx.vtestnzc.pd.256" (x, y)
+op vpermilps "llvm.x86.avx.vpermilvar.ps llvm.x86.avx.vpermilvar.ps.256" (x, at) piecewise
+op vpermilpd "llvm.x86.avx.vpermilvar.pd llvm.x86.avx.vpermilvar.pd.256" (x, at) piecewise
+op vcvtps2ph "llvm.x86.vcvtps2ph.128 llvm.x86.vcvtps2ph.256" (x, n) piecewise
+op [sse42-pcmpestrm128, sse42-pcmpestri128, sse42-pcmpestriz128, sse42-pcmpestric128, sse42-pcmpestris128, sse42-pcmpestrio128,
+    sse42-pcmpestria128] "llvm.x86.*" (x, m, y, n, how)
+op [sse42-pcmpistrm128, sse42-pcmpistri128, sse42-pcmpistriz128, sse42-pcmpistric128, sse42-pcmpistris128, sse42-pcmpistrio128,
+    sse42-pcmpistria128] "llvm.x86.*" (x, y, how)
+# Ciphers and hashes.
+op aesenc "llvm.x86.aesni.aesenc llvm.x86.aesni.aesenc.256 llvm.x86.aesni.aesenc.512" (x, key) piecewise
+op aesenclast "llvm.x86.aesni.aesenclast llvm.x86.aesni.aesenclast.256 llvm.x86.aesni.aesenclast.512" (x, key) piecewise
+op aesdec "llvm.x86.aesni.aesdec llvm.x86.aesni.aesdec.256 llvm.x86.aesni.aesdec.512" (x, key) piecewise
+op aesdeclast "llvm.x86.aesni.aesdeclast llvm.x86.aesni.aesdeclast.256 llvm.x86.aesni.aesdeclast.512" (x, key) piecewise
+op aesni-aesimc "llvm.x86.aesni.aesimc" (x)
+op aeskeygenassist "llvm.x86.aesni.aeskeygenassist" (x, n)
+op pclmulqdq "llvm.x86.pclmulqdq llvm.x86.pclmulqdq.256 llvm.x86.pclmulqdq.512" (x, y, n) piecewise
+op [x86-sha1msg1, x86-sha1msg2, x86-sha1nexte, x86-sha256msg1, x86-sha256msg2] "llvm.*" (x, y)
+op x86-sha1rnds4 "llvm.x86.sha1rnds4" (x, y, n)
+op x86-sha256rnds2 "llvm.x86.sha256rnds2" (x, y, k)
+op gf2p8mulb "llvm.x86.vgf2p8mulb.128 llvm.x86.vgf2p8mulb.256 llvm.x86.vgf2p8mulb.512" (x, y) piecewise
+op gf2p8affineqb "llvm.x86.vgf2p8affineqb.128 llvm.x86.vgf2p8affineqb.256 llvm.x86.vgf2p8affineqb.512" (x, y, n) piecewise
+op gf2p8affineinvqb "llvm.x86.vgf2p8affineinvqb.128 llvm.x86.vgf2p8affineinvqb.256 llvm.x86.vgf2p8affineinvqb.512" (x, y, n) piecewise
