@@ -150,7 +150,7 @@ for name, version, source in sources():
     if args.repository:
         folder = fetched(name, source, folder)
     elif not folder.exists():
-        shutil.copytree(source, folder, ignore=shutil.ignore_patterns("target", ".cargo-ok"))
+        shutil.copytree(source, folder, ignore=lambda at, _: ("target", ".cargo-ok") if Path(at) == source else ())
         with open(folder / "Cargo.toml", "a") as f:
             f.write("\n[workspace]\n" if "[workspace]" not in (folder / "Cargo.toml").read_text() else "")
     for profile in args.profile or ("release", "dev"):
@@ -184,5 +184,7 @@ for name, version, source in sources():
                         "units": len(units), "native": units.count("stogir")})
 if args.out:
     args.out.write_text(json.dumps(results, indent=2) + "\n")
-print(f"{sum(r.get('passed', 0) for r in results)} tests pass; {wrong} of {len(results)} runs differ")
+ran = [r for r in results if "skipped" not in r]
+print(f"{sum(r.get('passed', 0) for r in ran)} tests pass; {wrong} of {len(ran)} runs differ, of {len({r['crate'] for r in ran})} crates; "
+      f"{len({r['crate'] for r in results} - {r['crate'] for r in ran})} crates have no tests that stock rustc runs")
 raise SystemExit(wrong != 0)
