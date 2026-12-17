@@ -93,7 +93,8 @@ def outcomes(text):
     for line in text.splitlines():
         if m := re.match(r"\s+Running (.*) \(", line):
             program = m[1]
-        elif m := re.match(r"test (.+?)(?: - should panic)? \.\.\. (ok|FAILED|ignored)", line):
+        # What a test prints without a line's end comes before the next one's.
+        elif m := re.search(r"(?:^|(?<=[^\w:]))test (\S+?)(?: - should panic)? \.\.\. (ok|FAILED|ignored)\b", line):
             found[f"{program}: {m[1]}"] = m[2]
         # Before any program runs, it is the compiler that failed.
         elif program != "?" and (m := re.search(r"process didn't exit successfully.*\((.*)\)", line)):
