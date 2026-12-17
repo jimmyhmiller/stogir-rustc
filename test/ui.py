@@ -176,6 +176,11 @@ def outcome(path, said, native, level, revision):
             return done.returncode, *([x for x in said.get("error-pattern", []) if x.encode() in t] for t in (done.stdout, done.stderr))
         # Where a program is, which thread it was and where things were in memory are not the same twice.
         shown = [re.sub(rb"0x[0-9a-f]+|\(\d+\)|\b\d+(\.\d+)?(ns|ms|s|\xc2\xb5s)\b", b"#", t.replace(str(folder).encode(), b".")) for t in (done.stdout, done.stderr)]
+        # Where only lines are told, a function in which nothing was put in place of itself has its
+        # symbol's name in a backtrace, and one in which something was, as LLVM does even at level 0,
+        # a shorter one. Its file and line are compared.
+        if "debuginfo=line-tables-only" in " ".join(said.get("compile-flags", [])):
+            shown = [re.sub(rb'(?m)(^ +\d+: ).*$|(\{ fn: )"[^"]*"', rb"\1\2#", t) for t in shown]
         # Which calls an optimized program's backtrace still shows is the inliner's choice;
         # and LLVM's stops where a function that cannot unwind has no description.
         if str(level) != "0" or "panic=abort" in " ".join(said.get("compile-flags", [])):
