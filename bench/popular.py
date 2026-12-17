@@ -6,6 +6,8 @@ traced (CPU spent optimizing and generating code; LLVM through the plugin, so th
 both are measured alike), and the programs built, run in turn on one thread. Only
 programs that take some time and end alike say anything about how fast the code is.
 A crate whose tests stock rustc cannot build as published is built without them.
+Each is built several times, the compilers in turn, and the quickest build counts.
+With --compile the programs are not run.
 One JSON row for each crate and profile; --report sums up such a file.
 """
 
@@ -29,6 +31,8 @@ parser.add_argument("--project", type=Path, default=ROOT / "test/coverage/top")
 parser.add_argument("--profiles", nargs="+", default=["release", "dev"], choices=("release", "dev"))
 parser.add_argument("--work", type=Path, default=ROOT.parent / "out/top-bench")
 parser.add_argument("--runs", type=int, default=5)
+parser.add_argument("--builds", type=int, default=3)
+parser.add_argument("--compile", action="store_true", help="only how long compiling takes")
 parser.add_argument("-j", "--jobs", type=int, default=8)
 parser.add_argument("--least", type=float, default=0.02, help="seconds of CPU a program takes to count")
 parser.add_argument("--report", action="store_true", help="only sum up what is in --work")
@@ -150,7 +154,7 @@ def main():
     for name, version, source in sources(env):
         folder = args.work / "src" / f"{name}-{version}"
         if not folder.exists():
-            shutil.copytree(source, folder, ignore=shutil.ignore_patterns("target", ".cargo-ok"))
+            shutil.copytree(source, folder, ignore=lambda at, _: ("target", ".cargo-ok") if Path(at) == source else ())
             if "[workspace]" not in (folder / "Cargo.toml").read_text():
                 with (folder / "Cargo.toml").open("a") as f:
                     f.write("\n[workspace]\n")
@@ -168,13 +172,19 @@ def main():
                     row["tests"] = True
                 except RuntimeError:
                     row["tests"] = False
+                taken = {arm: [] for arm in ARMS}
+                for i in range(args.builds - 1):
+                    for arm in ARMS if i % 2 else ARMS[::-1]:
+                        taken[arm].append(build(folder, profile, arm, row["tests"])[0])
                 for arm in ARMS:
-                    row["build"][arm], made = build(folder, profile, arm, row["tests"])
+                    timing, made = build(folder, profile, arm, row["tests"])
+                    taken[arm].append(timing)
+                    row["build"][arm] = {what: min(t[what] for t in taken[arm]) for what in timing}
                     (keep / arm).mkdir(parents=True)
                     kept[arm] = {}
                     for i, (what, program) in enumerate(made.items()):
                         kept[arm][what] = shutil.copy2(program, keep / arm / str(i))
-                row["runs"] = race(kept, folder)
+                row["runs"] = {} if args.compile else race(kept, folder)
                 for arm in ARMS:
                     row["codegen"][arm] = build(folder, profile, arm, row["tests"], traced=True)[0]
             except (RuntimeError, SystemExit, subprocess.SubprocessError) as e:

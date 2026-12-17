@@ -3,11 +3,13 @@
 import argparse
 import json
 import os
+import platform
 import re
 import resource
 import shutil
 import statistics
 import subprocess
+import sys
 import tempfile
 import time
 import tomllib
@@ -20,7 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 BENCH = ROOT / "bench"
 BUILD = Path(os.environ.get("SG_OUT", ROOT.parent / "out/rustc")).resolve()
 CHANNEL = (ROOT / "nightly").read_text().strip()
-TARGET = "aarch64-apple-darwin"
+TARGET = "aarch64-apple-darwin" if sys.platform == "darwin" else f"{platform.machine()}-unknown-linux-gnu"
 NEXT = "2b87c1306e8b275e20b2325361c85e266a23c5a4"
 PROFILES = ["debug", "release", "release-off", "release-off-z"]
 
@@ -41,14 +43,15 @@ def environment():
             "CARGO_TARGET_AARCH64_APPLE_DARWIN_RUSTFLAGS",
         }
     }
-    sysroot, backend, sdk = (BUILD / "paths").read_text().splitlines()
+    sysroot, backend, *sdk = (BUILD / "paths").read_text().splitlines()
     env.update(
         RUSTC=f"{sysroot}/bin/rustc",
         RUSTDOC=f"{sysroot}/bin/rustdoc",
         PATH=f"{sysroot}/bin:" + env["PATH"],
-        SDKROOT=sdk,
         CARGO_TERM_COLOR="never",
     )
+    if any(sdk):
+        env["SDKROOT"] = sdk[0]
     cargo = ["rustup", "run", CHANNEL, f"{sysroot}/bin/cargo"]
     return env, cargo, Path(backend).name
 
