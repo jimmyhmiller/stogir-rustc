@@ -58,7 +58,6 @@
       (let [settings (field (.module unit) settings)
             limit (if (= size 1) 12 0)]
         (when (> (.small settings) limit) (set! (.small settings) limit))))
-    (when (> level 1) (set! (.exact-floats (.settings (.module unit))) true))
     ;; Arm's own convention, and how it has symbols; Apple's differs.
     (set! (.aapcs64 (field unit ta)) (and elf (not (target/x64?))))
     (unwind/begin! (field unit ta) (field unit eh) elf)
