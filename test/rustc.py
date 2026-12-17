@@ -13,7 +13,7 @@ from pathlib import Path
 import host
 
 root = Path(__file__).resolve().parents[1]
-build = Path(os.environ.get("SG_OUT", root.parent / "out/rustc"))
+build = host.build_folder()
 target = host.TARGET
 channel = host.CHANNEL
 parser = argparse.ArgumentParser()

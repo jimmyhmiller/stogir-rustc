@@ -20,7 +20,7 @@ from pathlib import Path
 import host
 
 root = Path(__file__).resolve().parents[1]
-build = Path(os.environ.get("SG_OUT", root.parent / "out/rustc")).resolve()
+build = host.build_folder()
 channel = host.CHANNEL
 triple = host.TARGET
 parser = argparse.ArgumentParser(description=__doc__)

@@ -14,7 +14,7 @@ from concurrent.futures import ThreadPoolExecutor
 import host
 
 HERE = pathlib.Path(__file__).resolve().parent
-OUT = pathlib.Path(os.environ.get("SG_OUT", HERE.parents[1] / "out/rustc"))
+OUT = host.build_folder()
 TOOLCHAIN = host.CHANNEL
 SOURCES = ["choices.rs", "corners.rs", "references.rs", "types.rs", "unwinding.rs", "variables.rs", "vectors.rs",
            *(["assembly_x64.rs", "module_assembly_x64.rs", "conventions_x64.rs"] if host.X64 else ["assembly.rs", "module_assembly.rs"])]

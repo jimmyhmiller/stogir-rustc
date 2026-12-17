@@ -14,7 +14,7 @@ from pathlib import Path
 import host
 
 root = Path(__file__).resolve().parents[1]
-build = Path(os.environ.get("SG_OUT", root.parent / "out/rustc"))
+build = host.build_folder()
 env = {k: v for k, v in os.environ.items() if not k.startswith(("SG_", "DECLARATIVE_", "CARGO_PROFILE_"))}
 env = host.settings(env)
 channel = host.CHANNEL

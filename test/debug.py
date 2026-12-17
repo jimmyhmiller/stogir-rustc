@@ -9,7 +9,7 @@ from pathlib import Path
 import host
 
 root = Path(__file__).resolve().parents[1]
-build = Path(os.environ.get("SG_OUT", root.parent / "out/rustc"))
+build = host.build_folder()
 env = {k: v for k, v in os.environ.items() if not k.startswith(("SG_", "DECLARATIVE_"))}
 env["PATH"] = str(host.LLVM / "bin") + ":" + env["PATH"]
 env = host.settings(env)
