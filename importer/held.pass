@@ -79,8 +79,12 @@ record Attributes {
   byval: u32 = llvm::attribute("byval");
   align: u32 = llvm::attribute("align");
   noinline: u32 = llvm::attribute("noinline");
+  cold: u32 = llvm::attribute("cold");
   optnone: u32 = llvm::attribute("optnone");
   alwaysinline: u32 = llvm::attribute("alwaysinline");
+  inlinehint: u32 = llvm::attribute("inlinehint");
+  optsize: u32 = llvm::attribute("optsize");
+  minsize: u32 = llvm::attribute("minsize");
   nounwind: u32 = llvm::attribute("nounwind");
   noalias: u32 = llvm::attribute("noalias");
   readonly: u32 = llvm::attribute("readonly");

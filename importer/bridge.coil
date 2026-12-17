@@ -173,7 +173,7 @@
 (defn begin [(h u64) (s u32)] (-> void)
   (when (and (.debug (u h)) (< (.level (u h)) 2)) (clear! (mut (.track (.work (u h))))))
   (cir/reset! (f h) (.name (asm/sym-at (a h) s))))
-(defn finish-function [(h u64) (s u32) (personality u32) (never i32) (always i32) (private i32) (text i64) (align i64)] (-> void)
+(defn finish-function [(h u64) (s u32) (personality u32) (never i32) (always i32) (worth i32) (brief i32) (private i32) (text i64) (align i64)] (-> void)
   (cir/finish! (f h))
   (when (!= personality (cir/none)) (set! (.personality (u h)) personality))
   (if (< (.level (u h)) 2)
@@ -184,6 +184,7 @@
       (let [saved (box! (malloc-allocator) cir/Func (zeroed cir/Func))]
         (cir/copy-finished! saved (f h))
         (a64/module-add! (.module (u h)) saved s (!= never 0) (!= always 0) (!= private 0))
+        (a64/module-hint! (.module (u h)) s (!= worth 0) (!= brief 0))
         (push! (mut (field (u h) functions)) (FunctionInfo :text text :align align)))))
 
 ;;; Compile what can be named from outside, and what that comes to refer to once
@@ -258,6 +259,7 @@
 (defn bytes [(h u64)] (-> (ptr u8)) (.data (.out (u h))))
 (defn block [(h u64)] (-> u32) (cir/new-block! (f h)))
 (defn position [(h u64) (bid u32)] (-> void) (cir/set-block! (f h) bid))
+(defn seldom [(h u64) (bid u32)] (-> void) (cir/mark-cold! (f h) bid))
 (defn arg [(h u64) (ty i64) (fl u32)] (-> u32) (cir/arg-flagged! (f h) ty (!= (& fl (: 256 u32)) 0) fl))
 ;;; The flags of an address whose `bytes` bytes are passed as a copy on the stack.
 (defn copied-flags [(bytes i64) (align i64)] (-> u32) (cir/af-byval bytes align))

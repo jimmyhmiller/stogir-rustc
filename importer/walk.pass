@@ -446,6 +446,22 @@ fn instruction!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], code: i32) -
     else => operation(s, i, code);
   });
 }
+# Whether a block is seldom reached: one an exception comes to, or one that calls what
+# is said to be seldom called. Not a function's first, which is reached as often as it is.
+fn seldom?(s: ref[held::State], b: ref[llvm::LLVMOpaqueBasicBlock]) -> bool {
+  bind { var i = landing-pad(b); var r = false; } {
+    when(not(llvm::nothing?(i)) and llvm::LLVMGetInstructionOpcode(i) == llvm::LLVMLandingPad) { set r = true; };
+    while(not(r) and not(llvm::nothing?(i))) {
+      bind { code = llvm::LLVMGetInstructionOpcode(i); } {
+        when((code == llvm::LLVMCall or code == llvm::LLVMInvoke) and
+             (call-attribute?(i, s.numbers.attributes.cold, OF-FUNCTION)
+              or (function?(llvm::LLVMGetCalledValue(i)) and attribute?(llvm::LLVMGetCalledValue(i), s.numbers.attributes.cold, OF-FUNCTION)))) { set r = true; };
+      };
+      set i = llvm::LLVMGetNextInstruction(i);
+    };
+    r;
+  };
+}
 fn fill-block!(s: ref[held::State], d: ref[debug::Debug], f: ref[llvm::LLVMOpaqueValue], b: ref[llvm::LLVMOpaqueBasicBlock]) -> void {
   bind { stops = traps?(s, b); var i = llvm::LLVMGetFirstInstruction(b); var open = true; } {
     while(open) {
@@ -521,6 +537,7 @@ fn body!(s: ref[held::State], d: ref[debug::Debug], f: ref[llvm::LLVMOpaqueValue
       bind { b = order[len(order) - 1 - k]; } {
         set s.block = block-of(s, b);
         to::position(s.h, s.block);
+        when(k > 0 and s.level >= 2 and seldom?(s, b)) { to::seldom(s.h, s.block); };
         when(k == 0) { received!(s, f); };
         fill-block!(s, d, f, b);
       };
@@ -611,5 +628,7 @@ fn finish!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], symbol: u32, hand
     flag(true?(llvm::LLVMIsFunctionVarArg(llvm::LLVMGlobalGetValueType(f))) or attribute?(f, s.numbers.attributes.noinline, OF-FUNCTION)
          or attribute?(f, s.numbers.attributes.optnone, OF-FUNCTION) or kept-apart?(s, f)),
     flag(attribute?(f, s.numbers.attributes.alwaysinline, OF-FUNCTION)),
+    flag(attribute?(f, s.numbers.attributes.inlinehint, OF-FUNCTION)),
+    flag(attribute?(f, s.numbers.attributes.optsize, OF-FUNCTION) or attribute?(f, s.numbers.attributes.minsize, OF-FUNCTION)),
     flag(local?(f) and not(kept) and only-called?(f)), text, as[i64](llvm::LLVMGetAlignment(f)));
 }
