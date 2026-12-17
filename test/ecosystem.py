@@ -64,7 +64,7 @@ def sources():
 ELSEWHERE = {"serde": "test_suite", "ring": "", "zstd": "", "rkyv": "rkyv"}
 ASKED = {"tokio": ["--features=full"], "time": ["--all-features"], "image": ["--features=benchmarks"],
          "nalgebra": ["--features=debug,compare,rand,macros"], "bstr": ["--all-features"], "ndarray": ["--features=approx,rayon"],
-         "tracing-subscriber": ["--all-features"]}
+         "tracing-subscriber": ["--all-features"], "syn": ["--all-features"]}
 
 
 def fetched(name, source, folder):
@@ -94,7 +94,8 @@ def outcomes(text):
             program = m[1]
         elif m := re.match(r"test (.+?)(?: - should panic)? \.\.\. (ok|FAILED|ignored)", line):
             found[f"{program}: {m[1]}"] = m[2]
-        elif m := re.search(r"process didn't exit successfully.*\((.*)\)", line):
+        # Before any program runs, it is the compiler that failed.
+        elif program != "?" and (m := re.search(r"process didn't exit successfully.*\((.*)\)", line)):
             found[f"{program}: (program)"] = m[1]
     return found
 
