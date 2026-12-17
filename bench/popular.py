@@ -5,6 +5,7 @@ tests and everything they need by each compiler (elapsed and CPU time), one more
 traced (CPU spent optimizing and generating code; LLVM through the plugin, so that
 both are measured alike), and the programs built, run in turn on one thread. Only
 programs that take some time and end alike say anything about how fast the code is.
+A crate whose tests stock rustc cannot build as published is built without them.
 One JSON row for each crate and profile; --report sums up such a file.
 """
 
@@ -48,7 +49,7 @@ def sources(env):
     return [(name, *found[name]) for name in wanted if name in found and (not args.crates or name in args.crates)]
 
 
-def build(folder, profile, arm, traced=False):
+def build(folder, profile, arm, tests, traced=False):
     """The time of a clean build, and the test programs it made, by name."""
     env, cargo, _ = environment()
     target, trace = args.work / "target", args.work / "phases.tsv"
@@ -64,8 +65,8 @@ def build(folder, profile, arm, traced=False):
         trace.unlink(missing_ok=True)
         # All of a unit's work is then on the thread whose time is taken.
         env.update(SG_PHASES=str(trace), DECLARATIVE_THREADS="1")
-    cmd += ["test", "--tests", "--no-run", "--offline", "--target", TARGET, "-j", str(args.jobs), "--message-format=json",
-            "--profile=" + {"dev": "test"}.get(profile, profile)]
+    cmd += [*(["test", "--tests", "--no-run"] if tests else ["build", "--lib"]), "--offline", "--target", TARGET, "-j", str(args.jobs), "--message-format=json",
+            "--profile=" + {"dev": "test" if tests else "dev"}.get(profile, profile)]
     timing, out, _ = run(list(map(str, cmd)), folder, env, 3600)
     if traced:
         return backend_cpu(trace, arm), {}
@@ -122,7 +123,7 @@ def report():
             continue
         total = lambda what, arm: sum(r[what][arm] if what == "codegen" else r["build"][arm][what] for r in those)
         ratios = sorted((r["codegen"]["stock"] / r["codegen"]["stogir"], r["crate"]) for r in those)
-        print(f"{profile}: {len(those)} crates")
+        print(f"{profile}: {len(those)} crates, {sum(not r['tests'] for r in those)} of them without their tests")
         print(f"  codegen CPU {total('codegen', 'stock'):.1f} → {total('codegen', 'stogir'):.1f} s: {total('codegen', 'stock') / total('codegen', 'stogir'):.1f}x; "
               f"by crate {mean([x for x, _ in ratios]):.1f}x, least {', '.join(f'{c} {x:.1f}x' for x, c in ratios[:5])}")
         for what, said in (("cpu_s", "build CPU"), ("wall_s", "build elapsed")):
@@ -162,15 +163,20 @@ def main():
             try:
                 subprocess.run(["cargo", "fetch"], cwd=folder, env=env, check=True, capture_output=True)
                 kept = {}
+                try:
+                    build(folder, profile, "stock", True)
+                    row["tests"] = True
+                except RuntimeError:
+                    row["tests"] = False
                 for arm in ARMS:
-                    row["build"][arm], made = build(folder, profile, arm)
+                    row["build"][arm], made = build(folder, profile, arm, row["tests"])
                     (keep / arm).mkdir(parents=True)
                     kept[arm] = {}
                     for i, (what, program) in enumerate(made.items()):
                         kept[arm][what] = shutil.copy2(program, keep / arm / str(i))
                 row["runs"] = race(kept, folder)
                 for arm in ARMS:
-                    row["codegen"][arm] = build(folder, profile, arm, traced=True)[0]
+                    row["codegen"][arm] = build(folder, profile, arm, row["tests"], traced=True)[0]
             except (RuntimeError, SystemExit, subprocess.SubprocessError) as e:
                 row = {"crate": name, "profile": profile, "failed": str(e)}
             with rows.open("a") as f:
