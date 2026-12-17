@@ -289,7 +289,8 @@ Stogir's with random lists of arguments; each compares all six levels
 with stock. Where the suites name a machine's instructions or an object format's words,
 they have those of all three targets, and `SG_TARGET=aarch64-unknown-linux-gnu` runs them
 for that one with a `rustc` found first that links for it and an emulator. [ui.py](test/ui.py) runs rustc's own tests that run a program, from
-a checkout of its sources at the nightly's commit, [covered.py](test/covered.py) its
+a checkout of its sources at the nightly's commit (one that `varies` has threads that race, and printed
+what stock's did when run again), [covered.py](test/covered.py) its
 tests of coverage, [debuginfo.py](test/debuginfo.py) those of what LLDB shows, and
 [ecosystem.py](test/ecosystem.py) the tests of published crates, if asked with a sanitizer
 or LTO. [entries.py](test/entries.py) compares all that debugging

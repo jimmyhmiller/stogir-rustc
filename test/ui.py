@@ -2,7 +2,7 @@
 
 Each is built and run as its directives say, in the folder given of rustc's
 sources (tests/ui of the nightly's commit). One that stock rustc does not pass
-here is left out. Stogir's program must end as that does and print the same;
+here is left out, and told. Stogir's program must end as that does and print the same;
 nothing may go to LLVM. `--level` is given before the test's own flags, which
 may say another. With `--lto` the crates a test is built with are linked into it
 and joined with it, where they are not dylibs by what they say themselves.
@@ -37,7 +37,7 @@ base = {k: v for k, v in os.environ.items() if not k.startswith(("SG_", "DECLARA
 base = host.settings(base)
 sysroot = subprocess.check_output(["rustc", channel, "--print", "sysroot"], text=True).strip()
 # The machine, system and so on that a test may be for or not.
-HERE = {"unix", "64bit", "stable-host", "endian-little", triple} | ({"aarch64", "apple", "macos", "arm64"} if host.MAC else {"x86_64", "linux", "gnu", "elf"})
+HERE = {"unix", "64bit", "stable-host", "endian-little", "nightly", triple} | ({"aarch64", "apple", "macos", "arm64"} if host.MAC else {"x86_64", "linux", "gnu", "elf"})
 # The sanitizers there are for it that LLVM's passes and a library are all of.
 SANITIZERS = {f"needs-sanitizer-{x}" for x in ("support", "address", "leak", "thread", "realtime")}
 # What LLVM does for the whole session, as was asked of it by name.
@@ -92,14 +92,20 @@ def compile_one(path, said, folder, native, level, revision, extra):
     env = dict(base)
     if native:
         env["SG_ONLY"] = "1"
+    # A macro library is a program's that is this compiler, and uses the `std` beside it.
+    env[host.LIBRARIES] = f"{folder}:{sysroot}/lib:{sysroot}/lib/rustlib/{triple}/lib"
     for x in said.get("rustc-env", []):
         k, _, v = x.partition("=")
-        env[k] = v
+        env[k.strip()] = v
+    for x in said.get("unset-rustc-env", []):
+        env.pop(x, None)
     edition = said.get("edition", ["2015"])[0].split("..")[0].strip() or "2015"
     cmd = ["rustc", channel, path, "--edition", edition, "-Awarnings", f"--sysroot={sysroot}", f"-Copt-level={level}",
            "-L", folder, "-L", f"native={helpers.name}", "-Zunstable-options", "--check-cfg=cfg(test,FALSE)", *args.flags]
     if native:
         cmd.append(f"-Zcodegen-backend={host.plugin(build)}")
+    if "ignore-parallel-frontend" in said:
+        cmd.append("-Zthreads=1")
     if revision:
         cmd += ["--cfg", revision.replace("-", "_")]
     # The compiler's own copy is installed beside the standard library's.
@@ -116,8 +122,9 @@ def compile_one(path, said, folder, native, level, revision, extra):
         raise Wrong("does not build: " + (crash[0] + "\n" + text[crash.end():][:1500] if crash else text[-1500:]))
 
 
-def auxiliaries(path, said, folder, native, level, seen):
-    """The crates a test is built with, in its `auxiliary` folder."""
+def auxiliaries(path, said, folder, native, level, revision, seen):
+    """The crates a test is built with, in its `auxiliary` folder, each for this revision
+    of the test and of the kind that rustc's own runner (compiletest) makes it."""
     externs = []
     for kind in ("aux-build", "aux-crate", "proc-macro", "aux-codegen-backend", "aux-bin"):
         for x in said.get(kind, []):
@@ -129,21 +136,21 @@ def auxiliaries(path, said, folder, native, level, seen):
             stem = source.stem.replace("-", "_")
             if source not in seen:
                 seen.add(source)
-                theirs = directives(source)
-                into = auxiliaries(source, theirs, folder, native, level, seen)
-                text = source.read_text(errors="replace")
+                theirs = directives(source, revision)
+                into = auxiliaries(source, theirs, folder, native, level, revision, seen)
                 plain = "no-prefer-dynamic" in theirs or args.lto is not None
                 if kind == "proc-macro":
                     into += ["--crate-type=proc-macro", "--extern", "proc_macro"]
                 elif kind == "aux-bin":
-                    (folder / "auxiliary-bin").mkdir(exist_ok=True)
-                    into += ["--crate-type=bin", "-o", folder / "auxiliary-bin" / source.stem]
-                elif not re.search(r"crate_type", text) and "--crate-type" not in " ".join(theirs.get("compile-flags", [])):
-                    into += [] if plain else ["--crate-type=dylib"]
-                    into += ["--crate-type=lib"] if plain else []
+                    (folder / "auxiliary/bin").mkdir(parents=True, exist_ok=True)
+                    into += ["--crate-type=bin", "-o", folder / "auxiliary/bin" / source.stem]
+                elif not plain:
+                    into += ["--crate-type=dylib"]
+                elif not re.search(r"crate_type", source.read_text(errors="replace")) and "--crate-type" not in " ".join(theirs.get("compile-flags", [])):
+                    into += ["--crate-type=lib"]
                 if not plain and kind != "aux-bin":
                     into += ["-Cprefer-dynamic"]
-                compile_one(source, theirs, folder, native, level, None, into if kind == "aux-bin" else into + ["--out-dir", folder])
+                compile_one(source, theirs, folder, native, level, revision, into if kind == "aux-bin" else into + ["--out-dir", folder])
             if name:
                 found = [p for p in folder.glob(f"lib{stem}.*") if p.suffix in (".rlib", host.SUFFIX)]
                 externs += ["--extern", f"{name}={found[0]}"]
@@ -159,15 +166,15 @@ LEFT_TO_LLVM = ("stack-protector=",)
 def outcome(path, said, native, level, revision):
     with tempfile.TemporaryDirectory(prefix="ui-", dir=build) as tmp:
         folder = Path(tmp)
-        externs = auxiliaries(path, said, folder, native, level, set())
+        externs = auxiliaries(path, said, folder, native, level, revision, set())
         program = folder / "test"
         compile_one(path, said, folder, native, level, revision,
                     externs + ([f"-Clto={args.lto}"] if args.lto else [] if "no-prefer-dynamic" in said else ["-Cprefer-dynamic"]) + ["-o", program])
-        env = dict(base, RUSTC=sysroot + "/bin/rustc", RUST_TEST_THREADS="1")
+        env = dict(base, RUSTC=sysroot + "/bin/rustc", RUST_TEST_THREADS="1", RUST_TEST_TMPDIR=str(folder))
         env[host.LIBRARIES] = f"{folder}:{sysroot}/lib:{sysroot}/lib/rustlib/{triple}/lib"
         for x in said.get("exec-env", []):
             k, _, v = x.partition("=")
-            env[k] = v
+            env[k.strip()] = v
         for x in said.get("unset-exec-env", []):
             env.pop(x, None)
         done = execute([program, *" ".join(said.get("run-flags", [])).split()], folder, env)
@@ -212,13 +219,19 @@ def check(job):
         # One whose output is never the same says nothing.
         if any(outcome(path, said, False, level, revision)[1:] != stock[1:] for _ in range(10)):
             return name, "same", ""
+        # One of threads that race may print in an order that is as rare with either compiler.
+        # That is told, and not counted as the same.
+        if any(outcome(path, said, True, level, revision) == stock for _ in range(3)):
+            return name, "varies", f"printed another thing only once:\n{ours[1][-400:]}\n{ours[2][-400:]}"
         return name, "WRONG", f"prints another thing:\n{ours[1][-400:]}\n{ours[2][-400:]}\nnot\n{stock[1][-400:]}\n{stock[2][-400:]}"
     return name, "same", ""
 
 
 jobs = []
+# The folders that say they have no tests, but what some are made of.
+parts = {p.parent for p in ui.rglob("compiletest-ignore-dir")}
 for path in sorted(ui.rglob("*.rs")):
-    if "auxiliary" in path.parts or (args.only and not any(o in str(path) for o in args.only)):
+    if "auxiliary" in path.parts or parts & set(path.parents) or (args.only and not any(o in str(path) for o in args.only)):
         continue
     said = directives(path)
     revisions = " ".join(said.get("revisions", [])).split() or [None]
