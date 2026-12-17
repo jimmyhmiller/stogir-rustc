@@ -80,8 +80,9 @@ fn concurrency() {
                 GUARD.with(|g| g.0.set(id));
                 barrier.wait();
                 for _ in 0..5000 {
-                    let mut n = count.load(Acquire);
-                    while let Err(actual) = count.compare_exchange_weak(n, n + 1, AcqRel, Acquire) {
+                    // It only grows, so this is not what it is: always tried again, as coverage is compared.
+                    let mut n = count.load(Acquire).wrapping_sub(1);
+                    while let Err(actual) = count.compare_exchange_weak(n, n.wrapping_add(1), AcqRel, Acquire) {
                         std::hint::spin_loop();
                         n = actual;
                     }

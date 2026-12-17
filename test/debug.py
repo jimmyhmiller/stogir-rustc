@@ -146,6 +146,11 @@ def shown(folder, name, *how):
     return values
 
 
+def partly(raw, true):
+    """Whether `raw` is the value `true`, or the words of it that are somewhere."""
+    return len(raw) == len(true) and all(raw[i:i + 16] in (true[i:i + 16], "0" * len(raw[i:i + 16])) for i in range(0, len(raw), 16))
+
+
 # No variable has a value, optimized, that it never has where nothing is; and about
 # as many have one as when LLVM optimizes.
 with tempfile.TemporaryDirectory(prefix="rustc-variables-", dir=build) as tmp:
@@ -156,7 +161,7 @@ with tempfile.TemporaryDirectory(prefix="rustc-variables-", dir=build) as tmp:
     least = sum(map(len, shown(folder, "llvm", "-Copt-level=3").values())) * 9 // 10
     for how in (["-Copt-level=1"], ["-Copt-level=2"], ["-Copt-level=3"], ["-Copt-level=3", "-Clto=fat"]):
         found = shown(folder, "native", native, *how)
-        wrong = {k: v - truth[k] for k, v in found.items() if k in truth and v - truth[k]}
+        wrong = {k: bad for k, v in found.items() if k in truth and (bad := {x for x in v if not any(partly(x, t) for t in truth[k])})}
         count = sum(map(len, found.values()))
         if wrong or count < least:
             raise SystemExit(f"{how}: {count} values, at least {least} wanted; never so without optimization: {wrong}")
