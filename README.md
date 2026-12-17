@@ -130,8 +130,9 @@ binds LLVM's C interface.
 * Frame objects that are never wanted at once share their room, and one copied
   whole into another that is wanted only after is made there to begin with
   ([objects.pass](../backend/objects.pass)): Rust moves large values often.
-* A guaranteed tail call (`become`) always reuses the caller's frame. The
-  calling conventions `preserve-most`, `preserve-none` and `tail`, whose
+* A guaranteed tail call (`become`) always reuses the caller's frame, and by
+  `extern "tail"` the function called may take more arguments on the stack than
+  the one that calls it, which LLVM does not always manage. The calling conventions `preserve-most`, `preserve-none` and `tail`, whose
   registers only LLVM's code agrees on, are C's between functions Stogir
   compiles. A unit that has them is an error if it also has something Stogir
   does not compile, for LLVM's code would not agree with the other units'.

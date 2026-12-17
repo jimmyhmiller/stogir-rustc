@@ -7,6 +7,7 @@
 library
 
 use "native-backend.target" as target;
+use "native.cir" as cir;
 use "native.cir-ops" as cop;
 use "rustc.assembler" as text;
 use "rustc.bridge" as to;
@@ -19,6 +20,9 @@ const QUIET = 8;
 const RESUMES = 16;
 # It has to be the last thing the function does, its frame gone.
 const LAST = 64;
+# With that, by a convention in which its arguments may want another room on the
+# stack than the function's own (rt/graph.coil's CALL-MOVES).
+const MOVES = 128;
 
 const SIGNED = 0x8000;
 const RECORD-RESULT = 0x100;
@@ -107,13 +111,34 @@ fn has?(f: ref[llvm::LLVMOpaqueValue], kind: u32, at: i64) -> bool = not(llvm::n
 # The address of what is passed as a copy of it, which the convention has on the stack.
 const MOST-COPIED = 0xFFFFF;
 const MOST-ALIGNED = 1024;
+fn copy-bytes(s: ref[held::State], of: ref[llvm::LLVMOpaqueAttributeRef]) -> i64 =
+  let t = held::type-of-number(s, held::llvm-type(s, llvm::LLVMGetTypeAttributeValue(of))) in t.bytes;
+fn copy-align(aligned: ref[llvm::LLVMOpaqueAttributeRef]) -> i64 = if(llvm::no-attribute?(aligned), 8, as[i64](llvm::LLVMGetEnumAttributeValue(aligned)));
 fn copy-flags(s: ref[held::State], of: ref[llvm::LLVMOpaqueAttributeRef], aligned: ref[llvm::LLVMOpaqueAttributeRef]) -> u32 {
-  bind { t = held::type-of-number(s, held::llvm-type(s, llvm::LLVMGetTypeAttributeValue(of))); align = if(llvm::no-attribute?(aligned), 8, as[i64](llvm::LLVMGetEnumAttributeValue(aligned))); } {
-    when(t.bytes > MOST-COPIED or align > MOST-ALIGNED) { held::fault!(s, "size of an argument passed as a copy", llvm::nothing()); };
-    to::copied-flags(t.bytes, align);
+  bind { bytes = copy-bytes(s, of); align = copy-align(aligned); } {
+    when(bytes > MOST-COPIED or align > MOST-ALIGNED) { held::fault!(s, "size of an argument passed as a copy", llvm::nothing()); };
+    to::copied-flags(bytes, align);
   };
 }
 fn copied!(c: mut[Call], at: u32, flags: u32) -> void { push!(borrow(c.args), at); push!(borrow(c.flags), flags); }
+# The same bytes as words of their own, for a call that has the place they are copied
+# to in this function's own arguments: all are read before any is written.
+fn spread!(s: ref[held::State], c: mut[Call], at: u32, bytes: i64, align: i64) -> void {
+  for k in range(0, (bytes + 7) / 8) {
+    push!(borrow(c.args), word-of(s, at, k * 8, if(bytes - k * 8 < 8, bytes - k * 8, 8)));
+    push!(borrow(c.flags), cir::af-stacked(if(k == 0, align, 8)));
+  };
+}
+# The `n` bytes `from` bytes on from `at`, up to 8 of them, as one number.
+fn word-of(s: ref[held::State], at: u32, from: i64, n: i64) -> u32 {
+  bind { first = choose { n >= 8 => 8; n >= 4 => 4; n >= 2 => 2; else => 1; }; } {
+    bind { low = to::loadmem(s.h, cop::T-I64, at, from, first, typed[i32](0)); } {
+      if(n <= first, low, held::emit(s, cop::OP-OR, cop::T-I64, low,
+                                     held::emit(s, cop::OP-SHL, cop::T-I64, word-of(s, at, from + first, n - first), held::number-word(s, first * 8), held::NO-WORD, 0, 0),
+                                     held::NO-WORD, 0, 0));
+    };
+  };
+}
 fn expect!(s: ref[held::State], c: mut[Call], t: u32) -> void {
   for k in range(0, held::words(s, t)) { push!(borrow(c.results), as[u8](crosses-as(s, t, k))); };
 }

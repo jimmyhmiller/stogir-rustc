@@ -263,6 +263,7 @@ fn call-with(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], callee: ref[llv
     named = as[i64](llvm::LLVMCountParamTypes(llvm::LLVMGetCalledFunctionType(i)));
     var c = calls::new-call();
     ends = must-end?(i);
+    moves = llvm::LLVMGetInstructionCallConv(i) == foreign::CONVENTION-TAIL;
     bridged = room != held::NO-WORD and not(assembly?(i));
     var action = if(s.level >= 2 and llvm::no-block?(unwind) and quiet-call?(s, i, 0), calls::QUIET, 0);
   } {
@@ -271,15 +272,18 @@ fn call-with(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], callee: ref[llv
       held::fault!(s, "call", i);
     };
     when(foreign::as-ours?(llvm::LLVMGetInstructionCallConv(i))) { set s.ours-alone = true; };
-    when(ends) { set action = action | calls::LAST; };
+    when(ends) { set action = action | calls::LAST | if(moves, calls::MOVES, 0); };
     when(room != held::NO-WORD) { calls::plainly!(borrow(c), room); };
     when(bridged and not(function?(llvm::LLVMGetCalledValue(i)))) { calls::plainly!(borrow(c), held::word(s, held::value(s, llvm::LLVMGetCalledValue(i)))); };
     for k in range(0, as[i64](llvm::LLVMGetNumArgOperands(i))) {
       bind { x = held::value(s, llvm::LLVMGetOperand(i, as[u32](k))); } {
         if(bridged, calls::pass!(s, borrow(c), x, false, 0), if(call-attribute?(i, s.numbers.attributes.byval, k + 1), do {
-          when(ends) { held::fault!(s, "copy of an argument in a call that has to be the last", i); };
-          calls::copied!(borrow(c), held::word(s, x), calls::copy-flags(s, llvm::LLVMGetCallSiteEnumAttribute(i, as[u32](k + 1), s.numbers.attributes.byval),
-                                                                        llvm::LLVMGetCallSiteEnumAttribute(i, as[u32](k + 1), s.numbers.attributes.align)));
+          bind { of = llvm::LLVMGetCallSiteEnumAttribute(i, as[u32](k + 1), s.numbers.attributes.byval);
+                 aligned = llvm::LLVMGetCallSiteEnumAttribute(i, as[u32](k + 1), s.numbers.attributes.align); } {
+            when(moves and calls::copy-align(aligned) > 16) { held::fault!(s, "alignment of a copied argument in a \"tail\" call", i); };
+            if(ends, calls::spread!(s, borrow(c), held::word(s, x), calls::copy-bytes(s, of), calls::copy-align(aligned)),
+               calls::copied!(borrow(c), held::word(s, x), calls::copy-flags(s, of, aligned)));
+          };
         }, calls::pass!(s, borrow(c), x, call-attribute?(i, s.numbers.attributes.signext, k + 1),
                         choose { k >= named => calls::UNNAMED; call-attribute?(i, s.numbers.attributes.sret, k + 1) => calls::RECORD-RESULT; else => 0; })));
       };
@@ -306,8 +310,12 @@ fn call-with(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], callee: ref[llv
         };
       };
       bind { direct = function?(callee); } {
-        bind { made = calls::made!(s, borrow(c), if(direct, held::symbols-get(s, llvm::address-of(callee)), held::NO-WORD),
+        bind { # What is called may end by a call that wants another room for its
+               # arguments, and the stack pointer is then not left where it was.
+               stack = if(moves and not(ends), held::emit(s, cop::OP-STACKSAVE, cop::T-I64, held::NO-WORD, held::NO-WORD, held::NO-WORD, 0, 0), held::NO-WORD);
+               made = calls::made!(s, borrow(c), if(direct, held::symbols-get(s, llvm::address-of(callee)), held::NO-WORD),
                                    if(direct, held::NO-WORD, held::word(s, held::value(s, callee))), action); } {
+          when(stack != held::NO-WORD) { held::emit(s, cop::OP-STACKRESTORE, cop::T-VOID, stack, held::NO-WORD, held::NO-WORD, 0, 0); };
           bind { x = if(ends, held::none(), if(room == held::NO-WORD, results(s, t, made, borrow(at), pads), written-at(s, i, room))); } {
             when(pads) {
               # Above O1 the call may be replaced by what it calls, and the
