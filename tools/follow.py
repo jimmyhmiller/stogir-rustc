@@ -1,7 +1,7 @@
 """Move to another nightly: install it, build for it, run its tests (gates.py), and only if all pass
 make it the one this is for. Nothing is changed otherwise.
 
-    python3 rustc/tools/follow.py [nightly-YYYY-MM-DD]     without one, the newest
+    python3 tools/follow.py [nightly-YYYY-MM-DD]     without one, the newest
 """
 
 import argparse
@@ -30,12 +30,12 @@ if not re.fullmatch(r"nightly-\d{4}-\d\d-\d\d", nightly):
 before = (root / "nightly").read_text().strip()
 if nightly == before and not args.keep:
     raise SystemExit(f"{nightly} is the one already")
-env = dict(os.environ, STOGIR_NIGHTLY=nightly, SG_OUT=str(root.parent / "out/follow" / nightly))
+env = dict(os.environ, STOGIR_NIGHTLY=nightly, SG_OUT=str(root / "out/follow" / nightly))
 print(f"from {before} to {nightly}", flush=True)
 subprocess.run(["rustup", "toolchain", "install", nightly, "--profile", "minimal", "--no-self-update"]
                + [x for c in ("rustc-dev", "rust-src", "llvm-tools", "clippy", "rustfmt") for x in ("--component", c)], check=True)
 subprocess.run([root / "build.sh", "toolchain"], env=env, check=True)
-env["LLVM_PREFIX"] = os.environ.get("LLVM_PREFIX") or str(root.parent / "out/llvm" / nightly)
+env["LLVM_PREFIX"] = os.environ.get("LLVM_PREFIX") or str(root / "out/llvm" / nightly)
 if subprocess.run(["python3", root / "tools/gates.py"], env=env, check=False).returncode:
     raise SystemExit(f"{nightly} does not pass; still {before}")
 if not args.keep:

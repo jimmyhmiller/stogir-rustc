@@ -1,7 +1,7 @@
-"""Run the tests of rustc/test that a build has to pass, on the build in SG_OUT or out/rustc.
+"""Run the tests of test/ that a build has to pass, on the build in SG_OUT or out/rustc.
 What each printed is beside the build, and here if it failed.
 
-    python3 rustc/tools/gates.py [--only rustc,abi] [--without toolchain]
+    python3 tools/gates.py [--only rustc,abi] [--without toolchain]
 """
 
 import argparse
@@ -29,7 +29,7 @@ parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.R
 parser.add_argument("--only", type=names, default=list(GATES))
 parser.add_argument("--without", type=names, default=[])
 args = parser.parse_args()
-build = Path(os.environ.get("SG_OUT", root.parent / "out/rustc")).resolve()
+build = Path(os.environ.get("SG_OUT", root / "out/rustc")).resolve()
 failed = []
 for name in args.only:
     if name in args.without:

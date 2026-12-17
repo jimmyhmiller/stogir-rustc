@@ -2,4 +2,4 @@
 name = "stogir-rustc-bench"
 source-roots = ["src"]
 [dependencies]
-stogir-rustc = {path = "../../adapter/rustc"}
+stogir-rustc = {path = "../../importer"}

@@ -1,7 +1,8 @@
 name: rustc
 
 # Stogir as rustc's backend, on each machine it runs on: built for the nightly that
-# rustc/nightly names, with the Coil that rustc/coil names, and tried against stock rustc.
+# `nightly` names, with the Coil and the backend that `coil` and `backend` name, and tried
+# against stock rustc.
 on:
   push:
     branches: [main]
@@ -32,16 +33,14 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: ./.github/actions/setup
-      - name: The engine's own tests
-        run: python3 tools/check.py "$COIL" --count 300
       - name: The toolchain
-        run: rustc/build.sh toolchain
+        run: ./build.sh toolchain
       - name: Tests against stock rustc
-        run: python3 rustc/tools/gates.py
+        run: python3 tools/gates.py
       # There is no Coil that runs on this machine yet, and only this part needs it.
       - name: What AArch64 Linux needs of Coil
         if: matrix.target == 'x86_64-unknown-linux-gnu'
-        run: SG_OUT="$PWD/out/arm" rustc/build.sh backend aarch64-unknown-linux-gnu
+        run: SG_OUT="$PWD/out/arm" ./build.sh backend aarch64-unknown-linux-gnu
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         with:
@@ -64,9 +63,9 @@ jobs:
           name: aarch64-unknown-linux-gnu
           path: out/rustc
       - name: The backend
-        run: rustc/build.sh rustc
+        run: ./build.sh rustc
       - name: Tests against stock rustc
-        run: python3 rustc/tools/gates.py --without toolchain
+        run: python3 tools/gates.py --without toolchain
 
   newest:
     name: The newest nightly
@@ -76,4 +75,4 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
       - uses: ./.github/actions/setup
-      - run: python3 rustc/tools/follow.py --keep
+      - run: python3 tools/follow.py --keep

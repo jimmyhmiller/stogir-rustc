@@ -20,7 +20,7 @@ from scale_phases import binary_sizes, summarize
 
 ROOT = Path(__file__).resolve().parents[1]
 BENCH = ROOT / "bench"
-BUILD = Path(os.environ.get("SG_OUT", ROOT.parent / "out/rustc")).resolve()
+BUILD = Path(os.environ.get("SG_OUT", ROOT / "out/rustc")).resolve()
 CHANNEL = (ROOT / "nightly").read_text().strip()
 TARGET = "aarch64-apple-darwin" if sys.platform == "darwin" else f"{platform.machine()}-unknown-linux-gnu"
 NEXT = "2b87c1306e8b275e20b2325361c85e266a23c5a4"

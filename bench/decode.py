@@ -11,7 +11,7 @@ from pathlib import Path
 from statistics import median
 
 root = Path(__file__).resolve().parents[1]
-build = root.parent / "out/rustc"
+build = root / "out/rustc"
 target = "aarch64-apple-darwin"
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--profile", choices=("debug", "release", "both"), default="both")

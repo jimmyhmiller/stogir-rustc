@@ -29,7 +29,7 @@ parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.R
 parser.add_argument("crates", nargs="*", help="only these")
 parser.add_argument("--project", type=Path, default=ROOT / "test/coverage/top")
 parser.add_argument("--profiles", nargs="+", default=["release", "dev"], choices=("release", "dev"))
-parser.add_argument("--work", type=Path, default=ROOT.parent / "out/top-bench")
+parser.add_argument("--work", type=Path, default=ROOT / "out/top-bench")
 parser.add_argument("--runs", type=int, default=5)
 parser.add_argument("--builds", type=int, default=3)
 parser.add_argument("--compile", action="store_true", help="only how long compiling takes")

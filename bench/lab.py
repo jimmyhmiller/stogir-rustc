@@ -19,7 +19,7 @@ from pathlib import Path
 
 from scale import BUILD, CHANNEL, NEXT, ROOT, TARGET, environment, fixture, prepare_app
 
-LAB = ROOT.parent / "out" / "lab"
+LAB = ROOT / "out" / "lab"
 # name: package, extra cargo arguments, binary, program arguments
 APPS = {
     "tokio": ("check-tokio", [], "check-tokio", []),

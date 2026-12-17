@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 from time import perf_counter
 
 root = Path(__file__).resolve().parents[1]
-build = root.parent / "out/rustc"
+build = root / "out/rustc"
 parser = argparse.ArgumentParser()
 parser.add_argument("--profile", choices=("debug", "release", "both"), default="both")
 parser.add_argument("--pairs", type=int, default=15)

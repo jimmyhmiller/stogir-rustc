@@ -21,17 +21,29 @@ have several builds. A compiler in a changing checkout can pick up newer
 macros even when the executable stays the same. Check both `"$COIL" -V` and
 `"$COIL" --print-stdlib-path`. Use a matching installation outside this
 repository so Coil's namespace search sees only one copy of the backend.
+
+The backend itself is another repository, which is to be beside this one:
+
+```sh
+git clone https://github.com/jimmyhmiller/coil-stogir-declarative ../coil-stogir-declarative
+git -C ../coil-stogir-declarative checkout "$(cat backend)"
+```
+
+[backend](backend) names the commit of it that this was last tested with, and the build
+says when another is there. A worktree of this repository needs one beside it as well:
+make it as `.worktrees/NAME/stogir-rustc`, with a link `.worktrees/NAME/coil-stogir-declarative`.
+
 What Coil compiles can be made on another machine than it is for, by
-`./rustc/build.sh backend aarch64-unknown-linux-gnu` say, and `libstogir_backend.a`
-copied to `out/rustc` there, where `./rustc/build.sh rustc` does the rest.
+`./build.sh backend aarch64-unknown-linux-gnu` say, and `libstogir_backend.a`
+copied to `out/rustc` there, where `./build.sh rustc` does the rest.
 
 [nightly](nightly) names the one rustc this is for. The headers and tools of the LLVM
 that rustc is linked with come from Rust's own builds: the first build has
 [llvm.sh](tools/llvm.sh) put them in `out/llvm`. Set `LLVM_PREFIX` to use another copy of that version.
 
 ```sh
-rustup toolchain install "$(cat rustc/nightly)" --component rustc-dev --component rust-src --component llvm-tools
-./rustc/build.sh toolchain
+rustup toolchain install "$(cat nightly)" --component rustc-dev --component rust-src --component llvm-tools
+./build.sh toolchain
 rustup toolchain link stogir "$PWD/out/rustc/toolchain"
 cargo +stogir build --release
 ```
@@ -41,15 +53,15 @@ Stogir as the backend of every compilation and `std` compiled by it. `rustc +sto
 says which Stogir it has, and `-Zcodegen-backend=llvm` still asks for LLVM. What is the
 same as the nightly's shares its room on disk.
 
-`./rustc/build.sh` alone builds the backend for the nightly as it is installed, and the
+`./build.sh` alone builds the backend for the nightly as it is installed, and the
 launcher `cargo-stogir` runs Cargo with that.
 
 ```sh
-./rustc/build.sh
-SG_ONLY=1 ./rustc/cargo-stogir run --locked --manifest-path rustc/examples/brotli/Cargo.toml
-SG_ONLY=1 ./rustc/cargo-stogir run --release --locked --manifest-path rustc/examples/brotli/Cargo.toml
-SG_ONLY=1 SG_HOST=1 ./rustc/cargo-stogir run --release --locked --manifest-path rustc/examples/tokio/Cargo.toml
-SG_ONLY=1 ./rustc/cargo-stogir test --release --locked --manifest-path rustc/examples/rustc-unwind/Cargo.toml
+./build.sh
+SG_ONLY=1 ./cargo-stogir run --locked --manifest-path examples/brotli/Cargo.toml
+SG_ONLY=1 ./cargo-stogir run --release --locked --manifest-path examples/brotli/Cargo.toml
+SG_ONLY=1 SG_HOST=1 ./cargo-stogir run --release --locked --manifest-path examples/tokio/Cargo.toml
+SG_ONLY=1 ./cargo-stogir test --release --locked --manifest-path examples/rustc-unwind/Cargo.toml
 ```
 
 To try your own package, run the launcher's absolute path in your project
@@ -57,8 +69,8 @@ directory with the usual Cargo arguments. For example, from this checkout
 you can run the following against a specific manifest.
 
 ```sh
-SG_ONLY=1 SG_HOST=1 ./rustc/cargo-stogir build --manifest-path /path/to/Cargo.toml
-SG_ONLY=1 SG_HOST=1 ./rustc/cargo-stogir build --release --manifest-path /path/to/Cargo.toml
+SG_ONLY=1 SG_HOST=1 ./cargo-stogir build --manifest-path /path/to/Cargo.toml
+SG_ONLY=1 SG_HOST=1 ./cargo-stogir build --release --manifest-path /path/to/Cargo.toml
 ```
 
 Profiles can ask for `lto = "fat"` or `"thin"`, `debug = true` at any level,
@@ -68,9 +80,9 @@ You can also select the [codegen backend](https://doc.rust-lang.org/unstable-boo
 for a single compiler invocation.
 
 ```sh
-SG_ONLY=1 rustc "+$(cat rustc/nightly)" -O \
+SG_ONLY=1 rustc "+$(cat nightly)" -O \
     -Zcodegen-backend="$PWD/out/rustc/night/libstogir.dylib" \
-    rustc/examples/demo.rs -o out/demo
+    examples/demo.rs -o out/demo
 ./out/demo
 ```
 
@@ -79,11 +91,11 @@ builds a loadable backend in `out/rustc`. It stops if [the patch](night/rustc.pa
 does not fit that source exactly. Both the importer and the Rust compiler wrappers link to the
 nightly's own LLVM. The private compiler ABI is specific to this nightly.
 The installed compiler, global Cargo settings and application sources stay
-unchanged. Run `./rustc/build.sh` again after changing the backend.
+unchanged. Run `./build.sh` again after changing the backend.
 
 [follow.py](tools/follow.py) moves to another nightly, the newest if none is named: it
 installs it, builds, runs the tests, and changes [nightly](nightly) only if they all pass.
-[CI](../.github/workflows/rustc.yml) builds and tests on all three machines, and tries the
+[CI](.github/workflows/rustc.yml) builds and tests on all three machines, and tries the
 newest nightly each week.
 
 A build compiles code for the machine it is of: AArch64 or x86-64. The one on a
@@ -95,12 +107,12 @@ target is left to LLVM, which is said, or an error with `SG_ONLY=1`.
 Rustc handles expansion, type and borrow checking, MIR optimization,
 monomorphization and ABI lowering. The nightly's LLVM builder constructs
 the IR in memory. [The backend](night/pipeline.rs) hands that original
-module to [the importer](../adapter/rustc/) before rustc's LLVM optimizer
+module to [the importer](importer/) before rustc's LLVM optimizer
 would run. There is no textual IR, bitcode round trip or additional
 compiler process on this path. The object goes directly to the path rustc
 expects. Cargo still controls caching and rustc invokes the usual linker.
 
-The importer is written in Stogir's own languages. [llvm.ops](../adapter/rustc/llvm.ops)
+The importer is written in Stogir's own languages. [llvm.ops](importer/llvm.ops)
 says what operations LLVM's IR has, with its intrinsics, and the `.translate`
 files what each is in CIR, by the types it is of. The `.pass` files walk
 functions, constants and debugging metadata, and what is written in Coil
@@ -110,7 +122,7 @@ binds LLVM's C interface.
 * At levels 1, 2, 3, `s` and `z` the adapter passes a whole codegen unit to
   Stogir's module inliner. After inlining, it follows references to compile
   the reachable private functions. The [optimizing
-  graph pipeline](../backend/plans.pipeline) handles simplification,
+  graph pipeline](https://github.com/jimmyhmiller/coil-stogir-declarative/blob/main/backend/plans.pipeline) handles simplification,
   promotion, memory forwarding, loop and branch transforms, instruction
   selection and register allocation.
   The importer also handles a Rust-specific case where a helper's calls
@@ -124,21 +136,21 @@ binds LLVM's C interface.
 * LLVM optimizes the units of a crate apart and then, by default, together
   by a ThinLTO of its own. Stogir makes one unit of an optimized crate, unless
   the build is incremental or asks for a number of units, and compiles its
-  functions on several [threads](../adapter/crew.coil), as many as Cargo's
+  functions on several [threads](https://github.com/jimmyhmiller/coil-stogir-declarative/blob/main/adapter/crew.coil), as many as Cargo's
   jobserver allows. The object is the same for any number of them.
 * With LTO, fat or thin, the crates' unoptimized bitcode is linked into one
   module, what is not exported is made private, and Stogir compiles that. The
   shipped `std` takes part. Crates carry that bitcode where LLVM puts its own.
 * Frame objects that are never wanted at once share their room, and one copied
   whole into another that is wanted only after is made there to begin with
-  ([objects.pass](../backend/objects.pass)): Rust moves large values often.
+  ([objects.pass](https://github.com/jimmyhmiller/coil-stogir-declarative/blob/main/backend/objects.pass)): Rust moves large values often.
 * A guaranteed tail call (`become`) always reuses the caller's frame, and by
   `extern "tail"` the function called may take more arguments on the stack than
   the one that calls it, which LLVM does not always manage. The calling conventions `preserve-most`, `preserve-none` and `tail`, whose
   registers only LLVM's code agrees on, are C's between functions Stogir
   compiles. A unit that has them is an error if it also has something Stogir
   does not compile, for LLVM's code would not agree with the other units'.
-* The [DWARF writer](../adapter/rustc/debug.pass) uses Rust's source metadata
+* The [DWARF writer](importer/debug.pass) uses Rust's source metadata
   and Stogir's instruction offsets, frame layout and variable locations. It
   emits source lines, types, lexical and inlined scopes, globals and locals.
   It says where variables are at every level, in DWARF 2 to 5, whole or split
@@ -146,11 +158,11 @@ binds LLVM's C interface.
 * Inline assembly, naked functions and `global_asm!` are assembled by LLVM's
   assembler, which rustc has with it, and placed as Stogir's own code is.
 * The object is written from a description of the file format:
-  [macho.layout](../adapter/rustc/macho.layout) or [elf.layout](../adapter/rustc/elf.layout).
+  [macho.layout](importer/macho.layout) or [elf.layout](importer/elf.layout).
 * Of the machine Stogir uses what `-C target-cpu` and `-C target-feature` say it
   has, and functions with features of their own use those.
 
-The [adapter](../adapter/rustc/) emits compact unwind entries for frameless
+The [adapter](importer/) emits compact unwind entries for frameless
 functions, DWARF frame records for stack frames, and exception tables for
 the pinned [Rust personality](https://github.com/rust-lang/rust/blob/f7d782a3be46d6bb4b9792fe69a61db389ba1769/library/std/src/sys/personality/gcc.rs).
 The examples use normal release settings including panic unwinding.
@@ -175,7 +187,7 @@ Prebuilt libraries such as `std` stay as supplied by rustup. Native C and
 assembly build steps still use their own tools. Standalone bitcode and IR
 outputs contain rustc's original IR. A unit that has something Stogir does
 not compile uses LLVM's optimizer and writer on its original IR. `--emit=asm` is
-Stogir's own code, written out from the object ([listing.pass](../adapter/rustc/listing.pass)).
+Stogir's own code, written out from the object ([listing.pass](importer/listing.pass)).
 For `-C instrument-coverage`, `-C passes` and the address, thread and realtime
 sanitizers LLVM's passes add their counters and checks to the IR of each crate,
 and Stogir compiles that. Profile-guided builds, sanitizers that are part of
@@ -221,15 +233,15 @@ checks every byte of the decoded records. The regex application runs
 lengths. It also verifies rejection of invalid patterns.
 
 ```sh
-cargo "+$(cat rustc/nightly)" fetch --locked --manifest-path rustc/bench/survey/Cargo.toml
-./rustc/bench/profile.py rustc/bench/survey/Cargo.toml --sort share --out out/survey.json
-./rustc/bench/profile.py rustc/examples/brotli/Cargo.toml --out out/profile.json
-./rustc/bench/profile.py rustc/examples/brotli/Cargo.toml --level 2 --sort share --out out/profile-O2.json
+cargo "+$(cat nightly)" fetch --locked --manifest-path bench/survey/Cargo.toml
+./bench/profile.py bench/survey/Cargo.toml --sort share --out out/survey.json
+./bench/profile.py examples/brotli/Cargo.toml --out out/profile.json
+./bench/profile.py examples/brotli/Cargo.toml --level 2 --sort share --out out/profile-O2.json
 ```
 
 ## Tests and benchmarks
 
-`python3 rustc/tools/gates.py` runs the tests every build has to pass.
+`python3 tools/gates.py` runs the tests every build has to pass.
 
 The Python checks and timed builds run locked and offline. Fetch the
 examples once if needed. The differential test also needs the `brotli`
@@ -238,33 +250,33 @@ local test records by [generate.py](examples/brotli/generate.py).
 
 ```sh
 for app in cargo-demo rustc-unwind brotli corpus regex tokio; do
-    cargo "+$(cat rustc/nightly)" fetch --locked --manifest-path "rustc/examples/$app/Cargo.toml"
+    cargo "+$(cat nightly)" fetch --locked --manifest-path "examples/$app/Cargo.toml"
 done
-python3 rustc/test/rustc.py --strict --out out/rustc-tests.json
-python3 rustc/test/debug.py
-python3 rustc/test/differential.py
-python3 rustc/test/launcher.py
-python3 rustc/test/simd.py --no-half
-python3 rustc/test/abi.py
-python3 rustc/test/ranges.py
-python3 rustc/test/entries.py
-python3 rustc/test/toolchain.py
-python3 rustc/test/ecosystem.py --strict
-python3 rustc/test/ecosystem.py --strict --profile release --lto fat
-python3 rustc/test/ui.py /path/to/rust/tests/ui
-python3 rustc/bench/breakdown.py --out out/breakdown.json
-python3 rustc/bench/stages.py --pairs 5 --out out/stages.json
-python3 rustc/bench/cargo.py brotli --strict --out out/brotli.json
-python3 rustc/bench/cargo.py brotli --strict --level 2 --out out/brotli-O2.json
-python3 rustc/bench/cargo.py brotli --strict --codegen-units 1 --out out/brotli-one-unit.json
-python3 rustc/bench/cargo.py brotli --strict -j 12 --out out/brotli-12.json
-python3 rustc/bench/cargo.py brotli --strict --edit-decoder --runs 3 --phase-pairs 0 --out out/decoder-edit.json
-python3 rustc/bench/cargo.py regex --strict --pairs 7 --runs 3 --out out/regex.json
-python3 rustc/bench/cargo.py regex --strict --pairs 7 --runs 3 -j 12 --out out/regex-12.json
-python3 rustc/bench/cargo.py corpus --strict --pairs 7 --runs 3 --out out/corpus.json
-python3 rustc/bench/cargo.py cargo-demo --strict --runs 3 --force-comparison --out out/demo.json
-python3 rustc/bench/decode.py --out out/decode.csv
-python3 rustc/bench/decode.py --codegen-units 1 --out out/decode-one-unit.csv
+python3 test/rustc.py --strict --out out/rustc-tests.json
+python3 test/debug.py
+python3 test/differential.py
+python3 test/launcher.py
+python3 test/simd.py --no-half
+python3 test/abi.py
+python3 test/ranges.py
+python3 test/entries.py
+python3 test/toolchain.py
+python3 test/ecosystem.py --strict
+python3 test/ecosystem.py --strict --profile release --lto fat
+python3 test/ui.py /path/to/rust/tests/ui
+python3 bench/breakdown.py --out out/breakdown.json
+python3 bench/stages.py --pairs 5 --out out/stages.json
+python3 bench/cargo.py brotli --strict --out out/brotli.json
+python3 bench/cargo.py brotli --strict --level 2 --out out/brotli-O2.json
+python3 bench/cargo.py brotli --strict --codegen-units 1 --out out/brotli-one-unit.json
+python3 bench/cargo.py brotli --strict -j 12 --out out/brotli-12.json
+python3 bench/cargo.py brotli --strict --edit-decoder --runs 3 --phase-pairs 0 --out out/decoder-edit.json
+python3 bench/cargo.py regex --strict --pairs 7 --runs 3 --out out/regex.json
+python3 bench/cargo.py regex --strict --pairs 7 --runs 3 -j 12 --out out/regex-12.json
+python3 bench/cargo.py corpus --strict --pairs 7 --runs 3 --out out/corpus.json
+python3 bench/cargo.py cargo-demo --strict --runs 3 --force-comparison --out out/demo.json
+python3 bench/decode.py --out out/decode.csv
+python3 bench/decode.py --codegen-units 1 --out out/decode-one-unit.csv
 ```
 
 The tests exercise a stock Rust caller and callback around three generated

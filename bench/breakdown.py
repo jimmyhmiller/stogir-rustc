@@ -20,7 +20,7 @@ from statistics import mean, median
 from time import CLOCK_MONOTONIC, clock_gettime_ns
 
 root = Path(__file__).resolve().parents[1]
-build = root.parent / "out/rustc"
+build = root / "out/rustc"
 target = "aarch64-apple-darwin"
 crates = {"alloc_no_stdlib", "alloc_stdlib", "brotli_decompressor", "check_brotli"}
 units = {

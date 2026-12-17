@@ -159,7 +159,7 @@ def auxiliaries(path, said, folder, native, level, revision, seen):
     return externs
 
 
-# What `rustc/README.md` says stays LLVM's, which a strict run refuses.
+# What `README.md` says stays LLVM's, which a strict run refuses.
 LEFT_TO_LLVM = ("stack-protector=",)
 
 

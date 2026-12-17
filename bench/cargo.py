@@ -19,7 +19,7 @@ from statistics import median
 from time import perf_counter
 
 root = Path(__file__).resolve().parents[1]
-build = root.parent / "out" / "rustc"
+build = root / "out" / "rustc"
 target = "aarch64-apple-darwin"
 channel = (root / "nightly").read_text().strip()
 parser = argparse.ArgumentParser(description=__doc__)

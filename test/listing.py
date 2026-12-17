@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Whether `--emit asm` says what `--emit obj` writes.
 
-  rustc/test/listing.py                     the programs here, at levels 0 to 3, with and without -g
-  rustc/test/listing.py OBJECT ASSEMBLY …   pairs made elsewhere
+  test/listing.py                     the programs here, at levels 0 to 3, with and without -g
+  test/listing.py OBJECT ASSEMBLY …   pairs made elsewhere
 
 The assembly is assembled, and has to be the object again: each section's
 bytes, each address that the linker fills in, by what it is of, each symbol,

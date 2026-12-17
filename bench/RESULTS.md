@@ -45,7 +45,7 @@ All timed comparisons below run without that profiler.
   The registry and filesystem caches were warm. Both arms used release,
   the same target, SDK, rustup toolchain, job count and offline Cargo.
   Stock ran the pinned Cargo via rustup. Stogir ran the full
-  `SG_ONLY=1 ./rustc/cargo-stogir` launcher, which calls that same Cargo.
+  `SG_ONLY=1 ./cargo-stogir` launcher, which calls that same Cargo.
   The launcher caches the sysroot path selected when the plugin was built.
 * One warm-up round was discarded. The order reversed each round.
   The [build samples](builds.csv) give milliseconds per invocation.
@@ -94,7 +94,7 @@ emitter. A [separate repeat](tiny.csv) with just the two compilers took
 respectively. Stogir won 5 of those 15 pairs.
 
 ```sh
-python3 rustc/bench/cargo.py cargo-demo --pairs 15 --strict --phase-pairs 0 --runs 1
+python3 bench/cargo.py cargo-demo --pairs 15 --strict --phase-pairs 0 --runs 1
 ```
 
 The separate [driver probes](stages.py) show some of those fixed costs.
@@ -207,7 +207,7 @@ from the worktree root.
 ```sh
 dir="$(mktemp -d "$PWD/out/survey.XXXXXXXX")"
 CARGO_TARGET_DIR="$dir" SG_LOG="$dir/units.tsv" RUSTFLAGS=-Csave-temps \
-    ./rustc/cargo-stogir build --release --locked --offline -j 2 \
-    --manifest-path rustc/bench/survey/Cargo.toml
-python3 rustc/tools/audit.py "$dir/aarch64-apple-darwin/release/build" "$dir/units.tsv"
+    ./cargo-stogir build --release --locked --offline -j 2 \
+    --manifest-path bench/survey/Cargo.toml
+python3 tools/audit.py "$dir/aarch64-apple-darwin/release/build" "$dir/units.tsv"
 ```

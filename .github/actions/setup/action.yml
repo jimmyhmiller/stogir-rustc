@@ -11,8 +11,16 @@ runs:
       id: pins
       shell: bash
       run: |
-        echo "coil=$(cat rustc/coil)" >> "$GITHUB_OUTPUT"
-        echo "nightly=$(cat rustc/nightly)" >> "$GITHUB_OUTPUT"
+        echo "coil=$(cat coil)" >> "$GITHUB_OUTPUT"
+        echo "nightly=$(cat nightly)" >> "$GITHUB_OUTPUT"
+
+    - name: The backend, beside this repository
+      shell: bash
+      run: |
+        commit="$(cat backend)"
+        git init -q ../coil-stogir-declarative && cd ../coil-stogir-declarative
+        git fetch -q --depth=1 https://github.com/jimmyhmiller/coil-stogir-declarative.git "$commit"
+        git checkout -q FETCH_HEAD
 
     - name: LLVM 21 and a debugger, on Linux
       if: runner.os == 'Linux'
@@ -69,5 +77,5 @@ runs:
       shell: bash
       run: |
         for app in cargo-demo rustc-unwind brotli corpus regex tokio; do
-          cargo "+${{ steps.pins.outputs.nightly }}" fetch --locked --manifest-path "rustc/examples/$app/Cargo.toml"
+          cargo "+${{ steps.pins.outputs.nightly }}" fetch --locked --manifest-path "examples/$app/Cargo.toml"
         done

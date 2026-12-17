@@ -162,13 +162,13 @@ decoder example produced 26 in debug and seven in each release profile.
 2. The Rust bridge used to send release functions to Stogir one at a
    time. The C compiler's performance branch (`stogir-c` using backend
    commit `6856ef3`) collects functions in a module and compiles
-   the reachable ones after inlining. The [Rust bridge](../../adapter/rustc/bridge.coil)
+   the reachable ones after inlining. The [Rust bridge](../importer/bridge.coil)
    now does the same for each codegen unit at levels 2 and 3. It honors
    inlining hints, retains functions whose addresses are taken, and
    preserves Rust cleanup edges. On the Brotli app, Stogir emitted 142
    of 331 imported function bodies in release. The debug path emitted
    all 523.
-3. The [importer](../../adapter/rustc/) now handles fixed-size copies and
+3. The [importer](../importer/) now handles fixed-size copies and
    recognizes a complete, read-only copy of an immutable table into a
    private stack slot. The original code for `ReadCommandInternal`
    copied all 704 entries of `prefix::kCmdLut`, 5,632 bytes, before
@@ -184,8 +184,8 @@ decoder example produced 26 in debug and seven in each release profile.
    lets the optimizer see ordinary iterator and rotation operations
    inside the application loop without disabling panic unwinding.
 
-Debug uses Stogir's direct compiler with [DWARF](../../adapter/rustc/debug.pass) for source
-lines, scopes and variable locations. Release uses the [optimizing plan](../../backend/plans.pipeline),
+Debug uses Stogir's direct compiler with [DWARF](../importer/debug.pass) for source
+lines, scopes and variable locations. Release uses the [optimizing plan](https://github.com/jimmyhmiller/coil-stogir-declarative/blob/main/backend/plans.pipeline),
 including stack promotion, simplification, memory forwarding, range facts,
 loop transforms, instruction selection and register allocation. It can
 inline within a unit. The C performance branch and this Rust branch have
@@ -410,7 +410,7 @@ saved temporaries nor tracing. The isolated test builds both compilers'
 executables with saved temporaries to audit the target objects.
 
 ```sh
-bench=rustc/bench
+bench=bench
 out=out/rustc/comparison
 mkdir -p "$out"
 run_builds() {

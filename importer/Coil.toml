@@ -2,7 +2,7 @@
 name = "stogir-rustc"
 source-roots = ["."]
 [dependencies]
-native-backend = {path = "../.."}
+native-backend = {path = "../../coil-stogir-declarative"}
 [readers]
 ".ops" = "lang.readers/reader"
 ".pass" = "lang.readers/reader"

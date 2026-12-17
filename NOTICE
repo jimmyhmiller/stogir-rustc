@@ -1,0 +1,15 @@
+Stogir for rustc
+
+This was made in coil-stogir-declarative
+(https://github.com/jimmyhmiller/coil-stogir-declarative), the backend it
+builds on, and has its history from there. See that repository's NOTICE for
+where the backend comes from.
+
+importer/dwarf.pass was first among that repository's library passes
+(native/), which are distributed under the Apache License 2.0 with LLVM
+Exceptions; see its native/NOTICE. The rest is under the MIT License, in
+LICENSE.
+
+night/rustc.patch changes a copy of rustc's own rustc_codegen_llvm, which is
+made when this is built and is not part of this repository. Rust is under the
+MIT License and the Apache License 2.0 (https://github.com/rust-lang/rust).

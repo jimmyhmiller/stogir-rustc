@@ -34,12 +34,16 @@ case "${1:-all}" in
     *) echo "usage: $0 [all|backend [TARGET]|rustc|link|toolchain]" >&2; exit 2;;
 esac
 if [[ ${1:-all} == all || $1 == toolchain || $1 == backend ]]; then
+    engine="$root/../coil-stogir-declarative"
+    [[ -f "$engine/Coil.toml" ]] || { echo "The backend is not at $engine: clone https://github.com/jimmyhmiller/coil-stogir-declarative there" >&2; exit 1; }
+    pinned="$(<"$root/backend")" found="$(git -C "$engine" rev-parse HEAD)"
+    [[ $found == "$pinned" ]] || echo "Note: the backend beside this is at $found, and \`backend\` names $pinned" >&2
     include="$(llvm-config --includedir)" other=()
     if [[ ${1:-all} == backend && -n ${2:-} && $2 != "$target" ]]; then
         other=(--target "$2")
         export STOGIR_ARCH="${2%%-*}"
     fi
-    (cd "$root/../adapter/rustc"; CPATH="$include" C_INCLUDE_PATH="$include" \
+    (cd "$root/importer"; CPATH="$include" C_INCLUDE_PATH="$include" \
         "${COIL:-coil}" build emit.coil --lib --release ${other[@]+"${other[@]}"} -o "$build/libstogir_backend.a")
     [[ ${#other[@]} == 0 ]] || { echo "Ready for $2: $build/libstogir_backend.a"; exit; }
 fi
@@ -83,6 +87,6 @@ if [[ ${1:-all} == toolchain ]]; then
     mkdir -p moved
     if [[ $target == *-apple-darwin ]]; then here=@loader_path; else here='$ORIGIN'; fi
     join moved "$here/../../.."
-    (cd "$root/../adapter/rustc"; "${COIL:-coil}" build start.coil --release -o "$build/moved/rustc")
+    (cd "$root/importer"; "${COIL:-coil}" build start.coil --release -o "$build/moved/rustc")
     python3 "$root/night/toolchain.py" "$target" "$sys"
 fi

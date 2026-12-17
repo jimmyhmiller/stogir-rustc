@@ -176,7 +176,7 @@ An isolated test sent the same operation through two paths to Stogir. One read u
 | 0 and 1 | 66 | 5 |
 | 2 and 3 | 64 | 22 |
 
-The packed version used one vector comparison at every level. The [optimizing adapter](../../adapter/machine.coil) uses stack slots to move the low eight bytes of a 128-bit vector, which adds instructions at levels 2 and 3. Each version passed 65,536 input checks at each level, covering all 256 equality masks and checking the bytes on either side of the output. This isolates a missed lowering. Its contribution to total bundling time is still unknown. Since then the importer keeps vectors whole ([vectors.translate](../../adapter/rustc/vectors.translate)), and [simd.py](../test/simd.py) tries every such operation.
+The packed version used one vector comparison at every level. The [optimizing adapter](https://github.com/jimmyhmiller/coil-stogir-declarative/blob/main/adapter/machine.coil) uses stack slots to move the low eight bytes of a 128-bit vector, which adds instructions at levels 2 and 3. Each version passed 65,536 input checks at each level, covering all 256 equality masks and checking the bytes on either side of the output. This isolates a missed lowering. Its contribution to total bundling time is still unknown. Since then the importer keeps vectors whole ([vectors.translate](../importer/vectors.translate)), and [simd.py](../test/simd.py) tries every such operation.
 
 ## Inlining experiment on both graphs
 
@@ -255,33 +255,33 @@ export NEXT=/path/to/next.js
 export REV=2b87c1306e8b275e20b2325361c85e266a23c5a4
 export CHANNEL=nightly-2026-08-20
 export TARGET=aarch64-apple-darwin
-export PATH="${LLVM_PREFIX:-$PWD/out/llvm/$(<rustc/nightly)}/bin:$PATH"
-cargo +"$CHANNEL" fetch --locked --target "$TARGET" --manifest-path rustc/examples/tokio/Cargo.toml
+export PATH="${LLVM_PREFIX:-$PWD/out/llvm/$(<nightly)}/bin:$PATH"
+cargo +"$CHANNEL" fetch --locked --target "$TARGET" --manifest-path examples/tokio/Cargo.toml
 git clone --local --no-checkout "$NEXT" out/scale-source
 git -C out/scale-source sparse-checkout set --cone .cargo crates turbopack scripts/send-trace-to-jaeger
 git -C out/scale-source checkout --detach "$REV"
 (cd out/scale-source && cargo +"$CHANNEL" fetch --locked --target "$TARGET")
 
-python3 -B rustc/bench/scale.py tokio --profiles debug release release-off --audit --out out/tokio-audit
-python3 -B rustc/bench/scale.py tokio --profiles debug release release-off --pairs 10 --runs 7 --out out/tokio-pairs
-python3 -B rustc/bench/scale.py turbopack --next out/scale-source --audit \
+python3 -B bench/scale.py tokio --profiles debug release release-off --audit --out out/tokio-audit
+python3 -B bench/scale.py tokio --profiles debug release release-off --pairs 10 --runs 7 --out out/tokio-pairs
+python3 -B bench/scale.py turbopack --next out/scale-source --audit \
     --profiles release-off release-off-z debug --out out/turbo-audit
-python3 -B rustc/bench/scale.py turbopack --next out/scale-source \
+python3 -B bench/scale.py turbopack --next out/scale-source \
     --profiles debug release-off --pairs 4 --runs 5 --out out/turbo-pairs
-python3 -B rustc/bench/scale.py turbopack --next out/scale-source \
+python3 -B bench/scale.py turbopack --next out/scale-source \
     --profiles release --pairs 4 --runs 5 --out out/thin-pairs
 
-python3 -B rustc/bench/scale.py tokio --profiles debug release release-off --phases --pairs 3 --out out/tokio-phases
-python3 -B rustc/bench/scale.py turbopack --next out/scale-source --phases \
+python3 -B bench/scale.py tokio --profiles debug release release-off --phases --pairs 3 --out out/tokio-phases
+python3 -B bench/scale.py turbopack --next out/scale-source --phases \
     --profiles debug release-off --pairs 2 --keep-binaries --out out/turbo-phases
-python3 -B rustc/bench/tokio_controls.py --out out/tokio-controls
-python3 -B rustc/bench/bundle_controls.py out/turbo-phases --out out/scale-bundles.csv
-python3 -B rustc/bench/scale.py tokio --profiles debug release \
+python3 -B bench/tokio_controls.py --out out/tokio-controls
+python3 -B bench/bundle_controls.py out/turbo-phases --out out/scale-bundles.csv
+python3 -B bench/scale.py tokio --profiles debug release \
     --inline-control 160 --pairs 4 --runs 7 --out out/tokio-inline
-python3 -B rustc/bench/scale.py turbopack --next out/scale-source --profiles debug release-off \
+python3 -B bench/scale.py turbopack --next out/scale-source --profiles debug release-off \
     --inline-control 160 --pairs 2 --runs 5 --out out/turbo-inline
 
-python3 -B rustc/bench/scale_report.py out/tokio-audit out/tokio-pairs \
+python3 -B bench/scale_report.py out/tokio-audit out/tokio-pairs \
     out/turbo-audit out/turbo-pairs out/thin-pairs \
     out/tokio-phases out/turbo-phases out/tokio-inline out/turbo-inline --out out/scale-results
 ```
@@ -291,7 +291,7 @@ Run the measurements sequentially. All builds after fetching use `--locked --off
 For the non-LTO Turbopack comparison in an existing checkout at this revision, set `CARGO_PROFILE_RELEASE_LTO=off` for the command only. Keep it on both sides for a fair comparison.
 
 ```sh
-export ST="$PWD/rustc/cargo-stogir"
+export ST="$PWD/cargo-stogir"
 cd out/scale-source
 CARGO_PROFILE_RELEASE_LTO=off cargo +"$CHANNEL" -Zhost-config -Ztarget-applies-to-host \
     --config target-applies-to-host=false build --locked --offline --release \

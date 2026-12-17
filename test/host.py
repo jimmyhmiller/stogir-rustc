@@ -20,7 +20,7 @@ X64 = TARGET.startswith("x86_64")
 NIGHTLY = os.environ.get("STOGIR_NIGHTLY") or (ROOT / "nightly").read_text().strip()
 CHANNEL = "+" + NIGHTLY
 # The tools of its LLVM, as env.sh has them.
-LLVM = Path(os.environ.get("LLVM_PREFIX") or ROOT.parent / "out/llvm" / NIGHTLY)
+LLVM = Path(os.environ.get("LLVM_PREFIX") or ROOT / "out/llvm" / NIGHTLY)
 # Where a program looks for libraries first.
 LIBRARIES = "DYLD_LIBRARY_PATH" if MAC else "LD_LIBRARY_PATH"
 SUFFIX = ".dylib" if HERE.endswith("darwin") else ".so"     # the backend's own
@@ -46,4 +46,4 @@ def plugin(build):
 
 
 def build_folder():
-    return Path(os.environ.get("SG_OUT", ROOT.parent / "out/rustc")).resolve()
+    return Path(os.environ.get("SG_OUT", ROOT / "out/rustc")).resolve()

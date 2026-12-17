@@ -1,7 +1,7 @@
 #!/bin/bash
 # Build the tools the benchmarks run, which are Coil: tools.sh replay|trace OUT.
-#   replay   compiles saved bitcode, or counts its instructions (tests/rustc-bench/src/replay.coil)
-#   trace    Cargo's RUSTC_WRAPPER, which takes each rustc's time (tests/rustc-bench/src/trace.coil)
+#   replay   compiles saved bitcode, or counts its instructions (bench/tools/src/replay.coil)
+#   trace    Cargo's RUSTC_WRAPPER, which takes each rustc's time (bench/tools/src/trace.coil)
 set -euo pipefail
 source "$(dirname "$0")/../env.sh"
 use_llvm
@@ -14,5 +14,5 @@ if [[ $1 == replay ]]; then
     lib="$(rustc "+$toolchain" --print sysroot)/lib"
     flags=(--link-flag "-L$lib" -lLLVM --link-flag "-Wl,-rpath,$lib")
 fi
-cd "$root/../tests/rustc-bench"
+cd "$root/bench/tools"
 "${COIL:-coil}" build "src/$1.coil" --release -o "$out" ${flags[@]+"${flags[@]}"} | grep -v Built || test "${PIPESTATUS[0]}" = 0
