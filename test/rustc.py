@@ -13,7 +13,7 @@ from pathlib import Path
 import host
 
 root = Path(__file__).resolve().parents[1]
-build = Path(os.environ.get("SG_OUT", root.parent / "out/rustc"))
+build = host.build_folder()
 target = host.TARGET
 channel = host.CHANNEL
 parser = argparse.ArgumentParser()
@@ -55,9 +55,9 @@ disassembler, merger, reporter = (
 )
 
 
-def check_rustc(tmp, source, alone=False):
-    """One program at every level: all of it native, and saying what stock rustc's says.
-    One that stock rustc gets wrong checks itself."""
+def check_rustc(tmp, source, alone=False, like=None):
+    """One program at every level: all of it native, and saying what stock rustc's says,
+    or stock rustc's of the program `like`. One that stock rustc gets wrong checks itself."""
     results = {}
     for level in ("0", "1", "2", "3", "s", "z"):
         flags = [
@@ -69,7 +69,7 @@ def check_rustc(tmp, source, alone=False):
             str(tmp / "demo"),
         ]
         if not alone:
-            execute(flags, base)
+            execute(flags if like is None else [*flags[:2], like, *flags[3:], "--cfg=plainly"], base)
             expected = execute([tmp / "demo"], base)
         log = tmp / (Path(source).stem + "-level-" + level)
         flags.append("-Zcodegen-backend=" + str(host.plugin(build)))
@@ -88,6 +88,14 @@ def check_rustc(tmp, source, alone=False):
         results[level] = {"native": len(rows), "output": expected.strip()[:200]}
     print(source, results, flush=True)
     return results
+
+
+def check_tails(tmp):
+    """Calls that end a function, against the same by functions and calls like any others:
+    LLVM cannot compile all of these on AArch64, and miscompiles some on x86-64."""
+    plain = tmp / "plainly.rs"
+    plain.write_text((root / "test/tails.rs").read_text().replace('extern "tail" fn', "fn").replace("become ", "return "))
+    return check_rustc(tmp, "test/tails.rs", like=plain)
 
 
 # How each machine's code and object files say what the checks below look for.
@@ -562,6 +570,7 @@ with tempfile.TemporaryDirectory(prefix="rustc-test-", dir=build) as path:
         "nans": check_rustc(tmp, "test/nans.rs", alone=True),
         "corners": check_rustc(tmp, "test/corners.rs"),
         "atomics": check_rustc(tmp, "test/atomics.rs"),
+        "tails": check_tails(tmp),
         **{name.removesuffix(".rs"): check_rustc(tmp, "test/" + name) for name in SAID["assembly"]},
         "smaller": check_smaller(tmp),
         "stops": check_stops(tmp),

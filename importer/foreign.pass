@@ -28,9 +28,9 @@ const CONVENTION-FAST = typed[u32](8);
 const CONVENTION-COLD = typed[u32](9);
 # System V's by name, on x86-64: C's there.
 const CONVENTION-SYSTEM-V = typed[u32](78);
-# These differ from C's in which registers are kept, and for the last in who gives
-# back the stack: only speed is lost by C's, if both sides have it, so a module
-# that says them is not LLVM's to make.
+# These differ from C's in which registers are kept: only speed is lost by C's, if
+# both sides have it, so a module that says them is not LLVM's to make. By the last,
+# what is called may also leave the stack pointer elsewhere (rt/graph.coil's CALL-MOVES).
 const CONVENTION-PRESERVE-MOST = typed[u32](14);
 const CONVENTION-PRESERVE-NONE = typed[u32](21);
 const CONVENTION-TAIL = typed[u32](18);

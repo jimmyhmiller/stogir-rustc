@@ -106,7 +106,7 @@ def main():
     parser.add_argument("--levels", default="0,1,2,3,s,z")
     parser.add_argument("--keep", type=pathlib.Path)
     opts = parser.parse_args()
-    out = pathlib.Path(os.environ.get("SG_OUT", HERE.parents[1] / "out"))
+    out = host.build_folder()
     backend = [f"-Zcodegen-backend={host.plugin(out)}"]
     env = host.settings(dict(os.environ, SG_ONLY="1"))
     failed = False

@@ -17,7 +17,7 @@ from pathlib import Path
 import host
 
 root = Path(__file__).resolve().parents[1]
-build = Path(os.environ.get("SG_OUT", root.parent / "out/rustc")).resolve()
+build = host.build_folder()
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("sources", type=Path, help="rustc's tests/coverage")
 parser.add_argument("only", nargs="*", help="only tests whose name has one of these in it")

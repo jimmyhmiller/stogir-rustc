@@ -55,7 +55,7 @@ runs:
         git init -q "$RUNNER_TEMP/coil" && cd "$RUNNER_TEMP/coil"
         git fetch -q --depth=1 https://github.com/jimmyhmiller/coil.git "$COIL_COMMIT" && git checkout -q FETCH_HEAD
         scripts/native/build-curl.sh
-        python3 scripts/dev.py build full
+        python3 scripts/dev.py build full --no-install
         python3 scripts/dev.py install --source build/bin/coil --dest ~/coil/bin/coil
 
     - name: Where Coil is

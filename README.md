@@ -130,8 +130,9 @@ binds LLVM's C interface.
 * Frame objects that are never wanted at once share their room, and one copied
   whole into another that is wanted only after is made there to begin with
   ([objects.pass](../backend/objects.pass)): Rust moves large values often.
-* A guaranteed tail call (`become`) always reuses the caller's frame. The
-  calling conventions `preserve-most`, `preserve-none` and `tail`, whose
+* A guaranteed tail call (`become`) always reuses the caller's frame, and by
+  `extern "tail"` the function called may take more arguments on the stack than
+  the one that calls it, which LLVM does not always manage. The calling conventions `preserve-most`, `preserve-none` and `tail`, whose
   registers only LLVM's code agrees on, are C's between functions Stogir
   compiles. A unit that has them is an error if it also has something Stogir
   does not compile, for LLVM's code would not agree with the other units'.
@@ -288,7 +289,8 @@ Stogir's with random lists of arguments; each compares all six levels
 with stock. Where the suites name a machine's instructions or an object format's words,
 they have those of all three targets, and `SG_TARGET=aarch64-unknown-linux-gnu` runs them
 for that one with a `rustc` found first that links for it and an emulator. [ui.py](test/ui.py) runs rustc's own tests that run a program, from
-a checkout of its sources at the nightly's commit, [covered.py](test/covered.py) its
+a checkout of its sources at the nightly's commit (one that `varies` has threads that race, and printed
+what stock's did when run again), [covered.py](test/covered.py) its
 tests of coverage, [debuginfo.py](test/debuginfo.py) those of what LLDB shows, and
 [ecosystem.py](test/ecosystem.py) the tests of published crates, if asked with a sanitizer
 or LTO. [entries.py](test/entries.py) compares all that debugging
