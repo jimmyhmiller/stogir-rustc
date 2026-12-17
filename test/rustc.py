@@ -205,12 +205,11 @@ def check_smaller(tmp):
         folded = [at[name + "_u"] == at[name + "_i"] for name in ("triple", "odd", "count")]
         if folded != [level != "1" and not more] * 3 or at["odd_more"] in (at["odd_u"], at["odd_i"]):
             raise SystemExit(f"Wrong functions are one at -O{level} {more}: {at}")
-        if level != "1":
-            asm = execute(["llvm-objdump", "-dr", "--no-show-raw-insn", obj], base)
-            for name, copies in (("moved", 0), ("wrapped", 0), ("handed", 0), ("looked", 2)):
-                body = re.search(rf"(?m)^[0-9a-f]+ <{SAID['name']}{name}>:\n([^\n]+\n)+", asm).group()
-                if body.count("memcpy") != copies:
-                    raise SystemExit(f"{body.count('memcpy')} copies in {name} at -O{level}, not {copies}")
+        asm = execute(["llvm-objdump", "-dr", "--no-show-raw-insn", obj], base)
+        for name, copies in (("moved", 0), ("wrapped", 0), ("handed", 0), ("looked", 2)):
+            body = re.search(rf"(?m)^[0-9a-f]+ <{SAID['name']}{name}>:\n([^\n]+\n)+", asm).group()
+            if body.count("memcpy") != copies:
+                raise SystemExit(f"{body.count('memcpy')} copies in {name} at -O{level}, not {copies}")
         results[" ".join([level, *more])] = at
     print("smaller: copies left out and functions folded", flush=True)
     return results

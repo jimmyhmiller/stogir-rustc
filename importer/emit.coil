@@ -129,9 +129,12 @@
         path (if (= (len object) 0) assembly object)
         level (str/from-cstr c-level)
         size (cond (= level "s") 1 (= level "z") 2 :else 0)
-        number (if (> size 0) 2 (- (cast i64 (byte-at level 0)) 48))]
+        asked (if (> size 0) 2 (- (cast i64 (byte-at level 0)) 48))
+        ; Who asks for level 1 wants small functions put in place and what is left
+        ; of them gone, which only the optimizing pipeline does.
+        number (if (= asked 1) 2 asked)]
     (cond
-      (or (!= (len level) 1) (< number 0) (> number 3))
+      (or (!= (len level) 1) (< asked 0) (> asked 3))
         (do (eprintln "Unknown rustc optimization level {}" level) FAILED)
       (and verify (not (valid? m path))) FAILED
       (set? c"SG_FORCE_LLVM") (declined! path m level 0.0 "forced LLVM")

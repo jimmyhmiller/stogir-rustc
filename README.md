@@ -106,8 +106,8 @@ files what each is in CIR, by the types it is of. The `.pass` files walk
 functions, constants and debugging metadata, and what is written in Coil
 binds LLVM's C interface.
 
-* At levels 0 and 1 the direct backend compiles one function at a time.
-* At levels 2, 3, `s` and `z` the adapter passes a whole codegen unit to
+* At level 0 the direct backend compiles one function at a time.
+* At levels 1, 2, 3, `s` and `z` the adapter passes a whole codegen unit to
   Stogir's module inliner. After inlining, it follows references to compile
   the reachable private functions. The [optimizing
   graph pipeline](../backend/plans.pipeline) handles simplification,
@@ -118,7 +118,9 @@ binds LLVM's C interface.
   landing pads keeps its frame. At `s`, ordinary inlining is limited to
   tiny functions. At `z`, only explicit inline requests and eligible
   single-use functions can exceed a zero instruction budget. Both use
-  the optimizing graph pipeline.
+  the optimizing graph pipeline. Level 1 is level 2: who asks for it wants
+  small functions put in place and the unused ones gone, which the direct
+  backend does not do.
 * LLVM optimizes the units of a crate apart and then, by default, together
   by a ThinLTO of its own. Stogir makes one unit of an optimized crate, unless
   the build is incremental or asks for a number of units, and compiles its
@@ -271,7 +273,7 @@ resumed panic and packed values passed across the compiler boundary.
 They compare stock and strict dev and release results at levels
 0, 2 and 3. The debug test checks the objects and linked dSYM with
 `llvm-dwarfdump` at levels 0 to 3 and with both kinds of LTO, then uses LLDB
-to stop at a source line and inspect the caller and, at levels 0 and 1, the
+to stop at a source line and inspect the caller and, at level 0, the
 function argument, a structure and a scalar. Separate tests compare
 28 Brotli streams, short buffers, truncated input, 50,006 floating-point
 serialization cases, 3,077 regex cases, caller flags and Cargo cache isolation.

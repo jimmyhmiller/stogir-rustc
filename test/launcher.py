@@ -171,7 +171,7 @@ pub unsafe fn clear(p: *mut u8, n: usize) {
                 raise SystemExit(f"-O{level} is not native\n{p.stderr}")
             code = subprocess.check_output([prefix / "llvm-objdump", "-d", output], text=True)
             records = len(re.findall(r"x29, sp|%rsp, %rbp|\(%rsp\), %rbp", code))
-            if flag == "yes" and records < 2 or flag == "no" and level not in (0, 1) and records:
+            if flag == "yes" and records < 2 or flag == "no" and level and records:
                 raise SystemExit(f"-O{level} force-frame-pointers={flag}: {records} frame records")
         if "memset" in subprocess.check_output([prefix / "llvm-nm", output], text=True):
             raise SystemExit(f"-O{level} calls memset from a crate with no_builtins")

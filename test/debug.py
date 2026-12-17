@@ -78,7 +78,7 @@ def check(folder, level, *how):
         "-o",
         "run",
         "-o",
-        "frame variable input position total" if level < 2 else "frame info",
+        "frame variable input position total" if level < 1 else "frame info",
         "-o",
         "bt 3",
         "-o",
@@ -86,11 +86,11 @@ def check(folder, level, *how):
         "--",
         binary,
     )
-    # What of them is left above O1 is compared below.
-    inside = int(level > 1)
+    # What of them is left above O0 is compared below.
+    inside = int(level > 0)
     values = [r"input = 29\b", r"x = 11\b", r"y = 31\b", r"total = 42\b"]
     expected = [
-        *(values if level < 2 else []),
+        *(values if level < 1 else []),
         # Optimized, the line is a call that is in place of itself: a frame inside.
         rf"frame #{inside}:.*measure.*locals.rs:{line}:",
         rf"frame #{inside + 1}:.*main.*locals.rs:",
@@ -105,7 +105,7 @@ def check(folder, level, *how):
     if any(not re.search(pattern, session) for pattern in expected):
         raise SystemExit("Invalid Rust frame or values\n" + session)
     print(" ".join([f"-O{level}", "-g", *how]) + ": verified object and linked DWARF, source line, "
-          + ("values and caller" if level < (2 if host.MAC else 1) else "and caller"))
+          + ("values and caller" if level < 1 else "and caller"))
 
 
 for opt, *lto in ((0,), (1,), (2,), (3,), (3, "-Clto=fat"), (3, "-Clto=thin")):
