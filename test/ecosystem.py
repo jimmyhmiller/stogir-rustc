@@ -14,6 +14,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tomllib
 from pathlib import Path
@@ -121,13 +122,16 @@ def run(folder, profile, native, only=None):
     cmd += ["test", "--tests", "--no-fail-fast", "--profile=" + {"dev": "test"}.get(profile, profile), *asked]
     if only:
         cmd += ["--", "--exact", only]
+    # In a session of its own, so that what Cargo started can be stopped with it.
+    p = subprocess.Popen(cmd, cwd=folder, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                         stdin=subprocess.DEVNULL, errors="replace", start_new_session=True)
     try:
-        p = subprocess.run(cmd, cwd=folder, env=env, text=True, timeout=args.limit, check=False,
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                           errors="replace")
-        text, ended = p.stdout, p.returncode
-    except subprocess.TimeoutExpired as e:
-        text, ended = (e.stdout or b"").decode(errors="replace"), "timeout"
+        text, ended = p.communicate(timeout=args.limit)[0], p.returncode
+    except BaseException as e:
+        os.killpg(p.pid, signal.SIGKILL)
+        if not isinstance(e, subprocess.TimeoutExpired):
+            raise
+        text, ended = p.communicate()[0], "timeout"
     if not only:
         (folder / f"{profile}-{'stogir' if native else 'stock'}.txt").write_text(text)
     units = [line.split("\t")[0] for line in log.read_text().splitlines()] if log.exists() else []
@@ -178,6 +182,8 @@ for name, version, source in sources():
         wrong += bool(differ)
         passed = sum(v == "ok" for v in ours.values())
         print(f"{name} {profile}: {passed} pass of {len(stock)}, {units.count('stogir')} of {len(units)} units native"
+              + "".join(f"; {who} ran out of time, so what it did not come to ran alone"
+                        for who, end in (("stock", ended), ("Stogir's", code)) if end == "timeout")
               + (f"; {len(differ)} DIFFER ({ended} {code})" if differ else ""), flush=True)
         for test, ends in sorted(differ.items())[:8]:
             print(f"    {test}: {ends[0]} with LLVM, {ends[1]} with Stogir")
