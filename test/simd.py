@@ -16,7 +16,13 @@ import tempfile
 
 root = Path(__file__).resolve().parent.parent
 TOOLCHAIN = host.CHANNEL
-MISSING = {"sm4", "faminmax", "lut", "fp8", "rcpc3"}  # what this machine has not
+
+
+def machine_features():
+    """What this machine has, as rustc finds it."""
+    cfg = subprocess.check_output(["rustc", TOOLCHAIN, "-Ctarget-cpu=native", "--print", "cfg"], text=True)
+    return set(re.findall(r'target_feature="([^"]+)"', cfg))
+
 
 PRELUDE = """
 use std::arch::ARCH::*;
@@ -184,7 +190,7 @@ def x86_functions(wanted):
     """Every function of std::arch for x86-64 that the machine has."""
     lib = Path(subprocess.check_output(["rustc", TOOLCHAIN, "--print", "sysroot"], text=True).strip())
     arch = lib / "lib/rustlib/src/rust/library/stdarch/crates/core_arch/src"
-    has = set(re.findall(r'target_feature="([^"]+)"', subprocess.check_output(["rustc", TOOLCHAIN, "-Ctarget-cpu=native", "--print", "cfg"], text=True)))
+    has = machine_features()
     features, out, skipped = set(), {}, {}
     for path in [arch / f"{wanted}.rs"]:
         for m in re.finditer(r"((?:^#\[(?:[^\n]*\]\n|[^\n]*\n(?: [^\n]*\n)*\)\]\n))+)^pub (?:const )?(?:unsafe )?fn (_\w+)(?:<([^>]*)>)?\(([^)]*)\)(?: -> ([^{]+?))? \{(.*?)^\}", path.read_text(), re.M | re.S):
@@ -224,6 +230,7 @@ def x86_functions(wanted):
 def functions(half):
     lib = Path(subprocess.check_output(["rustc", TOOLCHAIN, "--print", "sysroot"], text=True).strip())
     arch = lib / "lib/rustlib/src/rust/library/stdarch/crates/core_arch/src"
+    has = machine_features()
     features, out, skipped = set(), {}, {}
     for path in sorted([*arch.glob("aarch64/neon/*.rs"), *arch.glob("arm_shared/neon/*.rs")]):
         text = path.read_text()
@@ -232,8 +239,8 @@ def functions(half):
             if re.search(r'#\[cfg\(target_arch = "arm"\)\]|#\[cfg\(target_endian = "big"\)\]|target_feature\(enable = "neon,v7"\)\]\n#\[cfg\(target_arch = "arm"\)', attributes) or name in out:
                 continue
             enabled = set(",".join(re.findall(r'target_feature\(enable = "([^"]+)"\)', attributes)).split(",")) - {"v7", "v8", "vfp4", "fp-armv8", ""}
-            if enabled & MISSING:
-                skipped[name] = "a feature this machine has not"
+            if not enabled <= has:
+                skipped[name] = f"a feature this machine has not: {' '.join(sorted(enabled - has))}"
                 continue
             args = [a.split(":") for a in args.replace("\n", " ").split(",") if a.strip()]
             # (The names std::arch has for a polynomial's bits are its own.)
@@ -459,7 +466,16 @@ def main():
         if not run(opts, "std::simd", set(), found, {}, source, False):
             bad.append("std::simd")
     if bad:
-        raise SystemExit(f"vectors differ: {' '.join(bad)}")
+        # What went wrong again, at the end: much was printed since, of files that are right.
+        raise SystemExit("\n".join([*TOLD, f"vectors differ: {' '.join(bad)}"]))
+
+
+TOLD = []  # what was wrong, a line or a few for each program
+
+
+def tell(title, said):
+    TOLD.append(f"{title}: {said}"[:700])
+    print(said, flush=True)
 
 
 def run(opts, title, features, found, skipped, source, stop=True):
@@ -489,7 +505,7 @@ def run(opts, title, features, found, skipped, source, stop=True):
             if p.returncode:
                 if stop:
                     raise SystemExit(f"{name} does not build\n{p.stderr[:6000]}")
-                print(f"{name} does not build\n{p.stderr[:opts.much]}", flush=True)
+                tell(title, f"{name} does not build\n{p.stderr[:opts.much]}")
                 return None
             p = subprocess.run([path], capture_output=True, text=True, check=False)
             lines = dict(line.rsplit(" ", 1) for line in p.stdout.splitlines())
@@ -497,7 +513,7 @@ def run(opts, title, features, found, skipped, source, stop=True):
                 said = (f"{name} stops after {len(lines)} of {len(cases)}: {p.returncode} {cases[len(lines)] if len(lines) < len(cases) else ''}\n{p.stderr[:1000]}")
                 if stop:
                     raise SystemExit(said)
-                print(said, flush=True)
+                tell(title, said)
                 return None
             return lines
 
@@ -512,6 +528,8 @@ def run(opts, title, features, found, skipped, source, stop=True):
                 continue
             wrong = [c for c in cases if got[c] != stock[c]]
             bad |= bool(wrong)
+            if wrong:
+                TOLD.append(f"{title} -O{level}: {len(wrong)} of {len(cases)} differ: {' '.join(wrong[:12])}")
             print(f"-O{level}: {len(cases) - len(wrong)} of {len(cases)} the same", *[f"  {c}" for c in wrong[:60]], sep="\n" if wrong else "", flush=True)
         if bad and stop:
             raise SystemExit("vectors differ")
