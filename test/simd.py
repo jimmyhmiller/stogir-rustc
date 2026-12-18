@@ -17,10 +17,14 @@ import tempfile
 root = Path(__file__).resolve().parent.parent
 TOOLCHAIN = host.CHANNEL
 
+# For this machine. Not for its scalable vectors, which nothing here is of: LLVM 23.1 stops
+# on std::simd for a machine that has them ("Do not know how to scalarize this operator's operand").
+NATIVE = ["-Ctarget-cpu=native", *([] if host.X64 else ["-Ctarget-feature=-sve"])]
+
 
 def machine_features():
     """What this machine has, as rustc finds it."""
-    cfg = subprocess.check_output(["rustc", TOOLCHAIN, "-Ctarget-cpu=native", "--print", "cfg"], text=True)
+    cfg = subprocess.check_output(["rustc", TOOLCHAIN, *NATIVE, "--print", "cfg"], text=True)
     return set(re.findall(r'target_feature="([^"]+)"', cfg))
 
 
@@ -500,7 +504,7 @@ def run(opts, title, features, found, skipped, source, stop=True):
         def outcome(name, level, *flags, **env):
             path = folder / name
             # The code generation units are declined or not each by itself.
-            p = subprocess.run(["rustc", TOOLCHAIN, "-Awarnings", "-Ctarget-cpu=native", f"-Copt-level={level}", "-Ccodegen-units=16", *flags, source, "-o", path],
+            p = subprocess.run(["rustc", TOOLCHAIN, "-Awarnings", *NATIVE, f"-Copt-level={level}", "-Ccodegen-units=16", *flags, source, "-o", path],
                                env=host.settings(dict(os.environ, **env)), capture_output=True, text=True, check=False)
             if p.returncode:
                 if stop:
