@@ -124,6 +124,39 @@ for version in (2, 3, 4, 5):
                 check(Path(tmp), opt, f"-Cdwarf-version={version}", f"-Csplit-debuginfo={parts}")
 
 
+# The registers that a call may write, as llvm-dwarfdump names them.
+CALLED_WRITES = (
+    {"RAX", "RCX", "RDX", "RSI", "RDI", "R8", "R9", "R10", "R11", *(f"XMM{i}" for i in range(16))} if host.X64
+    else {f"{kind}{i}" for kind in "WX" for i in range(18)}
+)
+
+
+def none_in_what_a_call_writes(objects):
+    """What a function has that is in a call is looked for one byte before where the call returns to:
+    no variable is there in a register that the call may have written. LLDB shows none of those, right or wrong."""
+    found = 0
+    for path in objects:
+        returns, section, after_call = {}, None, False
+        for text in run("llvm-objdump", "-d", "--no-show-raw-insn", path).splitlines():
+            if m := re.match(r"Disassembly of section (?:\w+,)?(\S+):", text):
+                section, after_call = m[1], False
+            elif m := re.match(r"\s*([0-9a-f]+):\s+(\S+)", text):
+                if after_call:
+                    returns.setdefault(section, []).append(int(m[1], 16))
+                after_call = m[2] in ("call", "callq", "bl", "blr")
+        for text in run("llvm-dwarfdump", "--debug-info", "-v", path).splitlines():
+            m = re.search(r'\[(0x[0-9a-f]+), (0x[0-9a-f]+)\)(?: "([^"]+)")?: (.*DW_OP.*)', text)
+            if not m:
+                continue
+            found += 1
+            start, end = int(m[1], 16), int(m[2], 16)
+            used = CALLED_WRITES & set(re.findall(r"DW_OP_b?reg(?:\d+|x) (\w+)", m[4]))
+            calls = returns.get(m[3], []) if m[3] else [a for every in returns.values() for a in every]
+            if used and any(start < at <= end for at in calls):
+                raise SystemExit(f"{path}: a variable is said to be in {used}, which a call there may write: {text.strip()}")
+    return found
+
+
 def shown(folder, name, *how):
     """What the debugger shows of each variable of variables.rs, at every line it stops on."""
     binary, out = folder / name, folder / f"{name}.tsv"
@@ -158,6 +191,13 @@ with tempfile.TemporaryDirectory(prefix="rustc-variables-", dir=build) as tmp:
     del env["SG_LOG"], env["SG_PHASES"]
     truth = shown(folder, "truth")
     native = "-Zcodegen-backend=" + str(host.plugin(build))
+    for level in range(4):
+        out = folder / f"level-{level}.o"
+        run("rustc", host.CHANNEL, native, "-g", "--edition=2021", f"-Copt-level={level}", "--emit=obj", root / "test/variables.rs", "-o", out)
+        places = none_in_what_a_call_writes([out])
+        if places < (1 if level == 0 else 1000):
+            raise SystemExit(f"-O{level}: only {places} places of variables")
+        print(f"-O{level}: {places} places of variables, none in a register that a call there may write")
     least = sum(map(len, shown(folder, "llvm", "-Copt-level=3").values())) * 9 // 10
     for how in (["-Copt-level=1"], ["-Copt-level=2"], ["-Copt-level=3"], ["-Copt-level=3", "-Clto=fat"]):
         found = shown(folder, "native", native, *how)
