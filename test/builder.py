@@ -69,6 +69,34 @@ with tempfile.TemporaryDirectory(prefix="builder-", dir=build) as tmp:
                 raise SystemExit(f"Different program output at -O{level} with {builder or 'default'} builder")
     print("Native bodies and allocator shims agree with stock rustc. No LLVM instructions in direct units.")
 
+    # Both builders receive the same callee and should keep the cold
+    # branch out of the fallthrough path, even when the caller is cold.
+    probe = folder / "layout.rs"
+    probe.write_text("""#![no_std]
+extern "C" {
+    #[cfg_attr(left_cold, cold)] fn left(x: u32) -> u32;
+    #[cfg_attr(right_cold, cold)] fn right(x: u32) -> u32;
+}
+#[cfg_attr(caller_cold, cold)]
+#[no_mangle]
+pub unsafe extern "C" fn choose(x: u32) -> u32 {
+    if x < 100 { left(x) } else { right(x) }
+}
+""")
+    layout = folder / "layout.o"
+    cmd = [*rustc, backend, probe, "--crate-type=lib", "-Copt-level=3", "-Cpanic=abort",
+           "-Cembed-bitcode=no", "-Ccodegen-units=1", f"--emit=obj={layout}"]
+    for builder in ("direct", "llvm"):
+        for cold, warm in (("left", "right"), ("right", "left")):
+            for extra in ([], ["--cfg=caller_cold"]):
+                audit([*cmd, f"--cfg={cold}_cold", *extra], builder == "direct",
+                      expect_units=1, SG_BUILDER=builder)
+                asm = run([host.LLVM / "bin/llvm-objdump", "-dr", layout]).stdout
+                calls = re.findall(r"\s_?(left|right)(?=[\s+-]|$)", asm)
+                if calls != [warm, cold]:
+                    raise SystemExit(f"Wrong {builder} layout with {cold} cold, {extra}: {calls}\n{asm}")
+    print("A cold callee goes last in both builders, independent of the caller.")
+
     # A request for original LLVM IR must include the bodies. Strict direct
     # builds have no IR to give and must refuse before publishing an object.
     ir = folder / "original.ll"

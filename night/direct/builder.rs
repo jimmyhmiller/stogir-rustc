@@ -598,20 +598,20 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
     fn call(
         &mut self,
         ty: Self::FunctionSignature,
-        attrs: Option<&CodegenFnAttrs>,
+        _caller_attrs: Option<&CodegenFnAttrs>,
         abi: Option<&FnAbi<'tcx, Ty<'tcx>>>,
         f: Self::Value,
         ret: ReturnSlot<Self::Value>,
         args: &[Self::Value],
         _funclet: Option<&Self::Funclet>,
-        _instance: Option<Instance<'tcx>>,
+        instance: Option<Instance<'tcx>>,
     ) -> Self::Value {
-        self.emit_call(ty, attrs, abi, f, ret, args, None, false)
+        self.emit_call(ty, instance, abi, f, ret, args, None, false)
     }
     fn invoke(
         &mut self,
         ty: Self::FunctionSignature,
-        attrs: Option<&CodegenFnAttrs>,
+        _caller_attrs: Option<&CodegenFnAttrs>,
         abi: Option<&FnAbi<'tcx, Ty<'tcx>>>,
         f: Self::Value,
         ret: ReturnSlot<Self::Value>,
@@ -619,22 +619,22 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
         then: u32,
         catch: u32,
         _funclet: Option<&Self::Funclet>,
-        _instance: Option<Instance<'tcx>>,
+        instance: Option<Instance<'tcx>>,
     ) -> Self::Value {
-        self.emit_call(ty, attrs, abi, f, ret, args, Some((then, catch)), false)
+        self.emit_call(ty, instance, abi, f, ret, args, Some((then, catch)), false)
     }
     fn tail_call(
         &mut self,
         ty: Self::FunctionSignature,
-        attrs: Option<&CodegenFnAttrs>,
+        _caller_attrs: Option<&CodegenFnAttrs>,
         abi: &FnAbi<'tcx, Ty<'tcx>>,
         f: Self::Value,
         ret: ReturnSlot<Self::Value>,
         args: &[Self::Value],
         _funclet: Option<&Self::Funclet>,
-        _instance: Option<Instance<'tcx>>,
+        instance: Option<Instance<'tcx>>,
     ) {
-        self.emit_call(ty, attrs, Some(abi), f, ret, args, None, true);
+        self.emit_call(ty, instance, Some(abi), f, ret, args, None, true);
     }
 }
 
@@ -691,7 +691,7 @@ impl<'ll, 'tcx> Builder<'_, 'll, 'tcx> {
     fn emit_call(
         &self,
         ty: llvm::FunctionSignature<'ll>,
-        attrs: Option<&CodegenFnAttrs>,
+        instance: Option<Instance<'tcx>>,
         abi: Option<&FnAbi<'tcx, Ty<'tcx>>>,
         f: Value<'ll>,
         ret: ReturnSlot<Value<'ll>>,
@@ -717,7 +717,16 @@ impl<'ll, 'tcx> Builder<'_, 'll, 'tcx> {
         };
         let moves = abi.is_some_and(|a| a.conv == rustc_abi::CanonAbi::RustTail);
         let n = index(args.len()) + u32::from(ret.is_indirect());
-        let cold = attrs.is_some_and(|a| a.flags.contains(CodegenFnAttrFlags::COLD));
+        // rustc passes the caller's attributes separately. Only a known
+        // cold callee makes this path cold. Cleanup sites add their own bit.
+        let cold = instance.is_some_and(|callee| {
+            let tcx = self.base.tcx;
+            tcx.def_kind(callee.def_id()).has_codegen_attrs()
+                && tcx
+                    .codegen_instance_attrs(callee.def)
+                    .flags
+                    .contains(CodegenFnAttrFlags::COLD)
+        });
         unit.extra
             .extend([n, action, u32::from(moves) * MOVES | u32::from(cold) * COLD]);
         let mut cursor = 0;
