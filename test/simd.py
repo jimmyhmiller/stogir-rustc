@@ -184,6 +184,44 @@ _cast\\w+(128|256)_\\w+(256|512)
 UNSTABLE = {"clflushopt"}
 
 
+def declarations(text, signature):
+    # stdarch puts comments both after an attribute and between attributes.
+    # Starting a new group there can lose the CPU requirements while still
+    # finding the function. Keep the whole group and ignore commented tags.
+    attribute = r"^#\[[^\n]*(?:\n(?: [^\n]*\n)*\))?\]"
+    end = r"[ \t]*(?://[^\n]*)?\n"
+    attributes = rf"((?:{attribute}{end}(?:^{end})*)+)"
+    for m in re.finditer(attributes + signature, text, re.M | re.S):
+        attrs = re.sub(r"(?m)(?:^|(?<=\]))[ \t]*//.*", "", m[1])
+        yield attrs, *m.groups()[1:]
+
+
+def x86_items(text):
+    signature = r"^pub (?:const )?(?:unsafe )?fn (_\w+)(?:<([^>]*)>)?\(([^)]*)\)(?: -> ([^{]+?))? \{(.*?)^\}"
+    for attrs, name, generics, args, result, body in declarations(text, signature):
+        enabled = {f.strip() for group in re.findall(r'target_feature\(\s*enable\s*=\s*"([^"]+)"', attrs)
+                   for f in group.split(",")}
+        yield enabled, attrs, name, generics, args, result, body
+
+
+def check_x86_features():
+    # Catch lost requirements even on a runner with all these extensions.
+    text = """#[target_feature(enable = "avx512bw,avx512vl")]
+#[cfg_attr(test, assert_instr(vmovdqu16))] // instruction alias
+#[inline]
+pub const fn _first() {
+}
+#[target_feature(enable = "vpclmulqdq,avx512f")]
+// #[target_feature(enable = "unused")]
+#[inline]
+pub fn _second() {
+}
+"""
+    observed = {name: enabled for enabled, _, name, *_ in x86_items(text)}
+    if observed != {"_first": {"avx512bw", "avx512vl"}, "_second": {"vpclmulqdq", "avx512f"}}:
+        raise SystemExit(f"incorrect stdarch feature discovery: {observed}")
+
+
 def x86_files(wanted):
     lib = Path(subprocess.check_output(["rustc", TOOLCHAIN, "--print", "sysroot"], text=True).strip())
     arch = lib / "lib/rustlib/src/rust/library/stdarch/crates/core_arch/src"
@@ -197,9 +235,7 @@ def x86_functions(wanted):
     has = machine_features()
     features, out, skipped = set(), {}, {}
     for path in [arch / f"{wanted}.rs"]:
-        for m in re.finditer(r"((?:^#\[(?:[^\n]*\]\n|[^\n]*\n(?: [^\n]*\n)*\)\]\n))+)^pub (?:const )?(?:unsafe )?fn (_\w+)(?:<([^>]*)>)?\(([^)]*)\)(?: -> ([^{]+?))? \{(.*?)^\}", path.read_text(), re.M | re.S):
-            attributes, name, generics, args, result, body = m.groups()
-            enabled = set(",".join(re.findall(r'target_feature\(\s*enable = "([^"]+)"', attributes)).split(",")) - {""}
+        for enabled, attributes, name, generics, args, result, body in x86_items(path.read_text()):
             if X86_NOT.search(name):
                 skipped[name] = "a feature of memory, time or state"
                 continue
@@ -238,8 +274,8 @@ def functions(half):
     features, out, skipped = set(), {}, {}
     for path in sorted([*arch.glob("aarch64/neon/*.rs"), *arch.glob("arm_shared/neon/*.rs")]):
         text = path.read_text()
-        for m in re.finditer(r"((?:^#\[(?:[^\n]*\]\n|[^\n]*\n(?: [^\n]*\n)*\)\]\n))+)^pub (?:const )?(?:unsafe )?fn (v\w+)(?:<([^>]*)>)?\(([^)]*)\)(?: -> (\S+))? \{(.*?)^\}", text, re.M | re.S):
-            attributes, name, generics, args, result, body = m.groups()
+        signature = r"^pub (?:const )?(?:unsafe )?fn (v\w+)(?:<([^>]*)>)?\(([^)]*)\)(?: -> (\S+))? \{(.*?)^\}"
+        for attributes, name, generics, args, result, body in declarations(text, signature):
             if re.search(r'#\[cfg\(target_arch = "arm"\)\]|#\[cfg\(target_endian = "big"\)\]|target_feature\(enable = "neon,v7"\)\]\n#\[cfg\(target_arch = "arm"\)', attributes) or name in out:
                 continue
             enabled = set(",".join(re.findall(r'target_feature\(enable = "([^"]+)"\)', attributes)).split(",")) - {"v7", "v8", "vfp4", "fp-armv8", ""}
@@ -453,6 +489,7 @@ def main():
     parser.add_argument("--stock", default="3", help="the level stock is at")
     parser.add_argument("--much", type=int, default=3000, help="how much to say of what does not build")
     opts = parser.parse_args()
+    check_x86_features()
     if not host.X64:
         features, found, skipped = functions(not opts.no_half)
         source, ours = portable(not opts.no_half)
