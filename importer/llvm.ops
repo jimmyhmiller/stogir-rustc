@@ -147,6 +147,7 @@ op memcpy "llvm.memcpy" (dst, src, n, volatile) : nothing
 op memcpy-inline "llvm.memcpy.inline" (dst, src, n, volatile) : nothing
 op memmove "llvm.memmove" (dst, src, n, volatile) : nothing
 op memset "llvm.memset" (dst, byte, n, volatile) : nothing
+op memset-inline "llvm.memset.inline" (dst, byte, n, volatile) : nothing
 op memset-pattern "llvm.experimental.memset.pattern" (dst, x, n, volatile) : nothing
 op prefetch "llvm.prefetch" (p, write, locality, data) : nothing
 op masked-load "llvm.masked.load" (p, mask, otherwise) : otherwise

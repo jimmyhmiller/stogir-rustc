@@ -173,6 +173,10 @@
 (const UNDERSTOOD ["allockind" "allocsize" "alwaysinline" "cold" "convergent" "hot" "inlinehint" "memory" "minsize" "mustprogress" "nocallback"
                    "nocreateundeforpoison" "nofree" "noinline" "norecurse" "noredzone" "noreturn" "nosync" "nounwind" "nonlazybind" "optsize"
                    "optnone" "speculatable" "uwtable" "willreturn" "nomerge" "nofpclass" "nodivergencesource"
+                   ; CIR uses integer addresses. Neither a load nor a store tells it that the address is nonzero.
+                   "null_pointer_is_valid"
+                   ; Stogir adds no profiling instrumentation.
+                   "skipprofile"
                    ; What these ask for has been done: calls of a sanitizer's library are in the function already.
                    "sanitize_address" "sanitize_thread" "sanitize_realtime" "sanitize_realtime_blocking" "sanitize_memory"
                    "sanitize_hwaddress" "disable_sanitizer_instrumentation" "nosanitize_coverage" "nosanitize_bounds"])

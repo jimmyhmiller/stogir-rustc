@@ -13,6 +13,7 @@ given list-bytes(): number in rustc.variadic
 given next-unnamed(list: word, t: type): value in rustc.variadic
 given thread-address(n: node): value in rustc.memory
 given pattern-fill(to: word, x: value, n: value): nothing in rustc.memory
+given inline-bytes(to: word, x: word, n: value, fill: number, volatile: number): nothing in rustc.memory
 given last(n: node): test in rustc.memory
 given routine-of(n: node, which: number): nothing in rustc.calls
 
@@ -68,11 +69,13 @@ rule threadlocal(_)                                        => thread-address(nod
 
 # Copies and fills of a size known now are done here if it is small (the back end
 # says what that is); the rest is the library's, as the last thing done if it can be.
-rule [o in memcpy, memcpy-inline, memmove, memset, memset-pattern] : o(_, _, const n, _) when n == 0 => nothing
-rule [o O in memcpy MEMCPY, memcpy-inline MEMCPY] : o(to, from, const n, const v) when v == 0 and n > 0 and n <= 0x7FFFFFFF => O(to, from, n)
+rule [o in memcpy, memcpy-inline, memmove, memset, memset-inline, memset-pattern] : o(_, _, const n, _) when n == 0 => nothing
+# An inline intrinsic cannot use a library call, even for a large or variable size.
+rule [o F in memcpy-inline 0, memset-inline 1] : o(to, x, n, const v) when word-sized(n) => inline-bytes(to, x, n, F, v)
+rule memcpy(to, from, const n, const v) when v == 0 and n > 0 and n <= 0x7FFFFFFF => MEMCPY(to, from, n)
 rule memset(to, const byte, const n, const v) when v == 0 and byte == 0 and n > 0 and n <= 0x7FFFFFFF => MEMZERO(to, n)
 rule [o W in memcpy 0, memmove 1, memset 2] : o(_, _, _, const v) when v != 0 or last(node) => routine-of(node, W)
-rule [o O in memcpy MEMCPYV, memcpy-inline MEMCPYV, memmove MEMMOVEV, memset MEMSETV] : o(to, x, n, _) => O(to, x, n)
+rule [o O in memcpy MEMCPYV, memmove MEMMOVEV, memset MEMSETV] : o(to, x, n, _) => O(to, x, n)
 rule memset-pattern(to, x, n, const v) when v == 0         => pattern-fill(to, x, n)
 rule prefetch(p, const write, const locality, const data) when data == 1 => PREFETCH(p, locality + 4 * write)
 rule prefetch(_, _, _, _)                                  => nothing

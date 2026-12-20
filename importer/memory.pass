@@ -300,6 +300,55 @@ fn asked-by-descriptor(s: ref[held::State], symbol: u32) -> u32 {
   };
 }
 
+# Inline copies and fills can occur in the implementations of memcpy and
+# memset themselves. Keep them as accesses, including when the size is large.
+# A fill repeats the low byte of x. For a copy x is the source address.
+fn inline-bytes(s: ref[held::State], p: u32, x: u32, n: held::Held, fill: i64, volatile: i64) -> void {
+  bind { count = if(held::known?(s, n), held::known(s, n), 0 - 1); } {
+    bind { data = if(fill == 0 or volatile != 0 or count == 1, x,
+                     word2(s, cop::OP-MUL, cop::T-I64, x, held::number-word(s, 0x0101010101010101))); } {
+      if(count >= 0 and count <= 64, bind { var at = 0; } {
+        while(at < count) {
+          bind { width = if(volatile != 0, 1, largest-power(count - at)); } {
+            inline-piece!(s, p, data, at, width, fill, volatile);
+            set at = at + width;
+          };
+        };
+      }, do {
+        # The loop optimizer may otherwise turn a fill back into memset.
+        when(fill != 0) { to::no-routines(s.h); };
+        bind { step = if(volatile != 0 or count < 0, 1, min(8, count & (0 - count))); } {
+          inline-loop!(s, p, data, held::word(s, n), step, fill, volatile);
+        };
+      });
+    };
+  };
+}
+fn inline-piece!(s: ref[held::State], p: u32, x: u32, at: i64, width: i64, fill: i64, volatile: i64) -> void {
+  bind { value = if(fill != 0, x, to::loadmem(s.h, cop::T-I64, x, at, width, as[i32](volatile))); } {
+    to::storemem(s.h, p, value, at, width, as[i32](volatile));
+  };
+}
+# Step divides the length. Test before the first access since a zero-length
+# operation need not have valid addresses.
+fn inline-loop!(s: ref[held::State], p: u32, x: u32, n: u32, step: i64, fill: i64, volatile: i64) -> void {
+  bind { again = to::block(s.h); done = to::block(s.h); index = to::variable(s.h, cop::T-I64); first = held::number-word(s, 0); } {
+    to::varwrite(s.h, index, s.block, first);
+    to::ifbr(s.h, word2(s, cop::OP-ICMP, cop::T-I64, n, first), done, again);
+    to::position(s.h, again);
+    set s.block = again;
+    bind { at = to::varread(s.h, index); } {
+      inline-piece!(s, word2(s, cop::OP-ADD, cop::T-I64, p, at), if(fill != 0, x, word2(s, cop::OP-ADD, cop::T-I64, x, at)), 0, step, fill, volatile);
+      bind { next = to::offset(s.h, at, step); } {
+        to::varwrite(s.h, index, s.block, next);
+        to::ifbr(s.h, word2(s, cop::OP-ICMP, cop::T-I64, next, n), done, again);
+      };
+    };
+    to::position(s.h, done);
+    set s.block = done;
+  };
+}
+
 # `n` of `x` one after the other. The library's routine repeats 16 bytes.
 fn pattern-fill(s: ref[held::State], p: u32, x: held::Held, n: held::Held) -> void {
   bind { each = held::memory-bytes(s, x.type); } {

@@ -35,7 +35,7 @@ record Operand {
   fixed: bool = false;
   tied: i64 = 0 - 1;   # an input: the output whose register it is in; an output: its input
   early: bool;
-  memory: bool;        # everything there, for what is written
+  memory: bool;        # a direct memory input, or all memory for a clobber
   register: i64 = 0 - 1;
   type: u32;
   used: bool;          # an output: anything reads it
@@ -70,6 +70,9 @@ fn operand-said(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], said: String
           };
         };
         text::digits?(code) => set o.tied = text::number-in(code);
+        # A direct input with either constraint can use a general register.
+        o.role == INPUT and code == "rm" => set o.kind = registers::GENERAL;
+        o.role == INPUT and code == "m" => do { set o.kind = registers::NO-REGISTER; set o.memory = true; };
         else => do { set o.kind = registers::kind-said(code); when(o.kind < 0) { held::fault!(s, "operand of assembly", i); }; };
       };
     };
@@ -479,6 +482,9 @@ fn execute!(s: ref[held::State], input: ref[Site], way: mut[u32]) -> held::Held 
   bind { var all = list[Operand]; var out = list[u8]; template = text::asm-text(input.callee); faults = len(s.faults); } {
     parse!(s, input, borrow(all));
     for o in all {
+      # Empty assembly observes the value of a direct memory input. A template
+      # with instructions would need a stack operand in the target's syntax.
+      when(o.role == INPUT and o.memory and not(text::blank?(template))) { held::fault!(s, "memory operand in assembly text", input.at); };
       when(o.role != WRITTEN and o.kind != registers::NO-REGISTER and not(o.carried) and not(o.register == registers::UNUSED and o.role == OUTPUT and not(o.used)) and not(fits?(s, type-in-register(s, o.type, o.kind), o.kind))) { held::fault!(s, "type of an operand of assembly", input.at); };
     };
     bind { x = if(len(s.faults) > faults, held::none(), if(text::blank?(template) and not(goes?(borrow(all))), nothing-run!(s, input, borrow(all)), do {
@@ -519,7 +525,7 @@ fn taken(all: mut[list[Operand]]) -> u64 { bind { var r = typed[u64](0); } { for
 # inputs, and what comes out in their registers is not known to be what went in.
 fn nothing-run!(s: ref[held::State], input: ref[Site], all: mut[list[Operand]]) -> held::Held {
   bind { var made = list[u32]; var seen = list[held::Held]; } {
-    for o in all { push!(borrow(seen), if(o.role == INPUT and o.kind != registers::NO-REGISTER, observed(s, o.value), held::none())); };
+    for o in all { push!(borrow(seen), if(o.role == INPUT and (o.kind != registers::NO-REGISTER or o.memory), observed(s, o.value), held::none())); };
     for o in all { when(o.role == WRITTEN and o.memory) { held::emit(s, cop::OP-ORDER, cop::T-VOID, held::NO-WORD, held::NO-WORD, held::NO-WORD, 0, 0); }; };
     for k in range(0, len(all)) {
       when(all[k].role == OUTPUT) {
