@@ -1,7 +1,6 @@
-//! Decide who owns a module before rustc schedules LLVM work. The standard
-//! release path uses LLVM as the IR builder only, and as what joins the
-//! modules of several crates when that is asked for. A declined unit still has
-//! its original IR, so the LLVM fallback can run its full per-module pipeline.
+//! Decide who owns a module before rustc schedules LLVM work. Direct units
+//! contain Stogir bodies and LLVM declarations. When a request needs LLVM
+//! IR, keep the original IR, including for any subsequent LLVM fallback.
 use crate::back::llvm_backend::ModuleRefs;
 use crate::back::owned_mc_subtarget_info::OwnedMCSubtargetInfo;
 use crate::back::lto::{ModuleBuffer, ThinData, run_pass_manager};
@@ -327,6 +326,7 @@ fn emit(
     bitcode: &[u8],
     threads: &AtomicI64,
     reason: Option<&CStr>,
+    diagnostics: Option<(&CodegenContext, &SharedEmitter)>,
 ) -> bool {
     unsafe extern "C" {
         fn sg_rust_emit(
@@ -346,6 +346,7 @@ fn emit(
             verify: bool,
             level: *const c_char,
             unsupported: *const c_char,
+            direct: *mut crate::direct::View,
         ) -> i32;
     }
     use OptLevel::*;
@@ -362,6 +363,15 @@ fn emit(
     let pointer = |path: &Option<CString>| path.as_ref().map_or(std::ptr::null(), |p| p.as_ptr());
     let (cpu, features, machine) =
         module.with_module_refs(|ModuleRefs { tm, .. }| machine_of(dcx, tm));
+    let mut asm_diagnostics = module.direct.get().map(|unit| {
+        let (cgcx, emitter) = diagnostics.expect("a direct unit is emitted during codegen");
+        unit.diagnostics(cgcx, emitter)
+    });
+    let mut direct = module
+        .direct
+        .get()
+        .zip(asm_diagnostics.as_mut())
+        .map(|(unit, diagnostics)| unit.view(diagnostics));
     let result = module.with_module_refs(|ModuleRefs { llmod, .. }| unsafe {
         sg_rust_emit(
             llmod,
@@ -380,10 +390,17 @@ fn emit(
             config.verify_llvm_ir && reason.is_none(),
             level.as_ptr(),
             reason.map_or(std::ptr::null(), CStr::as_ptr),
+            direct.as_mut().map_or(std::ptr::null_mut(), std::ptr::from_mut),
         )
     });
     match result {
         1 => true,
+        // As in LLVM codegen, the shared emitter reports assembly errors
+        // to the main thread. rustc stops before linking the invalid unit.
+        -2 if direct.as_ref().is_some_and(|view| view.diagnosed) => true,
+        0 if direct.is_some() => {
+            dcx.fatal("Stogir rejected a direct unit. No LLVM instruction bodies exist for this unit")
+        }
         0 => false,
         _ => dcx.fatal("Stogir failed to emit a Rust object"),
     }
@@ -404,6 +421,7 @@ fn to_be_joined(cgcx: &CodegenContext) -> bool {
 pub(crate) fn try_native(
     cgcx: &CodegenContext,
     prof: &SelfProfilerRef,
+    emitter: &SharedEmitter,
     dcx: DiagCtxtHandle<'_>,
     module: &ModuleCodegen<ModuleLlvm>,
     config: &ModuleConfig,
@@ -411,6 +429,10 @@ pub(crate) fn try_native(
     if let Route::Llvm(reason) = module.module_llvm.route.get() {
         require_llvm(dcx, reason);
         return false;
+    }
+    if module.module_llvm.direct.get().is_some() {
+        assert!(!to_be_joined(cgcx) && !config.embed_bitcode());
+        return compile(cgcx, dcx, module, config, Some(emitter));
     }
     instrument(cgcx, prof, dcx, module, config);
     if config.embed_bitcode() && module.kind == ModuleKind::Regular {
@@ -421,10 +443,10 @@ pub(crate) fn try_native(
         let kept = module.module_llvm.thin_lto_buffer.set(buffer.data().to_vec());
         kept.expect("a module is optimized once");
     }
-    to_be_joined(cgcx) || compile(cgcx, dcx, module, config)
+    to_be_joined(cgcx) || compile(cgcx, dcx, module, config, None)
 }
 
-// How many functions, declarations among them, are worth asking for a thread.
+// The number of functions to aim for per codegen worker.
 const WORTH_A_THREAD: u64 = 64;
 
 // How many threads may work on a module at once: this one, and one for each
@@ -436,8 +458,19 @@ fn with_threads<R>(
 ) -> R {
     let threads = Arc::new(AtomicI64::new(1));
     let most = cgcx.parallel.map_or(1, |n| n.get() as u64);
-    let wanted = most.min(ll.with_module_refs(|ModuleRefs { llmod, .. }| unsafe { llvm::LLVMRustModuleCost(llmod) }) / WORTH_A_THREAD);
-    if wanted < 2 || cgcx.module_config.opt_level.unwrap_or(OptLevel::No) == OptLevel::No {
+    if most < 2 || cgcx.module_config.opt_level.unwrap_or(OptLevel::No) == OptLevel::No {
+        return work(&threads);
+    }
+    // Direct units lack the LLVM intrinsic declarations that the IR path
+    // counted towards its cost. Divide the bodies we actually have into
+    // batches, asking for a worker for the last partial batch as well.
+    let wanted = most.min(if let Some(unit) = ll.direct.get() {
+        unit.function_count().div_ceil(WORTH_A_THREAD)
+    } else {
+        ll.with_module_refs(|ModuleRefs { llmod, .. }| unsafe { llvm::LLVMRustModuleCost(llmod) })
+            / WORTH_A_THREAD
+    });
+    if wanted < 2 {
         return work(&threads);
     }
     let held = Arc::new(Mutex::new(Vec::new()));
@@ -467,6 +500,7 @@ fn compile(
     dcx: DiagCtxtHandle<'_>,
     module: &ModuleCodegen<ModuleLlvm>,
     config: &ModuleConfig,
+    emitter: Option<&SharedEmitter>,
 ) -> bool {
     assert!(matches!(module.module_llvm.route.get(), Route::Pending));
     // Bitcode and IR that is asked for is rustc's unoptimized module.
@@ -487,7 +521,10 @@ fn compile(
     let mut timer = timing::Emission::start(&path);
     let bitcode = ll.thin_lto_buffer.get().map_or(&[][..], |bitcode| bitcode);
     if with_threads(cgcx, ll, |threads| {
-        emit(dcx, ll, config, object, assembly.as_deref(), (in_two, apart.as_deref()), bitcode, threads, None)
+        emit(
+            dcx, ll, config, object, assembly.as_deref(), (in_two, apart.as_deref()),
+            bitcode, threads, None, emitter.map(|e| (cgcx, e)),
+        )
     }) {
         ll.route.set(Route::Emitted);
         true
@@ -536,7 +573,7 @@ pub(crate) fn finish(
     let config = &cgcx.module_config;
     if matches!(module.module_llvm.route.get(), Route::Pending) {
         remove_unreachable(module);
-        if compile(cgcx, dcx, module, config) {
+        if compile(cgcx, dcx, module, config, None) {
             return;
         }
         // Nothing in it has been optimized yet.
@@ -651,7 +688,7 @@ pub(crate) fn record_llvm(
     match ll.route.get() {
         Route::Llvm(reason) => {
             require_llvm(dcx, reason);
-            assert!(!emit(dcx, ll, config, Some(path), None, (false, None), &[], &AtomicI64::new(1), Some(reason)));
+            assert!(!emit(dcx, ll, config, Some(path), None, (false, None), &[], &AtomicI64::new(1), Some(reason), None));
         }
         Route::Declined => {}
         _ => dcx.fatal("unaccounted LLVM object emission"),

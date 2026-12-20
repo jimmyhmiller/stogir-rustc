@@ -67,6 +67,7 @@ record Node {
   b: Held;
   c: Held;
   d: Held;
+  more: ref[Held];   # further intrinsic operands borrowed for this translation
   imm: i64;
   imm2: i64;
   inst: ref[llvm::LLVMOpaqueValue];
@@ -136,6 +137,7 @@ construct Feature as feature(name: String, always: bool);
 record Aside { name: String; body: String; declaration: String; }
 construct Aside as aside(name: String, body: String, declaration: String);
 # A function that was of another convention, what stands for it, and what it was.
+record Wrapped { function: ref[llvm::LLVMOpaqueValue]; symbol: u32; name: String; }
 record Turned { of: ref[llvm::LLVMOpaqueValue]; stands: ref[llvm::LLVMOpaqueValue]; how: u32; linkage: i32; seen: i32; }
 # What it has in other sections (beside.pass) is in `whole`, and then bytes from
 # `here` on say where the code is.
@@ -211,6 +213,7 @@ record State {
   bridge: object::Object = object::object();
   bridged: i64;
   turned: list[Turned];
+  wrapped: list[Wrapped];
   # The module for LTO to read, to be put in the object, if it has a size.
   bitcode: ref[u8] = as[ref[u8]](typed[u64](0));
   bitcode-size: i64 = 0;
@@ -539,7 +542,7 @@ fn result-type(n: ref[Node]) -> u32 = n.type;
 fn node-imm(n: ref[Node]) -> i64 = n.imm;
 fn node-imm2(n: ref[Node]) -> i64 = n.imm2;
 fn made?(n: ref[Node]) -> bool = llvm::nothing?(n.inst);
-fn given-operand(n: ref[Node], k: i64) -> Held = choose { k == 0 => n.a; k == 1 => n.b; k == 2 => n.c; else => n.d; };
+fn given-operand(n: ref[Node], k: i64) -> Held = choose { k == 0 => n.a; k == 1 => n.b; k == 2 => n.c; k == 3 => n.d; else => read(offset(n.more, k - 4)); };
 
 fn operand(s: ref[State], n: ref[Node], k: i64) -> Held =
   if(made?(n), given-operand(n, k), value(s, llvm::LLVMGetOperand(n.inst, as[u32](k))));
@@ -568,9 +571,9 @@ fn known(s: ref[State], x: Held) -> i64 =
   let t = x.type, n = cir::val(s.f, word-at(s, x, 0)).imm in if(mask(s, t), n & 1, as[i64](low-bits(as[u64](n), width(s, t))));
 
 fn make-node(s: ref[State], op: i64, t: u32, count: i64, a: Held, b: Held, c: Held, d: Held, imm: i64, imm2: i64) -> Node =
-  make Node { op = op; type = t; count = count; a = a; b = b; c = c; d = d; imm = imm; imm2 = imm2; inst = llvm::nothing(); };
+  make Node { op = op; type = t; count = count; a = a; b = b; c = c; d = d; more = as[ref[Held]](typed[u64](0)); imm = imm; imm2 = imm2; inst = llvm::nothing(); };
 fn node-of(op: i64, t: u32, count: i64, inst: ref[llvm::LLVMOpaqueValue]) -> Node =
-  make Node { op = op; type = t; count = count; a = none(); b = none(); c = none(); d = none(); imm = 0; imm2 = 0; inst = inst; };
+  make Node { op = op; type = t; count = count; a = none(); b = none(); c = none(); d = none(); more = as[ref[Held]](typed[u64](0)); imm = 0; imm2 = 0; inst = inst; };
 
 # What an access lacks of the strongest order: that what follows is seen after it,
 # that what precedes is seen before it, that all see it in one order.
@@ -754,5 +757,7 @@ fn release!(s: mut[State]) -> void {
   free!(borrow(s.codes));
   for k in range(0, len(s.asides)) { bind { x = element(address(s, asides), k); } { text::forget(x.name); text::forget(x.body); text::forget(x.declaration); }; };
   free!(borrow(s.asides)); free!(borrow(s.named-features)); free!(borrow(s.unnamed-words));
+  for w in s.wrapped { text::forget(w.name); };
+  free!(borrow(s.wrapped));
   object::release!(borrow(s.embedded)); object::release!(borrow(s.aside)); object::release!(borrow(s.bridge)); free!(borrow(s.turned));
 }

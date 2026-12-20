@@ -71,7 +71,7 @@ op part 200 (x) imm first
 op join 201 (x, y)
 op lane 202 (x) imm k
 op set-lane 203 (x, y) : x imm k
-op splat 204 (x)
+op splat 204 (x) lanewise
 # Both halves of a product, as an integer twice as wide.
 op umul-wide 205 (x, y)
 op smul-wide 206 (x, y)
@@ -140,6 +140,7 @@ op log2 "llvm.log2" (x) : x lanewise
 op log10 "llvm.log10" (x) : x lanewise
 op pow "llvm.pow" (x, y) : x lanewise
 op powi "llvm.powi" (x, n) : x lanewise
+op ldexp "llvm.ldexp" (x, n) : x lanewise
 
 # On memory.
 op memcpy "llvm.memcpy" (dst, src, n, volatile) : nothing

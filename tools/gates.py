@@ -13,7 +13,7 @@ from pathlib import Path
 
 root = Path(__file__).resolve().parents[1]
 GATES = {
-    "rustc": ["--strict"], "abi": [], "launcher": [], "differential": [], "listing": [], "debug": [],
+    "builder": [], "rustc": ["--strict"], "abi": [], "launcher": [], "differential": [], "listing": [], "debug": [],
     "entries": [], "simd": ["--no-half"], "toolchain": [],
 }
 

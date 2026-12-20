@@ -8,6 +8,7 @@ library
 use "native.asm" as asm;
 use "rustc.assembler" as text;
 use "rustc.bridge" as to;
+use "rustc.builder-wire" as wire;
 use "rustc.calls" as calls;
 use "rustc.held" as held;
 use "rustc.llvm" as llvm;
@@ -17,8 +18,8 @@ use "rustc.objects" as objects;
 const THREAD-ZEROS = 0x12;
 
 # The object, read before the functions are: what it refers to has to be kept.
-fn read!(s: ref[held::State]) -> void {
-  bind { o = address(s, embedded); wrong = text::module-assembled(s.module, text::triple(s.module), s.cpu, s.features, address(o, file)); } {
+fn read!(s: ref[held::State], direct: ref[wire::View]) -> void {
+  bind { o = address(s, embedded); wrong = text::module-assembled(direct, s.module, text::triple(s.module), s.cpu, s.features, address(o, file)); } {
     if(len(wrong) > 0, held::fault!(s, wrong, llvm::nothing()), unless(len(o.file) == 0) {
       object::read!(o);
       for p in range(0, len(o.parts)) { when(not(to::elf?(s.h)) and kind-of(o, p) == THREAD-ZEROS) { held::fault!(s, "each thread's zeros in assembly", llvm::nothing()); }; };

@@ -180,15 +180,19 @@ fn operation(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], code: i32) -> h
 
 # ---------------------------------------------------------------- calls
 
+fn intrinsic-code(s: ref[held::State], callee: ref[llvm::LLVMOpaqueValue]) -> i64 {
+  bind { number = as[i64](llvm::LLVMGetIntrinsicID(callee)); } {
+    if(number == 0, former(s, llvm::name-text(callee)), if(number < len(s.numbers.intrinsics), s.numbers.intrinsics[number], 0 - 1));
+  };
+}
 fn called(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue]) -> held::Held {
   bind { callee = llvm::LLVMGetCalledValue(i); } {
-    bind { number = if(function?(callee), as[i64](llvm::LLVMGetIntrinsicID(callee)), 0); } { choose {
-      number != 0 => intrinsic(s, i, if(number < len(s.numbers.intrinsics), s.numbers.intrinsics[number], 0 - 1));
-      function?(callee) and llvm::starts?(llvm::name-text(callee), "llvm.") => intrinsic(s, i, former(s, llvm::name-text(callee)));
+    choose {
+      function?(callee) and llvm::starts?(llvm::name-text(callee), "llvm.") => intrinsic(s, i, intrinsic-code(s, callee));
       assembly?(i) and throws?(s, i) and not(assembly::alone?(i)) => assembly-called(s, i, llvm::no-block());
       assembly?(i) => bind { var way = held::NO-WORD; } { assembly::inline!(s, i, callee, borrow(way)); };
       else => function-call(s, i, llvm::no-block());
-    }; };
+    };
   };
 }
 # Assembly that an exception may come out of, as a function that is called.
@@ -290,25 +294,9 @@ fn call-with(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], callee: ref[llv
     };
     # An integer comes back where the exception would, so that there is one way
     # to tell them apart, and the next in the register after.
-    bind { pads = not(llvm::no-block?(unwind)); var at = list[i64]; var integers = 0; } {
-      when(pads) {
-        set action = pad-action(s, landing-pad(unwind));
-        push!(borrow(c.results), as[u8](cop::T-I64));
-        push!(borrow(c.results), as[u8](cop::T-I64));
-      };
-      for k in range(0, held::words(s, t)) {
-        bind { kind = calls::crosses-as(s, t, k); } {
-          choose {
-            pads and kind == cop::T-I64 and integers == 0 => do { push!(borrow(at), 0); set integers = 1; };
-            pads and kind == cop::T-I128 => do { push!(borrow(at), 0); push!(borrow(c.results), as[u8](cop::T-I64)); set action = action | 4; };
-            else => do {
-              when(pads and kind == cop::T-I64) { set action = action | 4; };
-              push!(borrow(at), len(c.results));
-              push!(borrow(c.results), as[u8](kind));
-            };
-          };
-        };
-      };
+    bind { pads = not(llvm::no-block?(unwind)); var at = list[i64]; } {
+      when(pads) { set action = pad-action(s, landing-pad(unwind)); };
+      set action = expect-results!(s, t, borrow(c), borrow(at), pads, action);
       bind { direct = function?(callee); } {
         bind { # What is called may end by a call that wants another room for its
                # arguments, and the stack pointer is then not left where it was.
@@ -331,6 +319,28 @@ fn call-with(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], callee: ref[llv
         };
       };
     };
+  };
+}
+fn expect-results!(s: ref[held::State], t: u32, c: mut[calls::Call], at: mut[list[i64]], pads: bool, how: i64) -> i64 {
+  bind { var action = how; var integers = 0; } {
+    when(pads) {
+      push!(borrow(c.results), as[u8](cop::T-I64));
+      push!(borrow(c.results), as[u8](cop::T-I64));
+    };
+    for k in range(0, held::words(s, t)) {
+      bind { kind = calls::crosses-as(s, t, k); } {
+        choose {
+          pads and kind == cop::T-I64 and integers == 0 => do { push!(borrow(at), 0); set integers = 1; };
+          pads and kind == cop::T-I128 => do { push!(borrow(at), 0); push!(borrow(c.results), as[u8](cop::T-I64)); set action = action | 4; };
+          else => do {
+            when(pads and kind == cop::T-I64) { set action = action | 4; };
+            push!(borrow(at), len(c.results));
+            push!(borrow(c.results), as[u8](kind));
+          };
+        };
+      };
+    };
+    action;
   };
 }
 fn results(s: ref[held::State], t: u32, made: u32, at: mut[list[i64]], pads: bool) -> held::Held {
@@ -548,7 +558,7 @@ fn body!(s: ref[held::State], d: ref[debug::Debug], f: ref[llvm::LLVMOpaqueValue
 
 # ---------------------------------------------------------------- what a function asks for
 
-fn check-attributes!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {
+fn check-attributes!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], bridged: bool) -> void {
   bind { var all = llvm::attributes-of(f); } {
     for a in all {
       if(true?(llvm::LLVMIsStringAttribute(a)),
@@ -558,7 +568,7 @@ fn check-attributes!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void
     free!(borrow(all));
   };
   when(foreign::as-ours?(llvm::LLVMGetFunctionCallConv(f))) { set s.ours-alone = true; };
-  unless(foreign::cs?(llvm::LLVMGetFunctionCallConv(f)) or foreign::as-ours?(llvm::LLVMGetFunctionCallConv(f)) or llvm::LLVMGetFunctionCallConv(f) == foreign::CONVENTION-FAST or llvm::LLVMGetFunctionCallConv(f) == foreign::CONVENTION-COLD) {
+  unless(bridged or foreign::cs?(llvm::LLVMGetFunctionCallConv(f)) or foreign::as-ours?(llvm::LLVMGetFunctionCallConv(f)) or llvm::LLVMGetFunctionCallConv(f) == foreign::CONVENTION-FAST or llvm::LLVMGetFunctionCallConv(f) == foreign::CONVENTION-COLD) {
     held::fault!(s, "convention of calls", f);
   };
   when(true?(llvm::LLVMHasPrefixData(f)) or true?(llvm::LLVMHasPrologueData(f))) {
@@ -596,23 +606,27 @@ fn kept-apart?(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> bool {
   };
 }
 
+fn begin-function!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], symbol: u32) -> void {
+  check-attributes!(s, f, symbol != held::symbols-get(s, llvm::address-of(f)));
+  to::begin(s.h, symbol);
+  features::begin!(s, f);
+  when(llvm::has-text?(f, "no-builtins")) { to::no-routines(s.h); };
+  when(llvm::text-of(f, "frame-pointer") == "all") { to::keep-frames(s.h); };
+  held::values-reset!(s);
+  held::blocks-reset!(s);
+  clear!(borrow(s.words));
+  set s.variadic = held::NO-WORD;
+  clear!(borrow(s.unnamed-words));
+  parameters!(s, f);
+}
+
 fn flag(x: bool) -> i32 = if(x, typed[i32](1), typed[i32](0));
 
 # The function `f`, in a section of its own if `text` is not 0; `kept` if the
 # linker or an assembler has uses of it that are not seen here.
 fn function!(s: ref[held::State], d: ref[debug::Debug], f: ref[llvm::LLVMOpaqueValue], text: i64, kept: bool) -> void {
   bind { symbol = held::symbols-get(s, llvm::address-of(f)); handler = personality(s, f); } {
-    check-attributes!(s, f);
-    to::begin(s.h, symbol);
-    features::begin!(s, f);
-    when(llvm::has-text?(f, "no-builtins")) { to::no-routines(s.h); };
-    when(llvm::text-of(f, "frame-pointer") == "all") { to::keep-frames(s.h); };
-    held::values-reset!(s);
-    held::blocks-reset!(s);
-    clear!(borrow(s.words));
-    set s.variadic = held::NO-WORD;
-    clear!(borrow(s.unnamed-words));
-    parameters!(s, f);
+    begin-function!(s, f, symbol);
     when(s.variables and s.level >= 2) { debug::reads!(d, f); };
     body!(s, d, f);
     to::show(s.h);

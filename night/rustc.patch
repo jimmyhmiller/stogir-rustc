@@ -1,28 +1,28 @@
 --- a/lib.rs
 +++ b/lib.rs
 @@ -6,4 +6,5 @@
- 
+
  // tidy-alphabetical-start
 +#![feature(rustc_private)]
  #![expect(internal_features, reason = "feature(rustc_attrs) for rustc lints")]
  #![feature(extern_types)]
-@@ -19,6 +20,16 @@
+@@ -19,5 +20,16 @@
  // tidy-alphabetical-end
- 
+
 +extern crate rustc_driver;
++mod direct;
 +mod phases;
 +mod pipeline;
 +mod timing;
 +
  pub use crate::back::llvm_backend::{LlvmCodegenBackend, ModuleLlvm};
- 
++
 +#[unsafe(no_mangle)]
 +pub fn __rustc_codegen_backend() -> Box<dyn rustc_codegen_ssa::traits::CodegenBackend> {
 +    LlvmCodegenBackend::new()
 +}
-+
+
  mod abi;
- mod allocator;
 --- a/llvm_util.rs
 +++ b/llvm_util.rs
 @@ -223,5 +223,5 @@
@@ -35,7 +35,7 @@
 --- a/back/llvm_backend.rs
 +++ b/back/llvm_backend.rs
 @@ -3,5 +3,5 @@
- 
+
  use std::any::Any;
 -use std::cell::OnceCell;
 +use std::cell::{Cell, OnceCell};
@@ -52,60 +52,76 @@
  use crate::llvm_util::{self, target_config};
 -use crate::{allocator, back, base};
 +use crate::{allocator, back, base, phases, pipeline};
- 
+
  #[derive(Clone)]
-@@ -66,4 +67,5 @@
+@@ -66,8 +67,20 @@
          methods: &[AllocatorMethod],
      ) -> ModuleLlvm {
 +        let _sg = phases::start("lower");
          let module_llvm = ModuleLlvm::new_metadata(tcx, module_name);
          module_llvm.with_module_refs(|ModuleRefs { llcx, llmod, .. }| {
-@@ -79,4 +81,5 @@
+             let cx = SimpleCx::new(llmod, llcx, tcx.data_layout.pointer_size());
+-            unsafe { allocator::codegen(tcx, cx, module_name, methods) };
++            // rustc creates the allocator before its ModuleConfig is
++            // available. Mirror need_bitcode_in_object for mixed dylib/rlib
++            // builds such as std, where the allocator shares that request.
++            let bitcode = tcx.sess.opts.cg.embed_bitcode
++                && tcx.crate_types().contains(&rustc_structures::CrateType::Rlib)
++                && tcx.sess.opts.output_types.contains_key(&rustc_session::output::OutputType::Exe);
++            let mut direct =
++                crate::direct::enabled(tcx.sess, bitcode).then(crate::direct::Unit::default);
++            unsafe { allocator::codegen(tcx, cx, module_name, methods, direct.as_mut()) };
++            if let Some(unit) = direct {
++                assert!(module_llvm.direct.set(unit).is_ok());
++            }
+         });
+         module_llvm
+@@ -79,4 +92,5 @@
          bitcode_needed: bool,
      ) -> (ModuleCodegen<ModuleLlvm>, u64) {
 +        let _sg = phases::start("lower");
          base::compile_codegen_unit(tcx, cgu_name, bitcode_needed)
      }
-@@ -87,5 +90,5 @@
+@@ -87,5 +101,5 @@
      type ModuleBuffer = back::lto::ModuleBuffer;
      type TargetMachine = OwnedTargetMachine;
 -    type ThinData = back::lto::ThinData;
 +    type ThinData = pipeline::Linked;
- 
+
      fn thread_profiler() -> Box<dyn Any> {
-@@ -104,4 +107,5 @@
+@@ -104,4 +118,5 @@
          modules: Vec<FatLtoInput<Self>>,
      ) -> CompiledModule {
 +        let sg_join = phases::start("import");
          let module = back::lto::run_fat(
              cgcx,
-@@ -116,5 +120,6 @@
+@@ -116,5 +131,6 @@
          let dcx = DiagCtxt::new(Box::new(shared_emitter.clone()));
          let dcx = dcx.handle();
 -        back::lto::run_pass_manager(cgcx, &sess.prof, dcx, &module, false);
 +        drop(sg_join);
 +        pipeline::finish(cgcx, &sess.prof, dcx, &module);
- 
+
          back::write::codegen(cgcx, &sess.prof, shared_emitter, module, &cgcx.module_config)
-@@ -128,4 +133,5 @@
+@@ -128,4 +144,5 @@
          modules: Vec<ThinLtoInput<Self>>,
      ) -> (Vec<ThinModule<Self>>, Vec<CachedModuleCodegen>) {
 +        let _sg = phases::start("index");
          back::lto::run_thin(
              sess,
-@@ -165,4 +171,5 @@
+@@ -165,4 +182,5 @@
      }
      fn serialize_module(module: Self::Module, is_thin: bool) -> Self::ModuleBuffer {
 +        let _sg = phases::start("serialize");
          module.with_module_refs(|ModuleRefs { llmod, .. }| {
              back::lto::ModuleBuffer::new(llmod, is_thin)
-@@ -183,4 +190,5 @@
- 
+@@ -183,4 +201,5 @@
+
      fn init(&mut self, sess: &EarlySession) -> (CodegenBackendInit, TargetConfig) {
 +        let _sg = phases::start("init");
          llvm_util::init(sess); // Make sure llvm is inited
- 
-@@ -304,8 +312,15 @@
+
+@@ -304,8 +323,15 @@
              replaced_rustc_intrinsics: replaced_intrinsics,
              fallback_rustc_intrinsics: fallback_intrinsics,
 -            thin_lto_supported: true,
@@ -113,7 +129,7 @@
 +            // A native Stogir session has units joined only when that is asked for.
 +            thin_lto_supported: pipeline::begin(sess),
          };
- 
+
          (init, config)
 +    }
 +
@@ -121,61 +137,65 @@
 +        pipeline::provide(providers);
 +        phases::observe(providers);
      }
- 
-@@ -370,4 +385,6 @@
- 
+
+@@ -370,4 +396,6 @@
+
      fn print_version(&self) {
 +        // Cargo tells compilers apart by what is printed here.
 +        println!("Stogir version: {}", env!("STOGIR_VERSION"));
          llvm_util::print_version();
      }
-@@ -386,5 +403,9 @@
- 
+@@ -386,5 +414,9 @@
+
      fn codegen_crate<'tcx>(&self, tcx: TyCtxt<'tcx>) -> Box<dyn Any> {
 +        let _sg = phases::start("codegen");
          use rustc_session::config::Offload;
 +        if let Some(reason) = pipeline::llvm_reason(tcx.sess) {
 +            pipeline::require_llvm(tcx.dcx(), reason);
 +        }
- 
+
          // Due to how we currently wrap the device image into the binary we need fat lto to
-@@ -427,4 +448,5 @@
+@@ -427,4 +459,5 @@
          incr_comp_session: Option<&mut IncrCompSession>,
      ) -> Box<dyn Any> {
 +        let _sg = phases::start("join");
          ongoing_codegen
              .downcast::<rustc_codegen_ssa::back::write::OngoingCodegen<LlvmCodegenBackend>>()
-@@ -491,4 +513,5 @@
+@@ -491,4 +524,5 @@
          outputs: &OutputFilenames,
      ) {
 +        let _sg = phases::start("link");
          use rustc_codegen_ssa::back::link::link_binary;
- 
-@@ -510,4 +533,5 @@
- 
+
+@@ -510,4 +544,6 @@
+
  pub struct ModuleLlvm {
 +    pub(crate) route: Cell<pipeline::Route>,
++    pub(crate) direct: OnceCell<crate::direct::Unit>,
      llcx_raw: ptr::NonNull<llvm::ContextRaw>,
      llmod_raw: ptr::NonNull<llvm::ModuleRaw>,
-@@ -549,4 +573,5 @@
+@@ -549,4 +585,6 @@
                  context::create_module(tcx, llvm::wrap_llcx(llcx_raw), mod_name).llmod_raw();
              ModuleLlvm {
++                direct: OnceCell::new(),
 +                route: Cell::new(pipeline::Route::new(tcx.sess)),
                  llmod_raw,
                  llcx_raw,
-@@ -563,4 +588,5 @@
+@@ -563,4 +601,6 @@
                  context::create_module(tcx, llvm::wrap_llcx(llcx_raw), mod_name).llmod_raw();
              ModuleLlvm {
++                direct: OnceCell::new(),
 +                route: Cell::new(pipeline::Route::new(tcx.sess)),
                  llmod_raw,
                  llcx_raw,
-@@ -585,4 +611,5 @@
- 
+@@ -585,4 +625,6 @@
+
              ModuleLlvm {
++                direct: OnceCell::new(),
 +                route: Cell::new(pipeline::Route::again()),
                  llmod_raw,
                  llcx_raw,
-@@ -604,5 +631,11 @@
+@@ -604,5 +646,11 @@
          let llcx = unsafe { llvm::wrap_llcx(self.llcx_raw) };
          let llmod = unsafe { llvm::wrap_llmod(llcx, self.llmod_raw) };
 -        inner_fn(ModuleRefs { llcx, llmod, tm: self.tm.raw(), _ph: PhantomData })
@@ -188,7 +208,7 @@
 +        })
      }
  }
-@@ -623,4 +656,5 @@
+@@ -623,4 +671,5 @@
      pub(crate) llmod: llvm::Module<'ll>,
      pub(crate) tm: &'ll llvm::TargetMachine,
 +    pub(crate) route: pipeline::Route,
@@ -196,11 +216,18 @@
      ///
 --- a/back/write.rs
 +++ b/back/write.rs
+@@ -409,5 +409,5 @@
+ }
+
+-fn report_inline_asm(
++pub(crate) fn report_inline_asm(
+     cgcx: &CodegenContext,
+     msg: String,
 @@ -561,4 +561,5 @@
  ) {
      let ModuleRefs { llcx, llmod, tm, .. } = module_refs;
 +    let asked = crate::pipeline::asked(module_refs.route);
- 
+
      // Enzyme:
 @@ -632,5 +633,5 @@
          sanitize_dataflow_abilist.iter().map(|file| file.as_ptr()).collect();
@@ -211,14 +238,14 @@
              sanitize_address: config.sanitizer.contains(SanitizerSet::ADDRESS),
 @@ -772,5 +773,5 @@
          llvm_profiler.as_mut().map(|s| s as *mut _ as *mut c_void).unwrap_or(std::ptr::null_mut());
- 
+
 -    let extra_passes = if !is_lto { config.passes.join(",") } else { "".to_string() };
 +    let extra_passes = if !is_lto && !asked.done { config.passes.join(",") } else { "".to_string() };
- 
+
      let llvm_plugins = config.llvm_plugins.join(",");
 @@ -783,4 +784,8 @@
      };
- 
+
 +    if !asked.only {
 +        crate::pipeline::require_llvm(dcx, c"LLVM optimization");
 +    }
@@ -236,7 +263,7 @@
          )
      };
 +    drop(sg_opt);
- 
+
      // This assumes that we previously compiled our kernels for a gpu target, which created a
 @@ -869,4 +875,15 @@
      config: &ModuleConfig,
@@ -248,24 +275,24 @@
 +    // Import rustc's original SSA directly. A declined unit remains intact
 +    // for the original optimizer and writer below.
 +    let dcx = DiagCtxt::new(Box::new(shared_emitter.clone()));
-+    if crate::pipeline::try_native(cgcx, prof, dcx.handle(), module, config) {
++    if crate::pipeline::try_native(cgcx, prof, shared_emitter, dcx.handle(), module, config) {
 +        return;
 +    }
 +
      // Pass `module_refs` to an inner function to avoid having to indent the whole thing.
      //
-@@ -899,8 +916,4 @@
+@@ -898,8 +915,4 @@
+         CodegenDiagnosticsStage::Opt,
      );
- 
+-
 -    if module.kind == ModuleKind::Regular {
 -        save_temp_bitcode(cgcx, module, "no-opt");
 -    }
--
+
      // FIXME(ZuseZ4): support SanitizeHWAddress and prevent illegal/unsupported opts
- 
 @@ -987,5 +1000,6 @@
      let dcx = dcx.handle();
- 
+
 -    module.module_llvm.with_module_refs(|ModuleRefs { llcx, llmod, tm, .. }| {
 +    module.module_llvm.with_module_refs(|ModuleRefs { llcx, llmod, tm, route, .. }| {
 +        let written = matches!(route, crate::pipeline::Route::Emitted);
@@ -273,7 +300,7 @@
              cgcx,
 @@ -1031,5 +1045,5 @@
              }
- 
+
 -            if config.embed_bitcode() && module.kind == ModuleKind::Regular {
 +            if config.embed_bitcode() && module.kind == ModuleKind::Regular && !written {
                  let _timer = prof
@@ -282,11 +309,12 @@
          // This flag implies fat LTO, but for non-LTO compilations (e.g. building
          // an rlib, or when passing --emit=asm) the checked loads are not supported.
 -        unsafe { llvm::LLVMRustRunFatLtoCleanup(llmod) };
+-
+-        let assembly = if config.emit_asm {
 +        if !written {
 +            unsafe { llvm::LLVMRustRunFatLtoCleanup(llmod) };
 +        }
- 
--        let assembly = if config.emit_asm {
++
 +        let assembly = if config.emit_asm && written {
 +            Some(cgcx.output_filenames.temp_path_for_cgu(OutputType::Assembly, &module.name))
 +        } else if config.emit_asm {
@@ -294,7 +322,7 @@
                  prof.generic_activity_with_arg("LLVM_module_codegen_emit_asm", &*module.name);
 @@ -1144,15 +1162,22 @@
                  };
- 
+
 -                write_output_file(
 -                    dcx,
 -                    tm,
@@ -324,7 +352,7 @@
 +                        config.verify_llvm_ir,
 +                    );
 +                }
- 
+
                  (Some(obj_out), dwo_out)
 --- a/back/lto.rs
 +++ b/back/lto.rs
@@ -413,3 +441,1394 @@
 +            drop(sg_prepare);
              run_pass_manager(cgcx, prof, dcx, &module, true);
              save_temp_bitcode(cgcx, &module, "thin-lto-after-pm");
+--- a/allocator.rs
++++ b/allocator.rs
+@@ -23,4 +23,5 @@
+     module_name: &str,
+     methods: &[AllocatorMethod],
++    mut direct: Option<&mut crate::direct::Unit>,
+ ) {
+     let usize = match tcx.sess.target.pointer_width {
+@@ -79,4 +80,5 @@
+             tcx,
+             &cx,
++            direct.as_deref_mut(),
+             &from_name,
+             Some(&to_name),
+@@ -92,4 +94,5 @@
+         tcx,
+         &cx,
++        direct,
+         &mangle_internal_symbol(tcx, NO_ALLOC_SHIM_IS_UNSTABLE),
+         None,
+@@ -110,4 +113,5 @@
+     tcx: TyCtxt<'_>,
+     cx: &SimpleCx<'ll>,
++    direct: Option<&mut crate::direct::Unit>,
+     from_name: &str,
+     to_name: Option<&str>,
+@@ -149,8 +153,5 @@
+     }
+
+-    let llbb = unsafe { llvm::LLVMAppendBasicBlockInContext(cx.llcx, llfn, c"entry".as_ptr()) };
+-    let mut bx = SBuilder::build(cx, llbb);
+-
+-    if let Some(to_name) = to_name {
++    let callee = to_name.map(|to_name| {
+         let callee = declare_simple_fn(
+             cx,
+@@ -167,4 +168,15 @@
+         llvm::set_visibility(callee, llvm::Visibility::Hidden);
+
++        callee
++    });
++    if let Some(unit) = direct {
++        unit.allocator_wrapper(llfn, callee, args.len(), output, no_return.is_some());
++        return;
++    }
++
++    let llbb = unsafe { llvm::LLVMAppendBasicBlockInContext(cx.llcx, llfn, c"entry".as_ptr()) };
++    let mut bx = SBuilder::build(cx, llbb);
++
++    if let Some(callee) = callee {
+         let args = args
+             .iter()
+--- a/asm.rs
++++ b/asm.rs
+@@ -19,4 +19,5 @@
+
+ use crate::builder::Builder;
++use crate::direct::simd::SimdBuilder;
+ use crate::common::Funclet;
+ use crate::context::CodegenCx;
+@@ -36,8 +37,93 @@
+         catch_funclet: Option<(Self::BasicBlock, Option<&Self::Funclet>)>,
+     ) {
+-        let asm_arch = self.tcx.sess.asm_arch.unwrap();
++        self.lower_assembly(template, operands, options, line_spans, instance, dest, catch_funclet);
++    }
++}
++
++impl<'a, 'll, 'tcx> InlineAssembly<'a, 'll, 'tcx> for Builder<'a, 'll, 'tcx> {
++    fn asm_symbol(&self, value: Value<'ll>) -> Self::Value { value }
++
++    fn emit_assembly(
++        &mut self,
++        template: &str,
++        constraints: &str,
++        inputs: &[Self::Value],
++        output_type: Type<'ll>,
++        _used: &[bool],
++        labels: &[Self::BasicBlock],
++        options: InlineAsmOptions,
++        dialect: llvm::AsmDialect,
++        line_spans: &[Span],
++        dest: Option<Self::BasicBlock>,
++        catch_funclet: Option<(Self::BasicBlock, Option<&Self::Funclet>)>,
++    ) -> Self::Value {
++        let result = inline_asm_call(
++            self,
++            template,
++            constraints,
++            inputs,
++            output_type,
++            labels,
++            !options.contains(InlineAsmOptions::PURE),
++            !options.contains(InlineAsmOptions::NOSTACK),
++            dialect,
++            line_spans,
++            options.contains(InlineAsmOptions::MAY_UNWIND),
++            dest,
++            catch_funclet,
++        )
++        .unwrap_or_else(|| span_bug!(line_spans[0], "LLVM asm constraint validation failed"));
++
++        let mut attrs = SmallVec::<[_; 2]>::new();
++        if options.contains(InlineAsmOptions::PURE) {
++            if options.contains(InlineAsmOptions::NOMEM) {
++                attrs.push(llvm::MemoryEffects::None.create_attr(self.cx.llcx));
++            } else if options.contains(InlineAsmOptions::READONLY) {
++                attrs.push(llvm::MemoryEffects::ReadOnly.create_attr(self.cx.llcx));
++            }
++            attrs.push(llvm::AttributeKind::WillReturn.create_attr(self.cx.llcx));
++        } else if options.contains(InlineAsmOptions::NOMEM) {
++            attrs.push(llvm::MemoryEffects::InaccessibleMemOnly.create_attr(self.cx.llcx));
++        } else if options.contains(InlineAsmOptions::READONLY) {
++            attrs.push(llvm::MemoryEffects::ReadOnlyNotPure.create_attr(self.cx.llcx));
++        }
++        attributes::apply_to_callsite(result, llvm::AttributePlace::Function, &{ attrs });
++        result
++    }
++}
++
++pub(crate) trait InlineAssembly<'a, 'll, 'tcx>: SimdBuilder<'a, 'll, 'tcx> {
++    fn asm_symbol(&self, value: Value<'ll>) -> Self::Value;
++
++    fn emit_assembly(
++        &mut self,
++        template: &str,
++        constraints: &str,
++        inputs: &[Self::Value],
++        output_type: Type<'ll>,
++        used: &[bool],
++        labels: &[Self::BasicBlock],
++        options: InlineAsmOptions,
++        dialect: llvm::AsmDialect,
++        line_spans: &[Span],
++        dest: Option<Self::BasicBlock>,
++        catch_funclet: Option<(Self::BasicBlock, Option<&Self::Funclet>)>,
++    ) -> Self::Value;
++
++    fn lower_assembly(
++        &mut self,
++        template: &[InlineAsmTemplatePiece],
++        operands: &[InlineAsmOperandRef<'tcx, Self>],
++        options: InlineAsmOptions,
++        line_spans: &[Span],
++        instance: Instance<'_>,
++        dest: Option<Self::BasicBlock>,
++        catch_funclet: Option<(Self::BasicBlock, Option<&Self::Funclet>)>,
++    ) {
++        let asm_arch = self.simd_cx().tcx.sess.asm_arch.unwrap();
+
+         // Collect the types of output operands
+         let mut constraints = vec![];
++        let mut used = vec![];
+         let mut clobbers = vec![];
+         let mut output_types = vec![];
+@@ -50,5 +136,5 @@
+                         for &(_, feature) in reg_class.supported_types(asm_arch, true).as_ref() {
+                             if let Some(feature) = feature {
+-                                if self
++                                if self.simd_cx()
+                                     .tcx
+                                     .asm_target_features(instance.def_id())
+@@ -68,5 +154,5 @@
+                     let ty = if let Some(ref place) = place {
+                         layout = Some(&place.layout);
+-                        llvm_fixup_output_type(self.cx, reg.reg_class(), &place.layout, instance)
++                        llvm_fixup_output_type(self.simd_cx(), reg.reg_class(), &place.layout, instance)
+                     } else if matches!(
+                         reg.reg_class(),
+@@ -101,6 +187,7 @@
+                         // type is used. We're just using this to tell LLVM to
+                         // reserve the register.
+-                        dummy_output_type(self.cx, reg.reg_class())
++                        dummy_output_type(self.simd_cx(), reg.reg_class())
+                     };
++                    used.push(place.is_some());
+                     output_types.push(ty);
+                     op_idx.insert(idx, constraints.len());
+@@ -116,5 +203,6 @@
+                         &in_value.layout
+                     };
+-                    let ty = llvm_fixup_output_type(self.cx, reg.reg_class(), layout, instance);
++                    let ty = llvm_fixup_output_type(self.simd_cx(), reg.reg_class(), layout, instance);
++                    used.push(out_place.is_some());
+                     output_types.push(ty);
+                     op_idx.insert(idx, constraints.len());
+@@ -166,7 +254,7 @@
+                     ConstScalar::Ptr(ptr, _) => {
+                         let (prov, _) = ptr.prov_and_relative_offset();
+-                        let global_alloc = self.tcx.global_alloc(prov.alloc_id());
+-                        let value = self.cx.alloc_to_backend(global_alloc, None).unwrap();
+-                        inputs.push(value);
++                        let global_alloc = self.simd_cx().tcx.global_alloc(prov.alloc_id());
++                        let value = self.simd_cx().alloc_to_backend(global_alloc, None).unwrap();
++                        inputs.push(self.asm_symbol(value));
+                         op_idx.insert(idx, constraints.len());
+                         constraints.push("s".to_string());
+@@ -174,5 +262,5 @@
+                 },
+                 InlineAsmOperandRef::SymThreadLocalStatic { def_id } => {
+-                    inputs.push(self.cx.get_static(def_id));
++                    inputs.push(self.asm_symbol(self.simd_cx().get_static(def_id)));
+                     op_idx.insert(idx, constraints.len());
+                     constraints.push("s".to_string());
+@@ -235,5 +323,5 @@
+                                     if offset != Size::ZERO {
+                                         let offset =
+-                                            self.sign_extend_to_target_isize(offset.bytes());
++                                            self.simd_cx().sign_extend_to_target_isize(offset.bytes());
+                                         write!(template_str, "{offset:+}").unwrap();
+                                     }
+@@ -330,10 +418,8 @@
+             constraints.push("~{memory}".to_string());
+         }
+-        let volatile = !options.contains(InlineAsmOptions::PURE);
+-        let alignstack = !options.contains(InlineAsmOptions::NOSTACK);
+         let output_type = match output_types[..] {
+-            [] => self.type_void(),
++            [] => self.simd_cx().type_void(),
+             [ty] => ty,
+-            ref tys => self.type_struct(tys),
++            ref tys => self.simd_cx().type_struct(tys),
+         };
+         let dialect = match asm_arch {
+@@ -345,35 +431,8 @@
+             _ => llvm::AsmDialect::Att,
+         };
+-        let result = inline_asm_call(
+-            self,
+-            &template_str,
+-            &constraints.join(","),
+-            &inputs,
+-            output_type,
+-            &labels,
+-            volatile,
+-            alignstack,
+-            dialect,
+-            line_spans,
+-            options.contains(InlineAsmOptions::MAY_UNWIND),
+-            dest,
+-            catch_funclet,
+-        )
+-        .unwrap_or_else(|| span_bug!(line_spans[0], "LLVM asm constraint validation failed"));
+-
+-        let mut attrs = SmallVec::<[_; 2]>::new();
+-        if options.contains(InlineAsmOptions::PURE) {
+-            if options.contains(InlineAsmOptions::NOMEM) {
+-                attrs.push(llvm::MemoryEffects::None.create_attr(self.cx.llcx));
+-            } else if options.contains(InlineAsmOptions::READONLY) {
+-                attrs.push(llvm::MemoryEffects::ReadOnly.create_attr(self.cx.llcx));
+-            }
+-            attrs.push(llvm::AttributeKind::WillReturn.create_attr(self.cx.llcx));
+-        } else if options.contains(InlineAsmOptions::NOMEM) {
+-            attrs.push(llvm::MemoryEffects::InaccessibleMemOnly.create_attr(self.cx.llcx));
+-        } else if options.contains(InlineAsmOptions::READONLY) {
+-            attrs.push(llvm::MemoryEffects::ReadOnlyNotPure.create_attr(self.cx.llcx));
+-        }
+-        attributes::apply_to_callsite(result, llvm::AttributePlace::Function, &{ attrs });
++        let result = self.emit_assembly(
++            &template_str, &constraints.join(","), &inputs, output_type, &used,
++            &labels, options, dialect, line_spans, dest, catch_funclet,
++        );
+
+         // Write results to outputs. We need to do this for all possible control flow.
+@@ -559,4 +618,38 @@
+     })
+     .expect("symbol is not valid UTF-8")
++}
++
++pub(crate) fn assembly_template<'ll>(
++    fty: llvm::FunctionSignature<'ll>,
++    asm: &str,
++    cons: &str,
++    volatile: bool,
++    alignstack: bool,
++    dia: llvm::AsmDialect,
++    unwind: bool,
++) -> Option<Value<'ll>> {
++    // Ask LLVM to verify that the constraints are well-formed.
++    let constraints_ok = unsafe { llvm::LLVMRustInlineAsmVerify(fty, cons.as_ptr(), cons.len()) };
++    debug!("constraint verification result: {:?}", constraints_ok);
++    if !constraints_ok {
++        // LLVM has detected an issue with our constraints, so bail out.
++        return None;
++    }
++
++    let v = unsafe {
++        llvm::LLVMGetInlineAsm(
++            fty,
++            asm.as_ptr(),
++            asm.len(),
++            cons.as_ptr(),
++            cons.len(),
++            volatile.to_llvm_bool(),
++            alignstack.to_llvm_bool(),
++            dia,
++            unwind.to_llvm_bool(),
++        )
++    };
++
++    Some(v)
+ }
+
+@@ -587,25 +680,5 @@
+     let fty = bx.cx.type_func(&argtys, output);
+
+-    // Ask LLVM to verify that the constraints are well-formed.
+-    let constraints_ok = unsafe { llvm::LLVMRustInlineAsmVerify(fty, cons.as_ptr(), cons.len()) };
+-    debug!("constraint verification result: {:?}", constraints_ok);
+-    if !constraints_ok {
+-        // LLVM has detected an issue with our constraints, so bail out.
+-        return None;
+-    }
+-
+-    let v = unsafe {
+-        llvm::LLVMGetInlineAsm(
+-            fty,
+-            asm.as_ptr(),
+-            asm.len(),
+-            cons.as_ptr(),
+-            cons.len(),
+-            volatile.to_llvm_bool(),
+-            alignstack.to_llvm_bool(),
+-            dia,
+-            unwind.to_llvm_bool(),
+-        )
+-    };
++    let v = assembly_template(fty, asm, cons, volatile, alignstack, dia, unwind)?;
+
+     let call = if !labels.is_empty() {
+@@ -1196,17 +1269,17 @@
+
+ /// Fix up an input value to work around LLVM bugs.
+-fn llvm_fixup_input<'ll, 'tcx>(
+-    bx: &mut Builder<'_, 'll, 'tcx>,
+-    mut value: Value<'ll>,
++fn llvm_fixup_input<'a, 'll, 'tcx, B: SimdBuilder<'a, 'll, 'tcx>>(
++    bx: &mut B,
++    mut value: B::Value,
+     reg: InlineAsmRegClass,
+     layout: &TyAndLayout<'tcx>,
+     instance: Instance<'_>,
+-) -> Value<'ll> {
++) -> B::Value {
+     use InlineAsmRegClass::*;
+-    let dl = &bx.tcx.data_layout;
++    let dl = &bx.simd_cx().tcx.data_layout;
+     match (reg, layout.backend_repr) {
+         (AArch64(AArch64InlineAsmRegClass::vreg), BackendRepr::Scalar(s)) => {
+             if let Primitive::Int(Integer::I8, _) = s.primitive() {
+-                let vec_ty = bx.cx.type_vector(bx.cx.type_i8(), 8);
++                let vec_ty = bx.simd_cx().type_vector(bx.simd_cx().type_i8(), 8);
+                 bx.insert_element(bx.const_undef(vec_ty), value, bx.const_i32(0))
+             } else {
+@@ -1217,10 +1290,10 @@
+             if s.primitive() != Primitive::Float(Float::F128) =>
+         {
+-            let elem_ty = llvm_asm_scalar_type(bx.cx, s);
++            let elem_ty = llvm_asm_scalar_type(bx.simd_cx(), s);
+             let count = 16 / layout.size.bytes();
+-            let vec_ty = bx.cx.type_vector(elem_ty, count);
++            let vec_ty = bx.simd_cx().type_vector(elem_ty, count);
+             // FIXME(erikdesjardins): handle non-default addrspace ptr sizes
+             if let Primitive::Pointer(_) = s.primitive() {
+-                let t = bx.type_from_integer(dl.ptr_sized_integer());
++                let t = bx.simd_cx().type_from_integer(dl.ptr_sized_integer());
+                 value = bx.ptrtoint(value, t);
+             }
+@@ -1231,7 +1304,7 @@
+             BackendRepr::SimdVector { element, count },
+         ) if layout.size.bytes() == 8 => {
+-            let elem_ty = llvm_asm_scalar_type(bx.cx, element);
++            let elem_ty = llvm_asm_scalar_type(bx.simd_cx(), element);
+             let count = count.as_u32();
+-            let vec_ty = bx.cx.type_vector(elem_ty, u64::from(count));
++            let vec_ty = bx.simd_cx().type_vector(elem_ty, u64::from(count));
+             let indices: Vec<_> = (0..count * 2).map(|x| bx.const_u32(x)).collect();
+             bx.shuffle_vector(value, bx.const_undef(vec_ty), bx.const_vector(&indices))
+@@ -1240,10 +1313,10 @@
+             if s.primitive() == Primitive::Float(Float::F64) =>
+         {
+-            bx.bitcast(value, bx.cx.type_i64())
++            bx.bitcast(value, bx.simd_cx().type_i64())
+         }
+         (
+             X86(X86InlineAsmRegClass::xmm_reg | X86InlineAsmRegClass::zmm_reg),
+             BackendRepr::SimdVector { .. },
+-        ) if layout.size.bytes() == 64 => bx.bitcast(value, bx.cx.type_vector(bx.cx.type_f64(), 8)),
++        ) if layout.size.bytes() == 64 => bx.bitcast(value, bx.simd_cx().type_vector(bx.simd_cx().type_f64(), 8)),
+         (
+             X86(
+@@ -1256,5 +1329,5 @@
+             && s.primitive() == Primitive::Float(Float::F128) =>
+         {
+-            bx.bitcast(value, bx.type_vector(bx.type_i32(), 4))
++            bx.bitcast(value, bx.simd_cx().type_vector(bx.type_i32(), 4))
+         }
+         (
+@@ -1267,9 +1340,9 @@
+         ) if s.primitive() == Primitive::Float(Float::F16) => {
+             let value = bx.insert_element(
+-                bx.const_undef(bx.type_vector(bx.type_f16(), 8)),
++                bx.const_undef(bx.simd_cx().type_vector(bx.type_f16(), 8)),
+                 value,
+                 bx.const_usize(0),
+             );
+-            bx.bitcast(value, bx.type_vector(bx.type_i16(), 8))
++            bx.bitcast(value, bx.simd_cx().type_vector(bx.type_i16(), 8))
+         }
+         (
+@@ -1284,5 +1357,5 @@
+             && element.primitive() == Primitive::Float(Float::F16) =>
+         {
+-            bx.bitcast(value, bx.type_vector(bx.type_i16(), count))
++            bx.bitcast(value, bx.simd_cx().type_vector(bx.type_i16(), count))
+         }
+         (
+@@ -1291,5 +1364,5 @@
+         ) => {
+             if let Primitive::Int(Integer::I32, _) = s.primitive() {
+-                bx.bitcast(value, bx.cx.type_f32())
++                bx.bitcast(value, bx.simd_cx().type_f32())
+             } else {
+                 value
+@@ -1305,5 +1378,5 @@
+         ) => {
+             if let Primitive::Int(Integer::I64, _) = s.primitive() {
+-                bx.bitcast(value, bx.cx.type_f64())
++                bx.bitcast(value, bx.simd_cx().type_f64())
+             } else {
+                 value
+@@ -1324,5 +1397,5 @@
+             && element.primitive() == Primitive::Float(Float::F16) =>
+         {
+-            bx.bitcast(value, bx.type_vector(bx.type_i16(), count))
++            bx.bitcast(value, bx.simd_cx().type_vector(bx.type_i16(), count))
+         }
+         (LoongArch(LoongArchInlineAsmRegClass::freg), BackendRepr::Scalar(s))
+@@ -1361,5 +1434,5 @@
+         (RiscV(RiscVInlineAsmRegClass::freg), BackendRepr::Scalar(s))
+             if s.primitive() == Primitive::Float(Float::F16)
+-                && !any_target_feature_enabled(bx, instance, &[sym::zfhmin, sym::zfh]) =>
++                && !any_target_feature_enabled(bx.simd_cx(), instance, &[sym::zfhmin, sym::zfh]) =>
+         {
+             // Smaller floats are always "NaN-boxed" inside larger floats on RISC-V.
+@@ -1380,7 +1453,7 @@
+             let offset = if float == Float::F16 { 3 } else { 0 };
+             bx.insert_element(
+-                bx.const_undef(bx.type_vector(bx.type_from_float(float), num_lanes)),
++                bx.const_undef(bx.simd_cx().type_vector(bx.simd_cx().type_from_float(float), num_lanes)),
+                 value,
+-                bx.const_usize(match bx.target_spec().endian {
++                bx.const_usize(match bx.simd_cx().target_spec().endian {
+                     Endian::Little => num_lanes - 1 - offset,
+                     Endian::Big => offset,
+@@ -1392,5 +1465,5 @@
+             BackendRepr::Scalar(s),
+         ) if s.primitive() == Primitive::Float(Float::F128) => {
+-            bx.bitcast(value, bx.type_vector(bx.type_f64(), 2))
++            bx.bitcast(value, bx.simd_cx().type_vector(bx.type_f64(), 2))
+         }
+         _ => value,
+@@ -1399,11 +1472,11 @@
+
+ /// Fix up an output value to work around LLVM bugs.
+-fn llvm_fixup_output<'ll, 'tcx>(
+-    bx: &mut Builder<'_, 'll, 'tcx>,
+-    mut value: Value<'ll>,
++fn llvm_fixup_output<'a, 'll, 'tcx, B: SimdBuilder<'a, 'll, 'tcx>>(
++    bx: &mut B,
++    mut value: B::Value,
+     reg: InlineAsmRegClass,
+     layout: &TyAndLayout<'tcx>,
+     instance: Instance<'_>,
+-) -> Value<'ll> {
++) -> B::Value {
+     use InlineAsmRegClass::*;
+     match (reg, layout.backend_repr) {
+@@ -1420,5 +1493,5 @@
+             value = bx.extract_element(value, bx.const_i32(0));
+             if let Primitive::Pointer(_) = s.primitive() {
+-                value = bx.inttoptr(value, layout.llvm_type(bx.cx));
++                value = bx.inttoptr(value, layout.llvm_type(bx.simd_cx()));
+             }
+             value
+@@ -1428,7 +1501,7 @@
+             BackendRepr::SimdVector { element, count },
+         ) if layout.size.bytes() == 8 => {
+-            let elem_ty = llvm_asm_scalar_type(bx.cx, element);
++            let elem_ty = llvm_asm_scalar_type(bx.simd_cx(), element);
+             let count = count.as_u64();
+-            let vec_ty = bx.cx.type_vector(elem_ty, count * 2);
++            let vec_ty = bx.simd_cx().type_vector(elem_ty, count * 2);
+             let indices: Vec<_> = (0..count).map(|x| bx.const_i32(x as i32)).collect();
+             bx.shuffle_vector(value, bx.const_undef(vec_ty), bx.const_vector(&indices))
+@@ -1437,10 +1510,10 @@
+             if s.primitive() == Primitive::Float(Float::F64) =>
+         {
+-            bx.bitcast(value, bx.cx.type_f64())
++            bx.bitcast(value, bx.simd_cx().type_f64())
+         }
+         (
+             X86(X86InlineAsmRegClass::xmm_reg | X86InlineAsmRegClass::zmm_reg),
+             BackendRepr::SimdVector { .. },
+-        ) if layout.size.bytes() == 64 => bx.bitcast(value, layout.llvm_type(bx.cx)),
++        ) if layout.size.bytes() == 64 => bx.bitcast(value, layout.llvm_type(bx.simd_cx())),
+         (
+             X86(
+@@ -1463,5 +1536,5 @@
+             BackendRepr::Scalar(s),
+         ) if s.primitive() == Primitive::Float(Float::F16) => {
+-            let value = bx.bitcast(value, bx.type_vector(bx.type_f16(), 8));
++            let value = bx.bitcast(value, bx.simd_cx().type_vector(bx.type_f16(), 8));
+             bx.extract_element(value, bx.const_usize(0))
+         }
+@@ -1477,5 +1550,5 @@
+             && element.primitive() == Primitive::Float(Float::F16) =>
+         {
+-            bx.bitcast(value, bx.type_vector(bx.type_f16(), count))
++            bx.bitcast(value, bx.simd_cx().type_vector(bx.type_f16(), count))
+         }
+         (
+@@ -1484,5 +1557,5 @@
+         ) => {
+             if let Primitive::Int(Integer::I32, _) = s.primitive() {
+-                bx.bitcast(value, bx.cx.type_i32())
++                bx.bitcast(value, bx.simd_cx().type_i32())
+             } else {
+                 value
+@@ -1498,5 +1571,5 @@
+         ) => {
+             if let Primitive::Int(Integer::I64, _) = s.primitive() {
+-                bx.bitcast(value, bx.cx.type_i64())
++                bx.bitcast(value, bx.simd_cx().type_i64())
+             } else {
+                 value
+@@ -1517,5 +1590,5 @@
+             && element.primitive() == Primitive::Float(Float::F16) =>
+         {
+-            bx.bitcast(value, bx.type_vector(bx.type_f16(), count))
++            bx.bitcast(value, bx.simd_cx().type_vector(bx.type_f16(), count))
+         }
+         (LoongArch(LoongArchInlineAsmRegClass::freg), BackendRepr::Scalar(s))
+@@ -1550,5 +1623,5 @@
+         (RiscV(RiscVInlineAsmRegClass::freg), BackendRepr::Scalar(s))
+             if s.primitive() == Primitive::Float(Float::F16)
+-                && !any_target_feature_enabled(bx, instance, &[sym::zfhmin, sym::zfh]) =>
++                && !any_target_feature_enabled(bx.simd_cx(), instance, &[sym::zfhmin, sym::zfh]) =>
+         {
+             let value = bx.bitcast(value, bx.type_i32());
+@@ -1568,5 +1641,5 @@
+             bx.extract_element(
+                 value,
+-                bx.const_usize(match bx.target_spec().endian {
++                bx.const_usize(match bx.simd_cx().target_spec().endian {
+                     Endian::Little => num_lanes - 1 - offset,
+                     Endian::Big => offset,
+--- a/base.rs
++++ b/base.rs
+@@ -119,14 +119,36 @@
+             }
+
+-            // ... and now that we have everything pre-defined, fill out those definitions.
+-            for &(mono_item, item_data) in &mono_items {
+-                mono_item.define::<Builder<'_, '_, '_>>(&mut cx, cgu_name.as_str(), item_data);
+-            }
+-
+-            // If this codegen unit contains the main function, also create the
+-            // wrapper here
+-            if let Some(entry) =
++            let entry = if crate::direct::enabled(tcx.sess, needs_bitcode) {
++                use crate::direct::{Builder, Context};
++                // A static's actual initializer may change its LLVM type.
++                // Publish the final addresses before recording references
++                // outside LLVM's replace-all-uses machinery.
++                use rustc_middle::mono::MonoItem;
++                for &(item, _) in &mono_items {
++                    if let MonoItem::Static(id) = item {
++                        cx.codegen_static(id);
++                    }
++                }
++                for (&id, &value) in cx.renamed_statics.borrow().iter() {
++                    cx.instances.borrow_mut().insert(rustc_middle::ty::Instance::mono(tcx, id), value);
++                }
++                let mut direct = Context::new(cx);
++                for &(item, item_data) in &mono_items {
++                    if !matches!(item, MonoItem::Static(_)) {
++                        item.define::<Builder<'_, '_, '_>>(&mut direct, cgu_name.as_str(), item_data);
++                    }
++                }
++                let main = maybe_create_entry_wrapper::<Builder<'_, '_, '_>>(&direct, cgu);
++                let (base, unit) = direct.finish();
++                cx = base;
++                assert!(llvm_module.direct.set(unit).is_ok());
++                main
++            } else {
++                for &(mono_item, item_data) in &mono_items {
++                    mono_item.define::<Builder<'_, '_, '_>>(&mut cx, cgu_name.as_str(), item_data);
++                }
+                 maybe_create_entry_wrapper::<Builder<'_, '_, '_>>(&cx, cx.codegen_unit)
+-            {
++            };
++            if let Some(entry) = entry {
+                 let mut attrs =
+                     attributes::sanitize_attrs(&cx, tcx, SanitizerFnAttrs::default(), None, None);
+--- a/debuginfo/mod.rs
++++ b/debuginfo/mod.rs
+@@ -46,5 +46,5 @@
+ mod di_builder;
+ mod dwarf_const;
+-mod gdb;
++pub(crate) mod gdb;
+ pub(crate) mod metadata;
+ mod namespace;
+@@ -153,7 +153,7 @@
+ }
+
+-impl<'ll, 'tcx> DebugInfoBuilderMethods<'tcx> for Builder<'_, 'll, 'tcx> {
+-    fn dbg_scope_fn(
+-        &mut self,
++impl<'ll, 'tcx> CodegenCx<'ll, 'tcx> {
++    pub(crate) fn dbg_scope_fn(
++        &self,
+         instance: Instance<'tcx>,
+         fn_abi: &FnAbi<'tcx, Ty<'tcx>>,
+@@ -414,6 +414,6 @@
+     }
+
+-    fn dbg_create_lexical_block(
+-        &mut self,
++    pub(crate) fn dbg_create_lexical_block(
++        &self,
+         pos: BytePos,
+         parent_scope: &'ll DIScope,
+@@ -432,6 +432,6 @@
+     }
+
+-    fn dbg_location_clone_with_discriminator(
+-        &mut self,
++    pub(crate) fn dbg_location_clone_with_discriminator(
++        &self,
+         loc: &'ll DILocation,
+         discriminator: u32,
+@@ -440,6 +440,6 @@
+     }
+
+-    fn dbg_loc(
+-        &mut self,
++    pub(crate) fn dbg_loc(
++        &self,
+         scope: &'ll DIScope,
+         inlined_at: Option<&'ll DILocation>,
+@@ -456,6 +456,6 @@
+     }
+
+-    fn extend_scope_to_file(
+-        &mut self,
++    pub(crate) fn extend_scope_to_file(
++        &self,
+         scope_metadata: &'ll DIScope,
+         file: &rustc_span::SourceFile,
+@@ -466,6 +466,6 @@
+     // FIXME(eddyb) find a common convention for all of the debuginfo-related
+     // names (choose between `dbg`, `debug`, `debuginfo`, `debug_info` etc.).
+-    fn create_dbg_var(
+-        &mut self,
++    pub(crate) fn create_dbg_var(
++        &self,
+         variable_name: Symbol,
+         variable_type: Ty<'tcx>,
+@@ -540,4 +540,60 @@
+     // FIXME(eddyb) find a common convention for all of the debuginfo-related
+     // names (choose between `dbg`, `debug`, `debuginfo`, `debug_info` etc.).
++}
++
++impl<'ll, 'tcx> DebugInfoBuilderMethods<'tcx> for Builder<'_, 'll, 'tcx> {
++    fn dbg_scope_fn(
++        &mut self,
++        instance: Instance<'tcx>,
++        fn_abi: &FnAbi<'tcx, Ty<'tcx>>,
++        maybe_definition_llfn: Option<Value<'ll>>,
++    ) -> &'ll DIScope {
++        self.cx().dbg_scope_fn(instance, fn_abi, maybe_definition_llfn)
++    }
++
++    fn dbg_create_lexical_block(
++        &mut self,
++        pos: BytePos,
++        parent_scope: &'ll DIScope,
++    ) -> &'ll DIScope {
++        self.cx().dbg_create_lexical_block(pos, parent_scope)
++    }
++
++    fn dbg_location_clone_with_discriminator(
++        &mut self,
++        loc: &'ll DILocation,
++        discriminator: u32,
++    ) -> Option<&'ll DILocation> {
++        self.cx().dbg_location_clone_with_discriminator(loc, discriminator)
++    }
++
++    fn dbg_loc(
++        &mut self,
++        scope: &'ll DIScope,
++        inlined_at: Option<&'ll DILocation>,
++        span: Span,
++    ) -> &'ll DILocation {
++        self.cx().dbg_loc(scope, inlined_at, span)
++    }
++
++    fn extend_scope_to_file(
++        &mut self,
++        scope_metadata: &'ll DIScope,
++        file: &rustc_span::SourceFile,
++    ) -> &'ll DILexicalBlock {
++        self.cx().extend_scope_to_file(scope_metadata, file)
++    }
++
++    fn create_dbg_var(
++        &mut self,
++        variable_name: Symbol,
++        variable_type: Ty<'tcx>,
++        scope_metadata: &'ll DIScope,
++        variable_kind: VariableKind,
++        span: Span,
++    ) -> &'ll DIVariable {
++        self.cx().create_dbg_var(variable_name, variable_type, scope_metadata, variable_kind, span)
++    }
++
+     fn dbg_var_addr(
+         &mut self,
+--- a/intrinsic.rs
++++ b/intrinsic.rs
+@@ -34,4 +34,5 @@
+ use crate::abi::FnAbiLlvmExt;
+ use crate::builder::Builder;
++use crate::direct::simd::SimdBuilder;
+ use crate::builder::autodiff::{adjust_activity_to_abi, generate_enzyme_call};
+ use crate::builder::gpu_offload::{self, OffloadKernelDims, declare_omp_get_num_devices};
+@@ -707,69 +708,5 @@
+
+             _ if name.as_str().starts_with("simd_") => {
+-                // Unpack non-power-of-2 #[repr(packed, simd)] arguments.
+-                // This gives them the expected layout of a regular #[repr(simd)] vector.
+-                let mut loaded_args = Vec::new();
+-                for arg in args {
+-                    loaded_args.push(
+-                        // #[repr(packed, simd)] vectors are passed like arrays (as references,
+-                        // with reduced alignment and no padding) rather than as immediates.
+-                        // We can use a vector load to fix the layout and turn the argument
+-                        // into an immediate.
+-                        if arg.layout.ty.is_simd()
+-                            && let OperandValue::Ref(place) = arg.val
+-                        {
+-                            let (size, elem_ty) = arg.layout.ty.simd_size_and_type(self.tcx());
+-                            let elem_ll_ty = match elem_ty.kind() {
+-                                ty::Float(f) => self.type_float_from_ty(f),
+-                                ty::Int(i) => self.type_int_from_ty(i),
+-                                ty::Uint(u) => self.type_uint_from_ty(u),
+-                                ty::RawPtr(_, _) => self.type_ptr(),
+-                                _ => unreachable!(),
+-                            };
+-                            let loaded =
+-                                self.load_from_place(self.type_vector(elem_ll_ty, size), place);
+-                            OperandRef::from_immediate_or_packed_pair(self, loaded, arg.layout)
+-                        } else {
+-                            *arg
+-                        },
+-                    );
+-                }
+-
+-                let llret_ty = if result_layout.ty.is_simd()
+-                    && let BackendRepr::Memory { .. } = result_layout.backend_repr
+-                {
+-                    let (size, elem_ty) = result_layout.ty.simd_size_and_type(self.tcx());
+-                    let elem_ll_ty = match elem_ty.kind() {
+-                        ty::Float(f) => self.type_float_from_ty(f),
+-                        ty::Int(i) => self.type_int_from_ty(i),
+-                        ty::Uint(u) => self.type_uint_from_ty(u),
+-                        ty::RawPtr(_, _) => self.type_ptr(),
+-                        _ => unreachable!(),
+-                    };
+-                    self.type_vector(elem_ll_ty, size)
+-                } else if let ty::Array(elem, _) = result_layout.ty.kind()
+-                    && let ty::Uint(ty::UintTy::U8) = elem.kind()
+-                {
+-                    // Byte arrays are used to represent iN.
+-                    assert_matches!(
+-                        result_layout.backend_repr,
+-                        BackendRepr::Memory { sized: true }
+-                    );
+-                    self.type_ix(result_layout.size.bits())
+-                } else if result_layout.is_zst() {
+-                    self.type_void()
+-                } else {
+-                    result_layout.llvm_type(self)
+-                };
+-
+-                match generic_simd_intrinsic(
+-                    self,
+-                    name,
+-                    fn_args,
+-                    &loaded_args,
+-                    result_layout.ty,
+-                    llret_ty,
+-                    span,
+-                ) {
++                match generic_simd_intrinsic(self, name, fn_args, args, result_layout, span) {
+                     Ok(llval) => llval,
+                     // If there was an error, just skip this invocation... we'll abort compilation
+@@ -835,11 +772,21 @@
+     }
+
++}
++
++pub(crate) trait TargetIntrinsics<'a, 'll, 'tcx>: SimdBuilder<'a, 'll, 'tcx> {
++    fn emit_target_intrinsic(
++        &mut self,
++        fn_ty: FunctionSignature<'ll>,
++        fn_ptr: Value<'ll>,
++        llargs: &[Self::Value],
++    ) -> Self::Value;
++
+     fn codegen_llvm_intrinsic_call_impl(
+         &mut self,
+         instance: ty::Instance<'tcx>,
+         intrinsic_name: &str,
+-        args: &[OperandRef<'tcx, Value<'ll>>],
+-        memory_return_place: Option<PlaceValue<Value<'ll>>>,
+-    ) -> (IntrinsicResult<'tcx, Value<'ll>>, TyAndLayout<'tcx>) {
++        args: &[OperandRef<'tcx, Self::Value>],
++        memory_return_place: Option<PlaceValue<Self::Value>>,
++    ) -> (IntrinsicResult<'tcx, Self::Value>, TyAndLayout<'tcx>) {
+         let tcx = self.tcx();
+
+@@ -855,12 +802,12 @@
+         let ret_layout = self.layout_of(fn_sig.output());
+         let (llreturn_ty, return_struct_fields) = if ret_layout.is_zst() {
+-            (self.type_void(), vec![])
++            (self.simd_cx().type_void(), vec![])
+         } else if ret_layout.is_aggregate() {
+             let fields =
+-                rustc_codegen_ssa::mir::intrinsic_return_struct_fields(self.cx, ret_layout);
++                rustc_codegen_ssa::mir::intrinsic_return_struct_fields(self.simd_cx(), ret_layout);
+             let llvm_fields = fields.iter().copied().map(|(t, _)| t).collect::<Vec<_>>();
+-            (self.type_struct(&llvm_fields), fields)
++            (self.simd_cx().type_struct(&llvm_fields), fields)
+         } else {
+-            (ret_layout.immediate_llvm_type(self), vec![])
++            (ret_layout.immediate_llvm_type(self.simd_cx()), vec![])
+         };
+
+@@ -871,21 +818,21 @@
+                 continue;
+             }
+-            llargument_tys.push(arg_layout.immediate_llvm_type(self));
+-        }
+-
+-        let fn_ptr = if let Some(&llfn) = self.intrinsic_instances.borrow().get(&instance) {
++            llargument_tys.push(arg_layout.immediate_llvm_type(self.simd_cx()));
++        }
++
++        let fn_ptr = if let Some(&llfn) = self.simd_cx().intrinsic_instances.borrow().get(&instance) {
+             llfn
+         } else {
+-            let llfn = if let Some(llfn) = self.get_declared_value(intrinsic_name) {
++            let llfn = if let Some(llfn) = self.simd_cx().get_declared_value(intrinsic_name) {
+                 llfn
+             } else {
+-                intrinsic_fn(self, intrinsic_name, llreturn_ty, llargument_tys, instance)
++                intrinsic_fn(self.simd_cx(), intrinsic_name, llreturn_ty, llargument_tys, instance)
+             };
+
+-            self.intrinsic_instances.borrow_mut().insert(instance, llfn);
++            self.simd_cx().intrinsic_instances.borrow_mut().insert(instance, llfn);
+
+             llfn
+         };
+-        let fn_ty = self.get_type_of_function_global(fn_ptr);
++        let fn_ty = self.simd_cx().get_type_of_function_global(fn_ptr);
+
+         let mut llargs = args.iter().map(|arg| arg.immediate()).collect::<Vec<_>>();
+@@ -893,8 +840,8 @@
+         debug!("call intrinsic {:?} with args ({:?})", instance, llargs);
+
+-        for (dest_ty, arg) in iter::zip(self.func_params_types(fn_ty), &mut llargs) {
++        for (dest_ty, arg) in iter::zip(self.simd_cx().func_params_types(fn_ty), &mut llargs) {
+             let src_ty = self.val_ty(*arg);
+             assert!(
+-                can_autocast(self, src_ty, dest_ty),
++                can_autocast(self.simd_cx(), src_ty, dest_ty),
+                 "Cannot match `{dest_ty:?}` (expected) with {src_ty:?} (found) in `{fn_ptr:?}"
+             );
+@@ -903,16 +850,5 @@
+         }
+
+-        let llret = unsafe {
+-            llvm::LLVMBuildCallWithOperandBundles(
+-                self.llbuilder(),
+-                fn_ty,
+-                fn_ptr,
+-                llargs.as_ptr(),
+-                llargs.len() as c_uint,
+-                ptr::dangling(),
+-                0,
+-                c"".as_ptr(),
+-            )
+-        };
++        let llret = self.emit_target_intrinsic(fn_ty, fn_ptr, &llargs);
+
+         if ret_layout.is_zst() {
+@@ -923,5 +859,5 @@
+             let dest_ty = llreturn_ty;
+             assert!(
+-                can_autocast(self, dest_ty, src_ty),
++                can_autocast(self.simd_cx(), dest_ty, src_ty),
+                 "Cannot match `{src_ty:?}` (expected) with `{dest_ty:?}` (found) in `{fn_ptr:?}`"
+             );
+@@ -938,5 +874,5 @@
+                 let src_ty = self.val_ty(value);
+                 assert!(
+-                    can_autocast(self, dest_ty, src_ty),
++                    can_autocast(self.simd_cx(), dest_ty, src_ty),
+                     "Cannot match `{src_ty:?}` (expected) with `{dest_ty:?}` (found) in `{fn_ptr:?}`"
+                 );
+@@ -952,4 +888,26 @@
+                 ),
+                 ret_layout,
++            )
++        }
++    }
++}
++
++impl<'a, 'll, 'tcx> TargetIntrinsics<'a, 'll, 'tcx> for Builder<'a, 'll, 'tcx> {
++    fn emit_target_intrinsic(
++        &mut self,
++        fn_ty: FunctionSignature<'ll>,
++        fn_ptr: Value<'ll>,
++        llargs: &[Value<'ll>],
++    ) -> Value<'ll> {
++        unsafe {
++            llvm::LLVMBuildCallWithOperandBundles(
++                self.llbuilder(),
++                fn_ty,
++                fn_ptr,
++                llargs.as_ptr(),
++                llargs.len() as c_uint,
++                ptr::dangling(),
++                0,
++                c"".as_ptr(),
+             )
+         }
+@@ -1131,18 +1089,18 @@
+ }
+
+-fn autocast<'ll>(
+-    bx: &mut Builder<'_, 'll, '_>,
+-    val: Value<'ll>,
++fn autocast<'a, 'll, 'tcx, B: SimdBuilder<'a, 'll, 'tcx>>(
++    bx: &mut B,
++    val: B::Value,
+     src_ty: Type<'ll>,
+     dest_ty: Type<'ll>,
+-) -> Value<'ll> {
++) -> B::Value {
+     if src_ty == dest_ty {
+         return val;
+     }
+-    match (bx.type_kind(src_ty), bx.type_kind(dest_ty)) {
++    match (bx.simd_cx().type_kind(src_ty), bx.simd_cx().type_kind(dest_ty)) {
+         // cast from the i1xN vector type to the primitive type
+         (TypeKind::Vector, TypeKind::Integer)
+             if let Some((elem, vector_length)) = bx.vector_element_type_and_length(src_ty)
+-                && elem == bx.type_i1() =>
++                && elem == bx.simd_cx().type_i1() =>
+         {
+             let int_width = vector_length.next_power_of_two().max(8);
+@@ -1168,9 +1126,9 @@
+         (TypeKind::Integer, TypeKind::Vector)
+             if let Some((elem, vector_length)) = bx.vector_element_type_and_length(dest_ty)
+-                && elem == bx.type_i1() =>
++                && elem == bx.simd_cx().type_i1() =>
+         {
+             let int_width = vector_length.next_power_of_two().max(8);
+
+-            let intermediate_ty = bx.type_vector(bx.type_i1(), int_width);
++            let intermediate_ty = bx.simd_cx().type_vector(bx.simd_cx().type_i1(), int_width);
+             let intermediate = bx.bitcast(val, intermediate_ty);
+
+@@ -1198,5 +1156,5 @@
+
+ fn intrinsic_fn<'ll, 'tcx>(
+-    bx: &Builder<'_, 'll, 'tcx>,
++    bx: &CodegenCx<'ll, 'tcx>,
+     name: &str,
+     rust_return_ty: Type<'ll>,
+@@ -1984,13 +1942,70 @@
+ }
+
+-fn generic_simd_intrinsic<'ll, 'tcx>(
+-    bx: &mut Builder<'_, 'll, 'tcx>,
++pub(crate) fn generic_simd_intrinsic<'a, 'll, 'tcx, B: SimdBuilder<'a, 'll, 'tcx>>(
++    bx: &mut B,
+     name: Symbol,
+     fn_args: GenericArgs<'tcx>,
+-    args: &[OperandRef<'tcx, Value<'ll>>],
+-    ret_ty: Ty<'tcx>,
+-    llret_ty: Type<'ll>,
++    args: &[OperandRef<'tcx, B::Value>],
++    result_layout: TyAndLayout<'tcx>,
+     span: Span,
+-) -> Result<Value<'ll>, ErrorGuaranteed> {
++) -> Result<B::Value, ErrorGuaranteed> {
++    // Unpack non-power-of-2 #[repr(packed, simd)] arguments.
++    // This gives them the expected layout of a regular #[repr(simd)] vector.
++    let mut loaded_args = Vec::new();
++    for arg in args {
++        loaded_args.push(
++            // #[repr(packed, simd)] vectors are passed like arrays (as references,
++            // with reduced alignment and no padding) rather than as immediates.
++            // We can use a vector load to fix the layout and turn the argument
++            // into an immediate.
++            if arg.layout.ty.is_simd()
++                && let OperandValue::Ref(place) = arg.val
++            {
++                let (size, elem_ty) = arg.layout.ty.simd_size_and_type(bx.tcx());
++                let elem_ll_ty = match elem_ty.kind() {
++                    ty::Float(f) => bx.simd_cx().type_float_from_ty(f),
++                    ty::Int(i) => bx.simd_cx().type_int_from_ty(i),
++                    ty::Uint(u) => bx.simd_cx().type_uint_from_ty(u),
++                    ty::RawPtr(_, _) => bx.type_ptr(),
++                    _ => unreachable!(),
++                };
++                let loaded =
++                    bx.load_from_place(bx.simd_cx().type_vector(elem_ll_ty, size), place);
++                OperandRef::from_immediate_or_packed_pair(bx, loaded, arg.layout)
++            } else {
++                *arg
++            },
++        );
++    }
++
++    let llret_ty = if result_layout.ty.is_simd()
++        && let BackendRepr::Memory { .. } = result_layout.backend_repr
++    {
++        let (size, elem_ty) = result_layout.ty.simd_size_and_type(bx.tcx());
++        let elem_ll_ty = match elem_ty.kind() {
++            ty::Float(f) => bx.simd_cx().type_float_from_ty(f),
++            ty::Int(i) => bx.simd_cx().type_int_from_ty(i),
++            ty::Uint(u) => bx.simd_cx().type_uint_from_ty(u),
++            ty::RawPtr(_, _) => bx.type_ptr(),
++            _ => unreachable!(),
++        };
++        bx.simd_cx().type_vector(elem_ll_ty, size)
++    } else if let ty::Array(elem, _) = result_layout.ty.kind()
++        && let ty::Uint(ty::UintTy::U8) = elem.kind()
++    {
++        // Byte arrays are used to represent iN.
++        assert_matches!(
++            result_layout.backend_repr,
++            BackendRepr::Memory { sized: true }
++        );
++        bx.simd_cx().type_ix(result_layout.size.bits())
++    } else if result_layout.is_zst() {
++        bx.simd_cx().type_void()
++    } else {
++        result_layout.llvm_type(bx.simd_cx())
++    };
++
++    let args = loaded_args.as_slice();
++    let ret_ty = result_layout.ty;
+     macro_rules! return_error {
+         ($diag: expr) => {{
+@@ -2062,16 +2077,16 @@
+     /// For aarch64 and other targets there is a benefit because a mask from the sign bit can be more
+     /// efficiently converted to an all ones / all zeroes mask by comparing whether each element is negative.
+-    fn vector_mask_to_bitmask<'a, 'll, 'tcx>(
+-        bx: &mut Builder<'a, 'll, 'tcx>,
+-        i_xn: Value<'ll>,
++    fn vector_mask_to_bitmask<'a, 'll, 'tcx, B: SimdBuilder<'a, 'll, 'tcx>>(
++        bx: &mut B,
++        i_xn: B::Value,
+         in_elem_bitwidth: u64,
+         in_len: u64,
+-    ) -> Value<'ll> {
++    ) -> B::Value {
+         // Shift the MSB to the right by "in_elem_bitwidth - 1" into the first bit position.
+-        let shift_idx = bx.cx.const_int(bx.type_ix(in_elem_bitwidth), (in_elem_bitwidth - 1) as _);
++        let shift_idx = bx.const_int(bx.simd_cx().type_ix(in_elem_bitwidth), (in_elem_bitwidth - 1) as _);
+         let shift_indices = vec![shift_idx; in_len as _];
+         let i_xn_msb = bx.lshr(i_xn, bx.const_vector(shift_indices.as_slice()));
+         // Truncate vector to an <i1 x N>
+-        bx.trunc(i_xn_msb, bx.type_vector(bx.type_i1(), in_len))
++        bx.trunc(i_xn_msb, bx.simd_cx().type_vector(bx.simd_cx().type_i1(), in_len))
+     }
+
+@@ -2098,5 +2113,5 @@
+                 if matches!(elem.kind(), ty::Uint(ty::UintTy::U8))
+                     && len
+-                        .try_to_target_usize(bx.tcx)
++                        .try_to_target_usize(bx.tcx())
+                         .expect("expected monomorphic const in codegen")
+                         == expected_bytes =>
+@@ -2104,5 +2119,5 @@
+                 let place = PlaceRef::alloca(bx, args[0].layout);
+                 args[0].val.store(bx, place);
+-                let int_ty = bx.type_ix(expected_bytes * 8);
++                let int_ty = bx.simd_cx().type_ix(expected_bytes * 8);
+                 bx.load(int_ty, place.val.llval, Align::ONE)
+             }
+@@ -2116,7 +2131,7 @@
+         };
+
+-        let i1 = bx.type_i1();
+-        let im = bx.type_ix(len);
+-        let i1xn = bx.type_vector(i1, len);
++        let i1 = bx.simd_cx().type_i1();
++        let im = bx.simd_cx().type_ix(len);
++        let i1xn = bx.simd_cx().type_vector(i1, len);
+         let m_im = bx.trunc(mask, im);
+         let m_i1s = bx.bitcast(m_im, i1xn);
+@@ -2137,15 +2152,5 @@
+         );
+
+-        // `insertelement <N x elem> poison, elem %x, i32 0`
+-        let poison_vec = bx.const_poison(llret_ty);
+-        let idx0 = bx.const_i32(0);
+-        let v0 = bx.insert_element(poison_vec, args[0].immediate(), idx0);
+-
+-        // `shufflevector <N x elem> v0, <N x elem> poison, <N x i32> zeroinitializer`
+-        // The masks is all zeros, so this splats lane 0 (which has our element in it).
+-        let mask_ty = bx.type_vector(bx.type_i32(), out_len);
+-        let splat = bx.shuffle_vector(v0, poison_vec, bx.const_null(mask_ty));
+-
+-        return Ok(splat);
++        return Ok(bx.vector_splat(out_len, args[0].immediate()));
+     }
+
+@@ -2250,7 +2255,7 @@
+         let idx_ty = args[2].layout.ty;
+         let n: u64 = if idx_ty.is_simd()
+-            && matches!(idx_ty.simd_size_and_type(bx.cx.tcx).1.kind(), ty::Uint(ty::UintTy::U32))
++            && matches!(idx_ty.simd_size_and_type(bx.tcx()).1.kind(), ty::Uint(ty::UintTy::U32))
+         {
+-            idx_ty.simd_size_and_type(bx.cx.tcx).0
++            idx_ty.simd_size_and_type(bx.tcx()).0
+         } else {
+             return_error!(InvalidMonomorphization::SimdShuffle { span, name, ty: idx_ty })
+@@ -2363,6 +2368,6 @@
+                 }),
+             };
+-            let i1 = bx.type_i1();
+-            let i1xn = bx.type_scalable_vector(i1, m_len);
++            let i1 = bx.simd_cx().type_i1();
++            let i1xn = bx.simd_cx().type_scalable_vector(i1, m_len);
+             bx.trunc(args[0].immediate(), i1xn)
+         } else {
+@@ -2397,20 +2402,20 @@
+         let i1xn = vector_mask_to_bitmask(bx, args[0].immediate(), in_elem_bitwidth, in_len);
+         // Bitcast <i1 x N> to iN:
+-        let i_ = bx.bitcast(i1xn, bx.type_ix(in_len));
++        let i_ = bx.bitcast(i1xn, bx.simd_cx().type_ix(in_len));
+
+         match ret_ty.kind() {
+             ty::Uint(i) if i.bit_width() == Some(expected_int_bits) => {
+                 // Zero-extend iN to the bitmask type:
+-                return Ok(bx.zext(i_, bx.type_ix(expected_int_bits)));
++                return Ok(bx.zext(i_, bx.simd_cx().type_ix(expected_int_bits)));
+             }
+             ty::Array(elem, len)
+                 if matches!(elem.kind(), ty::Uint(ty::UintTy::U8))
+                     && len
+-                        .try_to_target_usize(bx.tcx)
++                        .try_to_target_usize(bx.tcx())
+                         .expect("expected monomorphic const in codegen")
+                         == expected_bytes =>
+             {
+                 // Zero-extend iN to the array length:
+-                let ze = bx.zext(i_, bx.type_ix(expected_bytes * 8));
++                let ze = bx.zext(i_, bx.simd_cx().type_ix(expected_bytes * 8));
+                 // `codegen_intrinsic_call` will store the result to the return place for
+                 // `BackendRepr::Memory` types.
+@@ -2427,13 +2432,13 @@
+     }
+
+-    fn simd_simple_float_intrinsic<'ll, 'tcx>(
++    fn simd_simple_float_intrinsic<'a, 'll, 'tcx, B: SimdBuilder<'a, 'll, 'tcx>>(
+         name: Symbol,
+         in_elem: Ty<'_>,
+         in_ty: Ty<'_>,
+         in_len: u64,
+-        bx: &mut Builder<'_, 'll, 'tcx>,
++        bx: &mut B,
+         span: Span,
+-        args: &[OperandRef<'tcx, Value<'ll>>],
+-    ) -> Result<Value<'ll>, ErrorGuaranteed> {
++        args: &[OperandRef<'tcx, B::Value>],
++    ) -> Result<B::Value, ErrorGuaranteed> {
+         macro_rules! return_error {
+             ($diag: expr) => {{
+@@ -2446,7 +2451,7 @@
+             return_error!(InvalidMonomorphization::BasicFloatType { span, name, ty: in_ty });
+         };
+-        let elem_ty = bx.cx.type_float_from_ty(f);
+-
+-        let vec_ty = bx.type_vector(elem_ty, in_len);
++        let elem_ty = bx.simd_cx().type_float_from_ty(f);
++
++        let vec_ty = bx.simd_cx().type_vector(elem_ty, in_len);
+
+         let intr_name = match name {
+@@ -2578,5 +2583,5 @@
+
+         // Alignment of T, must be a constant integer value:
+-        let alignment = bx.align_of(in_elem).bytes();
++        let alignment = bx.simd_cx().align_of(in_elem).bytes();
+
+         // Truncate the mask vector to a vector of i1s:
+@@ -2584,8 +2589,8 @@
+
+         // Type of the vector of pointers:
+-        let llvm_pointer_vec_ty = llvm_vector_ty(bx, element_ty1, in_len);
++        let llvm_pointer_vec_ty = llvm_vector_ty(bx.simd_cx(), element_ty1, in_len);
+
+         // Type of the vector of elements:
+-        let llvm_elem_vec_ty = llvm_vector_ty(bx, element_ty0, in_len);
++        let llvm_elem_vec_ty = llvm_vector_ty(bx.simd_cx(), element_ty0, in_len);
+
+         let call = bx.call_intrinsic(
+@@ -2594,14 +2599,10 @@
+             &[args[1].immediate(), mask, args[0].immediate()],
+         );
+-        crate::attributes::apply_to_callsite(
+-            call,
+-            crate::llvm::AttributePlace::Argument(0),
+-            &[crate::llvm::CreateAlignmentAttr(bx.llcx, alignment)],
+-        );
++        bx.simd_alignment(call, 0, alignment);
+         return Ok(call);
+     }
+
+-    fn llvm_alignment<'ll, 'tcx>(
+-        bx: &mut Builder<'_, 'll, 'tcx>,
++    fn llvm_alignment<'a, 'll, 'tcx, B: SimdBuilder<'a, 'll, 'tcx>>(
++        bx: &mut B,
+         alignment: SimdAlign,
+         vector_ty: Ty<'tcx>,
+@@ -2610,6 +2611,6 @@
+         match alignment {
+             SimdAlign::Unaligned => 1,
+-            SimdAlign::Element => bx.align_of(element_ty).bytes(),
+-            SimdAlign::Vector => bx.align_of(vector_ty).bytes(),
++            SimdAlign::Element => bx.simd_cx().align_of(element_ty).bytes(),
++            SimdAlign::Vector => bx.simd_cx().align_of(vector_ty).bytes(),
+         }
+     }
+@@ -2687,5 +2688,5 @@
+
+         // Type of the vector of elements:
+-        let llvm_elem_vec_ty = llvm_vector_ty(bx, values_elem, values_len);
++        let llvm_elem_vec_ty = llvm_vector_ty(bx.simd_cx(), values_elem, values_len);
+
+         let call = bx.call_intrinsic(
+@@ -2694,9 +2695,5 @@
+             &[args[1].immediate(), mask, args[2].immediate()],
+         );
+-        crate::attributes::apply_to_callsite(
+-            call,
+-            crate::llvm::AttributePlace::Argument(0),
+-            &[crate::llvm::CreateAlignmentAttr(bx.llcx, alignment)],
+-        );
++        bx.simd_alignment(call, 0, alignment);
+         return Ok(call);
+     }
+@@ -2768,5 +2765,5 @@
+
+         // Type of the vector of elements:
+-        let llvm_elem_vec_ty = llvm_vector_ty(bx, values_elem, values_len);
++        let llvm_elem_vec_ty = llvm_vector_ty(bx.simd_cx(), values_elem, values_len);
+
+         let call = bx.call_intrinsic(
+@@ -2775,9 +2772,5 @@
+             &[args[2].immediate(), args[1].immediate(), mask],
+         );
+-        crate::attributes::apply_to_callsite(
+-            call,
+-            crate::llvm::AttributePlace::Argument(1),
+-            &[crate::llvm::CreateAlignmentAttr(bx.llcx, alignment)],
+-        );
++        bx.simd_alignment(call, 1, alignment);
+         return Ok(call);
+     }
+@@ -2845,5 +2838,5 @@
+
+         // Alignment of T, must be a constant integer value:
+-        let alignment = bx.align_of(in_elem).bytes();
++        let alignment = bx.simd_cx().align_of(in_elem).bytes();
+
+         // Truncate the mask vector to a vector of i1s:
+@@ -2851,8 +2844,8 @@
+
+         // Type of the vector of pointers:
+-        let llvm_pointer_vec_ty = llvm_vector_ty(bx, element_ty1, in_len);
++        let llvm_pointer_vec_ty = llvm_vector_ty(bx.simd_cx(), element_ty1, in_len);
+
+         // Type of the vector of elements:
+-        let llvm_elem_vec_ty = llvm_vector_ty(bx, element_ty0, in_len);
++        let llvm_elem_vec_ty = llvm_vector_ty(bx.simd_cx(), element_ty0, in_len);
+
+         let call = bx.call_intrinsic(
+@@ -2861,9 +2854,5 @@
+             &[args[0].immediate(), args[1].immediate(), mask],
+         );
+-        crate::attributes::apply_to_callsite(
+-            call,
+-            crate::llvm::AttributePlace::Argument(1),
+-            &[crate::llvm::CreateAlignmentAttr(bx.llcx, alignment)],
+-        );
++        bx.simd_alignment(call, 1, alignment);
+         return Ok(call);
+     }
+@@ -3039,6 +3028,6 @@
+         match in_elem.kind() {
+             ty::RawPtr(p_ty, _) => {
+-                let metadata = p_ty.ptr_metadata_ty(bx.tcx, |ty| {
+-                    bx.tcx.normalize_erasing_regions(bx.typing_env(), ty)
++                let metadata = p_ty.ptr_metadata_ty(bx.tcx(), |ty| {
++                    bx.tcx().normalize_erasing_regions(bx.typing_env(), ty)
+                 });
+                 require!(
+@@ -3053,6 +3042,6 @@
+         match out_elem.kind() {
+             ty::RawPtr(p_ty, _) => {
+-                let metadata = p_ty.ptr_metadata_ty(bx.tcx, |ty| {
+-                    bx.tcx.normalize_erasing_regions(bx.typing_env(), ty)
++                let metadata = p_ty.ptr_metadata_ty(bx.tcx(), |ty| {
++                    bx.tcx().normalize_erasing_regions(bx.typing_env(), ty)
+                 });
+                 require!(
+@@ -3292,8 +3281,8 @@
+             | sym::simd_funnel_shr
+     ) {
+-        let vec_ty = bx.cx.type_vector(
++        let vec_ty = bx.simd_cx().type_vector(
+             match in_elem.kind() {
+-                ty::Int(i) => bx.cx.type_int_from_ty(i),
+-                ty::Uint(i) => bx.cx.type_uint_from_ty(i),
++                ty::Int(i) => bx.simd_cx().type_int_from_ty(i),
++                ty::Uint(i) => bx.simd_cx().type_uint_from_ty(i),
+                 _ => return_error!(InvalidMonomorphization::UnsupportedOperation {
+                     span,
+@@ -3374,6 +3363,6 @@
+         let is_add = name == sym::simd_saturating_add;
+         let (signed, elem_ty) = match in_elem.kind() {
+-            ty::Int(i) => (true, bx.cx.type_int_from_ty(i)),
+-            ty::Uint(i) => (false, bx.cx.type_uint_from_ty(i)),
++            ty::Int(i) => (true, bx.simd_cx().type_int_from_ty(i)),
++            ty::Uint(i) => (false, bx.simd_cx().type_uint_from_ty(i)),
+             _ => {
+                 return_error!(InvalidMonomorphization::ExpectedVectorElementType {
+@@ -3390,5 +3379,5 @@
+             if is_add { "add" } else { "sub" },
+         );
+-        let vec_ty = bx.cx.type_vector(elem_ty, in_len);
++        let vec_ty = bx.simd_cx().type_vector(elem_ty, in_len);
+
+         return Ok(bx.call_intrinsic(llvm_intrinsic, &[vec_ty], &[lhs, rhs]));
+--- a/llvm/ffi/branded.rs
++++ b/llvm/ffi/branded.rs
+@@ -75,4 +75,10 @@
+ }
+
++impl Type<'_> {
++    pub(crate) fn stogir_raw(self) -> *const std::ffi::c_void {
++        self.llty_raw.as_ptr().cast()
++    }
++}
++
+ unsafe extern "C" {
+     /// Pointee type of the raw pointer wrapped by [`Type`].
+@@ -112,4 +118,10 @@
+ }
+
++impl Value<'_> {
++    pub(crate) fn stogir_raw(self) -> *const std::ffi::c_void {
++        self.llval_raw.as_ptr().cast()
++    }
++}
++
+ unsafe extern "C" {
+     /// Pointee type of the raw pointer wrapped by [`Value`].

@@ -1,0 +1,445 @@
+# The instructions rustc_codegen_ssa gave us. The only LLVM values referenced
+# by a body are module constants, global symbols and formal parameters.
+library
+
+use "native.cir-ops" as cop;
+use "rustc.assembly" as assembly;
+use "rustc.aside" as aside;
+use "rustc.metadata" as md;
+use "rustc.bridge" as to;
+use "rustc.builder-wire" as wire;
+use "rustc.builder-ops" as control;
+use "rustc.calls" as calls;
+use "rustc.debug" as debug;
+use "rustc.held" as held;
+use "rustc.foreign" as foreign;
+use "rustc.llvm" as llvm;
+use "rustc.llvm-ops" as ops;
+use "rustc.memory" as memory;
+use "rustc.walk" as walk;
+
+# A builder can revisit a block before its terminator. Group the operations
+# without copying them, then visit only reachable blocks in reverse postorder.
+const ABSENT = 0 - 1;
+record Block {
+  first: i64 = ABSENT;
+  last: i64 = ABSENT;
+  incoming: i64 = ABSENT;
+  exception: u32 = held::NO-WORD;
+  action: i64;
+  seen: bool;
+  id: u32 = held::NO-WORD;
+}
+construct Block as block();
+record Step { at: i64; next: i64; }
+# Reuse the storage for the largest function so far in this unit.
+record Body {
+  unit: ref[wire::View] = unit;
+  first: i64;
+  blocks: list[Block];
+  next: list[i64];
+  values: list[held::Held];
+  arguments: list[held::Held];
+  order: list[i64];
+  path: list[Step];
+}
+construct Body as body(unit: ref[wire::View]);
+release Body as release!(b);
+
+fn inst(b: ref[Body], i: i64) -> ref[wire::Instruction] = wire::instruction(b.unit, b.first + i);
+fn extra(b: ref[Body], i: i64) -> i64 = as[i64](wire::extra(b.unit, i));
+fn low(x: i64) -> i64 = x & 0xFFFFFFFF;
+fn high(x: i64) -> i64 = low(x >> 32);
+fn target(b: ref[Body], k: i64) -> u32 = b.blocks[k].id;
+fn type-of(s: ref[held::State], i: ref[wire::Instruction]) -> u32 =
+  if(as[u64](i.ty) == typed[u64](0), held::VOID, held::llvm-type(s, i.ty));
+fn outside?(x: u32) -> bool = x >= typed[u32](0x80000000);
+fn value(s: ref[held::State], b: ref[Body], id: u32) -> held::Held { choose {
+  id == held::NO-WORD => held::none();
+  outside?(id) => held::value(s, wire::external(b.unit, id));
+  else => b.values[as[i64](id)];
+}; }
+
+fn group!(s: ref[held::State], b: ref[Body], count: i64, blocks: i64) -> void {
+  for k in range(0, blocks) { push!(borrow(b.blocks), block()); };
+  for k in range(0, count) {
+    push!(borrow(b.next), ABSENT);
+    bind { i = inst(b, k); code = as[i64](i.op); } {
+      # A merge precedes all its incoming records in the stream. Keep
+      # the variables on each edge even after the merge becomes a value.
+      push!(borrow(b.values), choose {
+        code == control::MERGE => variables(s, type-of(s, i));
+        code == control::INCOMING => b.values[i.imm2];
+        else => held::none();
+      });
+      # A MIR local can be allocated by a builder positioned in any
+      # block. Its storage belongs to the whole invocation.
+      if(code == control::SLOT or code == control::RESULT-SLOT, bind { entry = element(address(b, blocks), 0); } {
+        put(borrow(b.next), k, entry.first);
+        set entry.first = k;
+        when(entry.last == ABSENT) { set entry.last = k; };
+      }, if(code == control::INCOMING, do {
+        bind { pred = element(address(b, blocks), i.imm); } {
+          put(borrow(b.next), k, pred.incoming);
+          set pred.incoming = k;
+        };
+      }, do {
+        bind { bb = element(address(b, blocks), as[i64](i.block)); } {
+          if(bb.last == ABSENT, set bb.first = k, put(borrow(b.next), bb.last, k));
+          set bb.last = k;
+          when(code == control::LANDING) {
+            set bb.action = i.imm;
+            set bb.exception = to::variable(s.h, cop::T-I64);
+          };
+        };
+      }));
+    };
+  };
+}
+fn successor(b: ref[Body], i: ref[wire::Instruction], n: i64) -> i64 = let code = as[i64](i.op) in choose {
+  code == control::JUMP and n == 0 => i.imm;
+  code == control::BRANCH and n < 2 => if(n == 0, i.imm, i.imm2);
+  code == control::INVOKE and n < 2 => if(n == 0, low(i.imm2), high(i.imm2));
+  code == control::ASSEMBLY and i.imm2 != ABSENT and n == 0 => i.imm2;
+  code == control::ASSEMBLY and n > 0 and n <= extra(b, i.imm + 2) => extra(b, i.imm + 2 + n);
+  code == control::SWITCH and n == 0 => i.imm2;
+  code == control::SWITCH and n <= high(i.imm) => extra(b, low(i.imm) + 5 * n - 1);
+  else => ABSENT;
+};
+fn reach!(b: ref[Body], k: i64) -> void {
+  bind { bb = element(address(b, blocks), k); } {
+    when(bb.last == ABSENT) { panic("empty reachable block from rustc"); };
+    set bb.seen = true;
+    push!(borrow(b.path), make Step { at = k; next = 0; });
+  };
+}
+fn order!(s: ref[held::State], b: ref[Body]) -> void {
+  reach!(b, 0);
+  while(len(b.path) > 0) {
+    bind { top = element(address(b, path), len(b.path) - 1); at = top.at; next = successor(b, inst(b, b.blocks[at].last), top.next); } {
+      set top.next = top.next + 1;
+      if(next == ABSENT, do { push!(borrow(b.order), at); pop!(borrow(b.path)); },
+         unless(b.blocks[next].seen) { reach!(b, next); });
+    };
+  };
+  for k in range(0, len(b.order)) {
+    bind { bb = element(address(b, blocks), b.order[len(b.order) - k - 1]); } {
+      set bb.id = to::block(s.h);
+    };
+  };
+}
+
+# Each phi is a CIR variable per word. The assignments belong to the
+# predecessor block even when rustc creates the actual phi later.
+fn variables(s: ref[held::State], t: u32) -> held::Held {
+  bind { start = as[u32](len(s.words)); } {
+    for k in range(0, held::words(s, t)) { push!(borrow(s.words), to::variable(s.h, held::word-type(s, t, k))); };
+    make held::Held { type = t; at = start; };
+  };
+}
+fn merge(s: ref[held::State], vars: held::Held) -> held::Held {
+  bind { start = as[u32](len(s.words)); } {
+    for k in range(0, held::words(s, vars.type)) { push!(borrow(s.words), to::varread(s.h, held::word-at(s, vars, k))); };
+    make held::Held { type = vars.type; at = start; };
+  };
+}
+
+fn switched!(s: ref[held::State], b: ref[Body], i: ref[wire::Instruction]) -> void {
+  bind { x = value(s, b, i.a); start = low(i.imm); count = high(i.imm); other = target(b, i.imm2); } {
+    choose {
+      count == 0 => to::branch(s.h, other);
+      held::small(s, x.type) => bind { var keys = list[u64]; var targets = list[u32]; } {
+        for k in range(0, count) {
+          bind { at = start + 5 * k; } {
+            push!(borrow(keys), key(b, at));
+            push!(borrow(targets), target(b, extra(b, at + 4)));
+          };
+        };
+        to::switchbr(s.h, held::word(s, x), other, count, element(borrow(keys), 0), element(borrow(targets), 0));
+        free!(borrow(keys)); free!(borrow(targets));
+      };
+      else => do {
+        for k in range(0, count) {
+          bind { at = start + 5 * k; next = to::block(s.h); } {
+            bind { test = held::one(s, x.type, held::wide-word(s, cop::T-I128, key(b, at), key(b, at + 2)));
+                   same = held::apply2(s, ops::ICMP, held::int(s, 1), x, test, 32); } {
+              to::ifbr(s.h, held::word(s, same), target(b, extra(b, at + 4)), next);
+              to::position(s.h, next);
+            };
+          };
+        };
+        to::branch(s.h, other);
+      };
+    };
+  };
+}
+fn key(b: ref[Body], at: i64) -> u64 = as[u64](extra(b, at)) | (as[u64](extra(b, at + 1)) << typed[u64](32));
+
+fn returned!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], x: held::Held) -> void {
+  if(held::none?(x), to::ret(s.h, held::NO-WORD), bind { var c = calls::new-call(); } {
+    calls::pass!(s, borrow(c), x, walk::attribute?(f, s.numbers.attributes.signext, 0), 0);
+    to::returns(s.h, len(c.args), calls::first-of(borrow(c.args)));
+    calls::release!(borrow(c));
+  });
+}
+fn resumed!(s: ref[held::State], x: held::Held) -> void {
+  bind { var c = calls::new-call(); } {
+    calls::plainly!(borrow(c), held::word(s, x));
+    calls::made!(s, borrow(c), calls::routine(s, "_Unwind_Resume"), held::NO-WORD, if(s.level >= 2, calls::RESUMES, 0));
+    calls::release!(borrow(c));
+    to::never(s.h);
+  };
+}
+
+# Call operands carry the ABI chosen by rustc. Their extra words are
+# [value, flags, by-value byte count, alignment] for each machine argument.
+fn arguments!(s: ref[held::State], b: ref[Body], c: mut[calls::Call], start: i64, ends: bool, bridged: bool) -> void {
+  for k in range(0, extra(b, start)) {
+    bind { at = start + 3 + 4 * k; x = value(s, b, wire::extra(b.unit, at));
+           flags = extra(b, at + 1); bytes = extra(b, at + 2); align = extra(b, at + 3); } {
+      choose {
+        bridged => calls::pass!(s, borrow(c), x, false, 0);
+        bytes == 0 => calls::pass!(s, borrow(c), x, (flags & 1) != 0, flags & 0x300);
+        bytes > calls::MOST-COPIED or align > calls::MOST-ALIGNED =>
+          held::fault!(s, "size of an argument passed as a copy", llvm::nothing());
+        ends => calls::spread!(s, borrow(c), held::word(s, x), bytes, align);
+        else => calls::copied!(borrow(c), held::word(s, x), to::copied-flags(bytes, align));
+      };
+    };
+  };
+}
+# Only an ABI that differs from Stogir's needs the companion module.
+# The first parameter is where to write the result. An indirect call
+# gives the address of its target as the next parameter.
+fn bridge!(s: ref[held::State], b: ref[Body], f: ref[llvm::LLVMOpaqueValue], i: ref[wire::Instruction], named: bool) -> ref[llvm::LLVMOpaqueValue] {
+  bind { callee = if(named, wire::external(b.unit, i.a), llvm::nothing());
+         attrs = wire::external(b.unit, i.b); var inputs = list[ref[llvm::LLVMOpaqueType]]; } {
+    for k in range(0, extra(b, i.imm)) {
+      bind { arg = wire::extra(b.unit, i.imm + 3 + 4 * k); } {
+        push!(borrow(inputs), choose {
+          k < as[i64](llvm::LLVMCountParams(attrs)) => llvm::LLVMTypeOf(llvm::LLVMGetParam(attrs, as[u32](k)));
+          outside?(arg) => llvm::LLVMTypeOf(wire::external(b.unit, arg));
+          else => inst(b, as[i64](arg)).ty;
+        });
+      };
+    };
+    bind { bridge = foreign::bridge!(s, f, callee, llvm::LLVMGlobalGetValueType(attrs), llvm::LLVMGetFunctionCallConv(attrs), attrs, true, borrow(inputs)); } {
+      free!(borrow(inputs));
+      bridge;
+    };
+  };
+}
+fn called(s: ref[held::State], b: ref[Body], f: ref[llvm::LLVMOpaqueValue], i: ref[wire::Instruction], t: u32) -> held::Held {
+  bind { var c = calls::new-call(); var at = list[i64]; pads = as[i64](i.op) == control::INVOKE;
+         dest = high(i.imm2); moves = (extra(b, i.imm + 2) & 1) != 0; flags = extra(b, i.imm + 1);
+         ends = (flags & calls::LAST) != 0;
+         direct = outside?(i.a) and walk::function?(wire::external(b.unit, i.a));
+         bridged = i.b != held::NO-WORD;
+         room = if(bridged and t != held::VOID, memory::slot(s, max(1, held::type-of-number(s, t).bytes), max(1, held::type-of-number(s, t).align)), held::NO-WORD); } {
+    # The second bit in the convention flags marks a cold call site.
+    when(s.level >= 2 and i.block != typed[u32](0) and (extra(b, i.imm + 2) & 2) != 0) { to::seldom(s.h, s.block); };
+    when(bridged) {
+      calls::plainly!(borrow(c), if(t == held::VOID, held::number-word(s, 0), room));
+      unless(direct) { calls::plainly!(borrow(c), held::word(s, value(s, b, i.a))); };
+    };
+    arguments!(s, b, borrow(c), i.imm, ends, bridged);
+    bind { how = choose {
+             pads => b.blocks[dest].action;
+             ends and moves => calls::LAST | calls::MOVES;
+             else => flags;
+           };
+           action = walk::expect-results!(s, if(bridged, held::VOID, t), borrow(c), borrow(at), pads, how);
+           symbol = choose {
+             bridged => held::symbols-get(s, llvm::address-of(bridge!(s, b, f, i, direct)));
+             direct => held::symbols-get(s, llvm::address-of(wire::external(b.unit, i.a)));
+             else => held::NO-WORD;
+           };
+           indirect = if(bridged or direct, held::NO-WORD, held::word(s, value(s, b, i.a)));
+           stack = if(moves and not(ends), held::emit(s, cop::OP-STACKSAVE, cop::T-I64, held::NO-WORD, held::NO-WORD, held::NO-WORD, 0, 0), held::NO-WORD);
+           made = calls::made!(s, borrow(c), symbol, indirect, action); } {
+      when(stack != held::NO-WORD) { held::emit(s, cop::OP-STACKRESTORE, cop::T-VOID, stack, held::NO-WORD, held::NO-WORD, 0, 0); };
+      bind { x = choose {
+               ends or t == held::VOID => held::none();
+               bridged => memory::loaded(s, t, room, 0);
+               else => walk::results(s, t, made, borrow(at), pads);
+             }; } {
+        when(pads) {
+          bind { caught = if(s.level >= 2, held::emit(s, cop::OP-CAUGHT, cop::T-I64, made, held::NO-WORD, held::NO-WORD, 0, 0), made); } {
+            when(b.blocks[dest].exception == held::NO-WORD) { panic("unwind edge has no landing pad"); };
+            to::varwrite(s.h, b.blocks[dest].exception, s.block, caught);
+            to::ifbr(s.h, to::result(s.h, made, 1), target(b, low(i.imm2)), target(b, dest));
+          };
+        };
+        free!(borrow(at)); calls::release!(borrow(c));
+        x;
+      };
+    };
+  };
+}
+
+# The operands following the three counts are labels, inputs, and flags
+# telling which outputs are read. A branch goes to label n for way n+1.
+fn assembled(s: ref[held::State], b: ref[Body], f: ref[llvm::LLVMOpaqueValue], i: ref[wire::Instruction], t: u32) -> held::Held {
+  bind { given = extra(b, i.imm); made = extra(b, i.imm + 1); labels = extra(b, i.imm + 2); start = i.imm + 3 + labels;
+         var input = assembly::site(f, wire::external(b.unit, i.b), wire::external(b.unit, i.a), t, b.unit, extra(b, start + given + made));
+         var way = held::NO-WORD; } {
+    for k in range(0, given) {
+      bind { id = wire::extra(b.unit, start + k); } {
+        push!(borrow(input.arguments), value(s, b, id));
+        push!(borrow(input.symbols), if(outside?(id), wire::external(b.unit, id), llvm::nothing()));
+      };
+    };
+    for k in range(0, made) { push!(borrow(input.used), extra(b, start + given + k) != 0); };
+    bind { x = assembly::execute!(s, borrow(input), borrow(way)); } {
+      assembly::release!(borrow(input));
+      when(labels > 0) {
+        bind { var keys = list[u64]; var targets = list[u32]; } {
+          for k in range(0, labels) {
+            push!(borrow(keys), as[u64](k + 1));
+            push!(borrow(targets), target(b, extra(b, i.imm + 3 + k)));
+          };
+          if(way == held::NO-WORD, to::trap(s.h),
+             to::switchbr(s.h, way, target(b, i.imm2), labels, element(borrow(keys), 0), element(borrow(targets), 0)));
+          free!(borrow(keys)); free!(borrow(targets));
+        };
+      };
+      x;
+    };
+  };
+}
+
+# Architecture intrinsics without a rule use the same out-of-line target
+# helper as the IR importer. No LLVM call instruction is needed for the site.
+fn target-helper(s: ref[held::State], b: ref[Body], f: ref[llvm::LLVMOpaqueValue], i: ref[wire::Instruction], callee: ref[llvm::LLVMOpaqueValue], n: ref[held::Node]) -> held::Held {
+  if(not(aside::supported?(s, callee, n.count)), do { held::fault!(s, "target intrinsic", callee); held::none(); }, bind { var input = aside::site(f, callee); } {
+    for k in range(0, n.count) {
+      bind { id = choose { k == 0 => i.a; k == 1 => i.b; k == 2 => i.c; k == 3 => i.d; else => wire::extra(b.unit, low(i.imm2) + k - 4); }; } {
+        # An int cast can produce an immediate in CIR. Preserve it in the
+        # helper, where some operands must be assembler immediates.
+        bind { x = held::operand(s, n, k); param = llvm::LLVMTypeOf(llvm::LLVMGetParam(callee, as[u32](k)));
+               literal = choose {
+                 outside?(id) => wire::external(b.unit, id);
+                 llvm::LLVMGetTypeKind(param) == llvm::LLVMIntegerTypeKind and held::known?(s, x) =>
+                   llvm::LLVMConstInt(param, as[u64](held::known(s, x)), typed[i32](0));
+                 else => llvm::nothing();
+               }; } {
+          aside::argument!(borrow(input), literal, x);
+        };
+      };
+    };
+    bind { x = aside::call-site(s, borrow(input)); } { aside::release!(borrow(input)); x; };
+  });
+}
+
+fn operation(s: ref[held::State], b: ref[Body], f: ref[llvm::LLVMOpaqueValue], k: i64) -> held::Held {
+  bind { i = inst(b, k); code = as[i64](i.op); t = type-of(s, i); } {
+    choose {
+      code == control::JUMP => do { to::branch(s.h, target(b, i.imm)); held::none(); };
+      code == control::BRANCH => do { to::ifbr(s.h, held::word(s, value(s, b, i.a)), target(b, i.imm), target(b, i.imm2)); held::none(); };
+      code == control::SWITCH => do { switched!(s, b, i); held::none(); };
+      code == control::RET => do { returned!(s, f, value(s, b, i.a)); held::none(); };
+      code == control::UNREACHABLE => do { to::never(s.h); held::none(); };
+      code == control::SLOT => held::one(s, t, memory::slot(s, i.imm, i.imm2));
+      code == control::ASSEMBLY => assembled(s, b, f, i, t);
+      code == control::RESULT-SLOT => bind { row = held::type-of-number(s, t); } {
+        held::one(s, held::int(s, 64), memory::slot(s, row.bytes, row.align));
+      };
+      code == control::CALL or code == control::INVOKE => called(s, b, f, i, t);
+      code == control::RESUME => do { resumed!(s, value(s, b, i.a)); held::none(); };
+      code == control::LANDING => if(t == held::VOID, held::none(), held::one(s, t, to::varread(s.h, b.blocks[as[i64](i.block)].exception)));
+      code == control::MERGE => merge(s, b.values[k]);
+      code == control::BLACK-BOX => do {
+        when(i.a != held::NO-WORD) { assembly::observed(s, value(s, b, i.a)); };
+        held::emit(s, cop::OP-ORDER, cop::T-VOID, held::NO-WORD, held::NO-WORD, held::NO-WORD, 0, 0);
+        held::none();
+      };
+      code == ops::THREADLOCAL and to::elf?(s.h) => held::one(s, t, memory::elf-thread-address(s, wire::external(b.unit, i.a)));
+      code == ops::TRAP => do { to::trap(s.h); held::none(); };
+      else => bind {
+        count = choose { i.a == held::NO-WORD => 0; i.b == held::NO-WORD => 1; i.c == held::NO-WORD => 2; i.d == held::NO-WORD => 3; else => 4; };
+        intrinsic = code == control::INTRINSIC;
+        callee = if(intrinsic, wire::external(b.unit, as[u32](i.imm)), llvm::nothing());
+        translated = if(intrinsic, walk::intrinsic-code(s, callee), code);
+        imm = choose {
+          intrinsic => 0;
+          code == ops::SHUFFLEVECTOR => wire::mask(b.unit, i.imm, held::lanes(s, t));
+          else => i.imm;
+        };
+        more = if(intrinsic, high(i.imm2), 0);
+        var n = held::make-node(s, translated, t, count + more, value(s, b, i.a), value(s, b, i.b), value(s, b, i.c), value(s, b, i.d), imm, if(intrinsic, 0, i.imm2));
+      } {
+        when(more > 0) {
+          clear!(borrow(b.arguments));
+          for j in range(0, more) { push!(borrow(b.arguments), value(s, b, wire::extra(b.unit, low(i.imm2) + j))); };
+          set n.more = element(borrow(b.arguments), 0);
+        };
+        if(translated < 0, target-helper(s, b, f, i, callee, borrow(n)), held::translated(s, borrow(n)));
+      };
+    };
+  };
+}
+
+fn fill-block!(s: ref[held::State], d: ref[debug::Debug], b: ref[Body], f: ref[llvm::LLVMOpaqueValue], at: i64, faults: i64) -> void {
+  bind { bb = element(address(b, blocks), at); var k = bb.first; } {
+    set s.block = bb.id;
+    to::position(s.h, s.block);
+    when(at == 0) { walk::received!(s, f); };
+    when(bb.action != 0 and s.level >= 2) { to::seldom(s.h, s.block); };
+    while(k != ABSENT and len(s.faults) == faults) {
+      when(k == bb.last) {
+        bind { var link = bb.incoming; } {
+          while(link != ABSENT) {
+            bind { i = inst(b, link); } {
+              walk::assign!(s, b.values[link], value(s, b, i.a), s.block);
+              set link = b.next[link];
+            };
+          };
+        };
+      };
+      bind { item = inst(b, k); } {
+        if(as[i64](item.op) == control::VARIABLE, do {
+          when(s.variables) {
+            # A description must never cause a new executable instruction.
+            bind { ext = outside?(item.a); v = if(ext, wire::external(b.unit, item.a), llvm::nothing()); } {
+              debug::direct!(d, s, f, b.unit, item, v, if(ext, held::values-get(s, llvm::address-of(v)), b.values[as[i64](item.a)]));
+            };
+          };
+        }, do {
+          when(s.described) { to::set-location(s.h, md::address-of(item.location)); };
+          put(borrow(b.values), k, operation(s, b, f, k));
+        });
+      };
+      set k = if(as[i64](inst(b, k).op) == ops::TRAP, ABSENT, b.next[k]);
+    };
+  };
+}
+fn function!(s: ref[held::State], d: ref[debug::Debug], b: ref[Body], def: ref[wire::Function], end: i64, text: i64, kept: bool) -> void {
+  bind { f = def.symbol; start = as[i64](def.first);
+         outer = held::symbols-get(s, llvm::address-of(f)); symbol = foreign::body!(s, f, outer);
+         handler = if(llvm::nothing?(def.personality), held::NO-WORD, held::symbols-get(s, llvm::address-of(def.personality))); } {
+    set b.first = start;
+    clear!(borrow(b.blocks)); clear!(borrow(b.next)); clear!(borrow(b.values)); clear!(borrow(b.order));
+    walk::begin-function!(s, f, symbol);
+    when(s.variables) {
+      if(s.level >= 2, debug::reads!(d, f), do { debug::forget-function!(d); clear!(borrow(d.told)); });
+    };
+    group!(s, b, end - start, as[i64](def.blocks));
+    order!(s, b);
+    # Further functions may have independent assembly diagnostics. Abandon
+    # an invalid function immediately, without manufacturing any results.
+    bind { faults = len(s.faults); } {
+      when(faults == 0 or wire::diagnosed?(b.unit)) {
+        for k in range(0, len(b.order)) {
+          when(len(s.faults) == faults) { fill-block!(s, d, b, f, b.order[len(b.order) - 1 - k], faults); };
+        };
+      };
+    };
+    when(len(s.faults) == 0) {
+      to::show(s.h);
+      # The inliner follows direct calls and address uses in CIR. LLVM's
+      # remaining uses (initializers, aliases) still need the symbol.
+      walk::finish!(s, f, symbol, handler, text, kept or symbol != outer);
+      when(not(md::none?(d.unit)) and s.level < 2) { debug::function!(d, f, symbol, s.variables, false); };
+    };
+  };
+}

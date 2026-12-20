@@ -32,6 +32,17 @@ form least(w)                                          => top-bit(w)
 form greatest(w: number) when w > 64                   => PAIR(-1, top-bit(w - 64) - 1)
 form greatest(w)                                       => top-bit(w) - 1
 
+# The direct builder receives constant expressions before any IR folding.
+# Keep bit fields assembled from const generics as immediates, including
+# the control bytes that machine intrinsics require even at level zero.
+rule and(const a, const b) when small                           => a & b
+rule or(const a, const b) when small                            => a | b
+rule xor(const a, const b) when small                           => a ^ b
+rule shl(const a, const b) when small and b >= 0 and b < width  => (a << b) & ones(width)
+rule lshr(const a, const b) when small and b >= 0 and b < width => (a >> b) & ones(width - b)
+rule ashr(const a, const b) when small and b >= 0 and b < width => (sign-extended(a, width) >> b) & ones(width)
+rule trunc(const a) when small                                  => a & ones(width)
+
 # The low bits of a sum do not depend on the high ones of what is added, so a
 # negative constant is left as it is, which an instruction can hold.
 rule [o O in add ADD, sub SUB] : o(x, const k) when small and width < 64 => trim(O(x, sign-extended(k, width)), width)

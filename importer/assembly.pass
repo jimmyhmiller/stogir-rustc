@@ -14,6 +14,7 @@ use "native.cir-ops" as cop;
 use "rustc.assembler" as text;
 use "rustc.beside" as beside;
 use "rustc.bridge" as to;
+use "rustc.builder-wire" as wire;
 use "rustc.calls" as calls;
 use "rustc.embedded" as embedded;
 use "rustc.held" as held;
@@ -108,24 +109,44 @@ fn read?(i: ref[llvm::LLVMOpaqueValue], k: i64, one-of-many: bool) -> bool {
   };
 }
 
-fn parse!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], callee: ref[llvm::LLVMOpaqueValue], out: mut[list[Operand]]) -> void {
-  bind { line = text::constraints(callee); result = held::llvm-type(s, llvm::LLVMTypeOf(i)); var from = 0; var k = 0; var made = 0; var given = 0; } {
+# A site can be a call instruction or a template and native SSA inputs.
+# In the latter case rustc already knows which outputs have a destination.
+record Site {
+  at: ref[llvm::LLVMOpaqueValue] = at;
+  function: ref[llvm::LLVMOpaqueValue] = f;
+  callee: ref[llvm::LLVMOpaqueValue] = callee;
+  result: u32 = result;
+  unit: ref[wire::View] = unit;
+  lines: i64 = lines;
+  start: i64;
+  end: i64;
+  arguments: list[held::Held];
+  symbols: list[ref[llvm::LLVMOpaqueValue]];
+  used: list[bool];
+}
+construct Site as site(at: ref[llvm::LLVMOpaqueValue], f: ref[llvm::LLVMOpaqueValue], callee: ref[llvm::LLVMOpaqueValue], result: u32, unit: ref[wire::View], lines: i64);
+release Site as release!(input);
+fn symbol-operand(input: ref[Site], k: i64) -> ref[llvm::LLVMOpaqueValue] =
+  if(wire::present?(input.unit), input.symbols[k], llvm::LLVMGetOperand(input.at, as[u32](k)));
+
+fn parse!(s: ref[held::State], input: ref[Site], out: mut[list[Operand]]) -> void {
+  bind { line = text::constraints(input.callee); result = input.result; var from = 0; var k = 0; var made = 0; var given = 0; } {
     while(k <= len(line) and len(line) > 0) {
       when(k == len(line) or text::at(line, k) == 44) {
-        bind { var o = operand-said(s, i, text::piece(line, from, k)); } {
+        bind { var o = operand-said(s, input.at, text::piece(line, from, k)); } {
           when(o.role == OUTPUT) {
             set o.type = if(held::kind(s, result) == held::K-RECORD, held::field-of(s, result, made).type, result);
-            set o.used = read?(i, made, held::kind(s, result) == held::K-RECORD);
+            set o.used = if(wire::present?(input.unit), input.used[made], read?(input.at, made, held::kind(s, result) == held::K-RECORD));
             set made = made + 1;
           };
           when(o.role == INPUT and not(o.way)) {
-            bind { v = llvm::LLVMGetOperand(i, as[u32](given)); } {
-              set o.type = held::llvm-type(s, llvm::LLVMTypeOf(v));
+            bind { v = if(wire::present?(input.unit), input.arguments[given], held::value(s, llvm::LLVMGetOperand(input.at, as[u32](given)))); } {
+              set o.type = v.type;
               when(o.tied >= 0) {
                 set o.kind = out[o.tied].kind;
                 bind { mate = element(borrow(out), o.tied); } { set mate.tied = len(out); };
               };
-              set o.value = held::value(s, v);
+              set o.value = v;
             };
             set given = given + 1;
           };
@@ -199,7 +220,7 @@ fn step-of(o: ref[Operand]) -> i64 = choose { o.role == INPUT => 1; o.early or o
 
 # `$2`, `${2:w}` and `$$`; `$(a$|b$)` is a choice between ways of writing, of which
 # this machine has the first.
-fn written!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], template: String, all: mut[list[Operand]], out: mut[list[u8]]) -> void {
+fn written!(s: ref[held::State], input: ref[Site], template: String, all: mut[list[Operand]], out: mut[list[u8]]) -> void {
   bind { var k = 0; var shown = true; } {
     while(k < len(template)) {
       bind { c = text::at(template, k); next = text::at(template, k + 1); } { choose {
@@ -210,25 +231,25 @@ fn written!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], template: String
         next == 41 => do { set shown = true; set k = k + 2; };
         next == 123 => bind { stop = text::past(template, k + 2, 125); } {
           bind { colon = min(stop, text::past(template, k + 2, 58)); } {
-            operand-written!(s, i, borrow(all), text::number-in(text::piece(template, k + 2, colon)), if(colon < stop, text::at(template, colon + 1), 0), borrow(out));
+            operand-written!(s, input, borrow(all), text::number-in(text::piece(template, k + 2, colon)), if(colon < stop, text::at(template, colon + 1), 0), borrow(out));
           };
           set k = stop + 1;
         };
         else => bind { var stop = k + 1; } {
           while(text::at(template, stop) >= 48 and text::at(template, stop) <= 57) { set stop = stop + 1; };
-          if(stop == k + 1, held::fault!(s, "text of assembly", i), operand-written!(s, i, borrow(all), text::number-in(text::piece(template, k + 1, stop)), 0, borrow(out)));
+          if(stop == k + 1, held::fault!(s, "text of assembly", input.at), operand-written!(s, input, borrow(all), text::number-in(text::piece(template, k + 1, stop)), 0, borrow(out)));
           set k = max(stop, k + 1);
         };
       }; };
     };
   };
 }
-fn operand-written!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], all: mut[list[Operand]], k: i64, how: i64, out: mut[list[u8]]) -> void {
-  if(k >= len(all) or all[k].role == WRITTEN, held::fault!(s, "text of assembly", i), bind { o = element(borrow(all), k); } { choose {
+fn operand-written!(s: ref[held::State], input: ref[Site], all: mut[list[Operand]], k: i64, how: i64, out: mut[list[u8]]) -> void {
+  if(k >= len(all) or all[k].role == WRITTEN, held::fault!(s, "text of assembly", input.at), bind { o = element(borrow(all), k); } { choose {
     o.way => do { label!(s, "sg_way_", borrow(out)); text::add-number!(borrow(out), k); };
     o.kind == registers::NO-REGISTER and held::known?(s, o.value) => text::add-number!(borrow(out), held::known(s, o.value));
     o.kind == registers::NO-REGISTER => do { unless(to::elf?(s.h)) { text::add!(borrow(out), "_"); }; text::add!(borrow(out), SYMBOL-NAME); text::add-number!(borrow(out), k); };
-    else => registers::written!(o.register, how, held::lanes-wide(s, o.type), text::signed?(llvm::LLVMGetCalledValue(i)) and target::x64?(), borrow(out));
+    else => registers::written!(o.register, how, held::lanes-wide(s, o.type), text::signed?(input.callee) and target::x64?(), borrow(out));
   }; });
 }
 const SYMBOL-NAME = "sg_operand_";
@@ -298,17 +319,17 @@ fn part-moved(vector: bool, bits: i64) -> i64 = choose {
 
 fn no-code?(s: ref[held::State], k: i64) -> bool = let c = element(address(s, codes), k) in len(c.bytes) == 0;
 # The same text is assembled once.
-fn code-of(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], source: String) -> i64 {
-  bind { var found = 0 - 1; f = llvm::LLVMGetBasicBlockParent(llvm::LLVMGetInstructionParent(i)); } {
+fn code-of(s: ref[held::State], input: ref[Site], source: String) -> i64 {
+  bind { var found = 0 - 1; f = input.function; } {
     bind { cpu = llvm::text-of(f, "target-cpu"); features = llvm::text-of(f, "target-features"); } {
       for k in range(0, len(s.codes)) { bind { c = element(address(s, codes), k); } { when(c.source == source and c.features == features) { set found = k; }; }; };
-      if(found >= 0, do { text::forget(source); found; }, assembled!(s, i, source, cpu, features));
+      if(found >= 0 and not(wire::diagnosed?(input.unit)), do { text::forget(source); found; }, assembled!(s, input, source, cpu, features));
     };
   };
 }
-fn assembled!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], source: String, cpu: String, features: String) -> i64 {
-  bind { var o = object::object(); var code = held::assembled(source, features); } {
-    bind { wrong = text::assemble(source, text::triple(s.module), cpu, features, borrow(o.file)); } {
+fn assembled!(s: ref[held::State], input: ref[Site], source: String, cpu: String, features: String) -> i64 {
+  bind { i = input.at; var o = object::object(); var code = held::assembled(source, features); } {
+    bind { wrong = text::assemble(text::origin(input.unit, input.lines, input.start, input.end), source, text::triple(s.module), cpu, features, borrow(o.file)); } {
       if(len(wrong) > 0, held::fault!(s, wrong, i), do {
         object::read!(borrow(o));
         bind { more = (any p in range(1, len(o.parts)) : o.parts[p].size > 0); } {
@@ -368,14 +389,14 @@ fn copy-code!(o: ref[object::Object], out: mut[list[u8]]) -> void {
   };
 }
 # The symbol an assembler's name is of: an operand's, or by the name C would have.
-fn symbol-of(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], all: mut[list[Operand]], said: String) -> u32 { choose {
-  not(to::elf?(s.h)) and not(llvm::starts?(said, "_")) => do { held::fault!(s, "name in assembly", i); typed[u32](0); };
-  else => symbol-named(s, i, borrow(all), if(to::elf?(s.h), said, text::piece(said, 1, len(said))));
+fn symbol-of(s: ref[held::State], input: ref[Site], all: mut[list[Operand]], said: String) -> u32 { choose {
+  not(to::elf?(s.h)) and not(llvm::starts?(said, "_")) => do { held::fault!(s, "name in assembly", input.at); typed[u32](0); };
+  else => symbol-named(s, input, borrow(all), if(to::elf?(s.h), said, text::piece(said, 1, len(said))));
 }; }
-fn symbol-named(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], all: mut[list[Operand]], name: String) -> u32 { choose {
-  llvm::starts?(name, SYMBOL-NAME) => bind { v = llvm::LLVMGetOperand(i, as[u32](given-before(borrow(all), text::number-in(text::piece(name, len(SYMBOL-NAME), len(name)))))); } {
+fn symbol-named(s: ref[held::State], input: ref[Site], all: mut[list[Operand]], name: String) -> u32 { choose {
+  llvm::starts?(name, SYMBOL-NAME) => bind { v = symbol-operand(input, given-before(borrow(all), text::number-in(text::piece(name, len(SYMBOL-NAME), len(name))))); } {
     bind { found = held::symbols-get(s, llvm::address-of(v)); } {
-      when(found == held::NO-WORD) { held::fault!(s, "symbol in assembly", i); };
+      when(found == held::NO-WORD) { held::fault!(s, "symbol in assembly", input.at); };
       found;
     };
   };
@@ -448,27 +469,36 @@ fn alone?(i: ref[llvm::LLVMOpaqueValue]) -> bool = llvm::starts?(llvm::name-text
 # What it gives, a value, is made of its outputs. `ways`, if it may go elsewhere,
 # is given the word that says which.
 fn inline!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], callee: ref[llvm::LLVMOpaqueValue], way: mut[u32]) -> held::Held {
-  bind { var all = list[Operand]; var out = list[u8]; template = text::asm-text(callee); faults = len(s.faults); } {
-    parse!(s, i, callee, borrow(all));
-    for o in all {
-      when(o.role != WRITTEN and o.kind != registers::NO-REGISTER and not(o.carried) and not(o.register == registers::UNUSED and o.role == OUTPUT and not(o.used)) and not(fits?(s, type-in-register(s, o.type, o.kind), o.kind))) { held::fault!(s, "type of an operand of assembly", i); };
+  bind { f = llvm::LLVMGetBasicBlockParent(llvm::LLVMGetInstructionParent(i)); } {
+    bind { var input = site(i, f, callee, held::llvm-type(s, llvm::LLVMTypeOf(i)), wire::absent(), 0 - 1); } {
+      bind { x = execute!(s, borrow(input), borrow(way)); } { release!(borrow(input)); x; };
     };
-    bind { x = if(len(s.faults) > faults, held::none(), if(text::blank?(template) and not(goes?(borrow(all))), nothing-run!(s, i, borrow(all)), do {
-      bind { lost = assign-registers!(s, i, borrow(all)); } {
+  };
+}
+fn execute!(s: ref[held::State], input: ref[Site], way: mut[u32]) -> held::Held {
+  bind { var all = list[Operand]; var out = list[u8]; template = text::asm-text(input.callee); faults = len(s.faults); } {
+    parse!(s, input, borrow(all));
+    for o in all {
+      when(o.role != WRITTEN and o.kind != registers::NO-REGISTER and not(o.carried) and not(o.register == registers::UNUSED and o.role == OUTPUT and not(o.used)) and not(fits?(s, type-in-register(s, o.type, o.kind), o.kind))) { held::fault!(s, "type of an operand of assembly", input.at); };
+    };
+    bind { x = if(len(s.faults) > faults, held::none(), if(text::blank?(template) and not(goes?(borrow(all))), nothing-run!(s, input, borrow(all)), do {
+      bind { lost = assign-registers!(s, input.at, borrow(all)); } {
         bind { chooser = if(goes?(borrow(all)), free-register(registers::GENERAL, typed[u64](0), lost | taken(borrow(all))), 0 - 1); intel = target::x64?(); } {
           when(intel) { text::add!(borrow(out), INTEL); };
           loads-written!(s, borrow(all), borrow(out));
-          when(intel and text::signed?(callee)) { text::add!(borrow(out), "\n.att_syntax prefix"); };
+          when(intel and text::signed?(input.callee)) { text::add!(borrow(out), "\n.att_syntax prefix"); };
           text::add!(borrow(out), "\n");
-          written!(s, i, template, borrow(all), borrow(out));
-          when(intel and text::signed?(callee)) { text::add!(borrow(out), "\n"); text::add!(borrow(out), INTEL); };
+          set input.start = len(out);
+          written!(s, input, template, borrow(all), borrow(out));
+          set input.end = len(out);
+          when(intel and text::signed?(input.callee)) { text::add!(borrow(out), "\n"); text::add!(borrow(out), INTEL); };
           when(chooser >= 0) { ways-written!(s, borrow(all), chooser, borrow(out)); };
           when(room?(borrow(all))) { stores-written!(s, borrow(all), borrow(out)); };
-          if(len(s.faults) > faults, held::none(), bind { code = code-of(s, i, text::made(borrow(out))); } {
+          if(len(s.faults) > faults, held::none(), bind { code = code-of(s, input, text::made(borrow(out))); } {
             choose {
               len(s.faults) > faults => held::none();
-              no-code?(s, code) => nothing-run!(s, i, borrow(all));
-              else => run!(s, i, borrow(all), lost, code, chooser, borrow(way));
+              no-code?(s, code) => nothing-run!(s, input, borrow(all));
+              else => run!(s, input, borrow(all), lost, code, chooser, borrow(way));
             };
           });
         };
@@ -487,7 +517,7 @@ fn taken(all: mut[list[Operand]]) -> u64 { bind { var r = typed[u64](0); } { for
 
 # With no code in it, it is still all that the program says it may be: it reads its
 # inputs, and what comes out in their registers is not known to be what went in.
-fn nothing-run!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], all: mut[list[Operand]]) -> held::Held {
+fn nothing-run!(s: ref[held::State], input: ref[Site], all: mut[list[Operand]]) -> held::Held {
   bind { var made = list[u32]; var seen = list[held::Held]; } {
     for o in all { push!(borrow(seen), if(o.role == INPUT and o.kind != registers::NO-REGISTER, observed(s, o.value), held::none())); };
     for o in all { when(o.role == WRITTEN and o.memory) { held::emit(s, cop::OP-ORDER, cop::T-VOID, held::NO-WORD, held::NO-WORD, held::NO-WORD, 0, 0); }; };
@@ -500,7 +530,7 @@ fn nothing-run!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], all: mut[lis
         };
       };
     };
-    bind { x = if(len(made) == 0, held::none(), held::gather(s, held::llvm-type(s, llvm::LLVMTypeOf(i)), span-of(made))); } { free!(borrow(made)); free!(borrow(seen)); x; };
+    bind { x = if(len(made) == 0, held::none(), held::gather(s, input.result, span-of(made))); } { free!(borrow(made)); free!(borrow(seen)); x; };
   };
 }
 fn given-in(all: mut[list[Operand]], register: i64) -> i64 {
@@ -516,10 +546,10 @@ fn observed(s: ref[held::State], x: held::Held) -> held::Held {
 }
 
 record Result { operand: i64; register: i64; type: i64; }
-fn run!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], all: mut[list[Operand]], lost: u64, code: i64, chooser: i64, way: mut[u32]) -> held::Held {
-  bind { many = many?(borrow(all)); some = room?(borrow(all)); } { bind { room = if(some, to::slot(s.h, len(all) * WIDE, 16), held::NO-WORD); } { run-with!(s, i, borrow(all), if(many, lost | taken(borrow(all)), lost) | if(some, bit(registers::keeper()), typed[u64](0)), code, chooser, borrow(way), many, room); }; };
+fn run!(s: ref[held::State], input: ref[Site], all: mut[list[Operand]], lost: u64, code: i64, chooser: i64, way: mut[u32]) -> held::Held {
+  bind { many = many?(borrow(all)); some = room?(borrow(all)); } { bind { room = if(some, to::slot(s.h, len(all) * WIDE, 16), held::NO-WORD); } { run-with!(s, input, borrow(all), if(many, lost | taken(borrow(all)), lost) | if(some, bit(registers::keeper()), typed[u64](0)), code, chooser, borrow(way), many, room); }; };
 }
-fn run-with!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], all: mut[list[Operand]], lost: u64, code: i64, chooser: i64, way: mut[u32], many: bool, room: u32) -> held::Held {
+fn run-with!(s: ref[held::State], input: ref[Site], all: mut[list[Operand]], lost: u64, code: i64, chooser: i64, way: mut[u32], many: bool, room: u32) -> held::Held {
   bind { var args = list[u32]; var at = list[u32]; var results = list[Result]; var types = list[u8]; var from = list[u32]; } {
     when(room != held::NO-WORD) { push!(borrow(args), room); push!(borrow(at), as[u32](registers::keeper())); };
     for k in range(0, len(all)) { when(all[k].role == INPUT and all[k].carried) { memory::write!(s, room, k * WIDE, all[k].value, 0); }; };
@@ -546,17 +576,17 @@ fn run-with!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], all: mut[list[O
       bind { made = to::assembly(s.h, len(args), calls::first-of(borrow(args)), calls::first-of(borrow(at)), len(results),
                                  if(len(types) == 0, zero[ref[u8]], element(borrow(types), 0)), calls::first-of(borrow(from)), lost,
                                  element(address(c, bytes), 0), len(c.bytes)); } {
-        when(text::unwinds?(llvm::LLVMGetCalledValue(i))) { to::assembly-throws(s.h, made); };
-        for x in c.fixes { when(x.part < 0) { to::assembly-fix(s.h, made, x.at, x.kind, symbol-of(s, i, borrow(all), x.name)); }; };
+        when(text::unwinds?(input.callee)) { to::assembly-throws(s.h, made); };
+        for x in c.fixes { when(x.part < 0) { to::assembly-fix(s.h, made, x.at, x.kind, symbol-of(s, input, borrow(all), x.name)); }; };
         when(c.here >= 0) {
           bind { var names = list[u32]; } {
-            for y in c.whole.symbols { push!(borrow(names), if(y.part >= 0, held::NO-WORD, symbol-of(s, i, borrow(all), y.name))); };
+            for y in c.whole.symbols { push!(borrow(names), if(y.part >= 0, held::NO-WORD, symbol-of(s, input, borrow(all), y.name))); };
             beside::used!(s, made, code, borrow(names));
             free!(borrow(names));
           };
         };
         for k in range(0, len(results)) { when(results[k].operand < 0) { set way = to::result(s.h, made, k); }; };
-        bind { x = given-back(s, i, borrow(all), borrow(results), made, many, room); } {
+        bind { x = given-back(s, input, borrow(all), borrow(results), made, many, room); } {
           free!(borrow(args)); free!(borrow(at)); free!(borrow(results)); free!(borrow(types)); free!(borrow(from));
           x;
         };
@@ -564,7 +594,7 @@ fn run-with!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], all: mut[list[O
     };
   };
 }
-fn given-back(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], all: mut[list[Operand]], results: mut[list[Result]], made: u32, many: bool, room: u32) -> held::Held {
+fn given-back(s: ref[held::State], input: ref[Site], all: mut[list[Operand]], results: mut[list[Result]], made: u32, many: bool, room: u32) -> held::Held {
   bind { var words = list[u32]; } {
     for k in range(0, len(all)) {
       when(all[k].role == OUTPUT) {
@@ -581,7 +611,7 @@ fn given-back(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue], all: mut[list[
         };
       };
     };
-    bind { x = if(len(words) == 0, held::none(), held::gather(s, held::llvm-type(s, llvm::LLVMTypeOf(i)), span-of(words))); } { free!(borrow(words)); x; };
+    bind { x = if(len(words) == 0, held::none(), held::gather(s, input.result, span-of(words))); } { free!(borrow(words)); x; };
   };
 }
 fn place-of(results: mut[list[Result]], operand: i64) -> i64 {

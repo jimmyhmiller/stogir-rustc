@@ -149,6 +149,17 @@ fn index-word(s: ref[held::State], x: held::Held) -> u32 = let w = held::width(s
   else => held::word-at(s, x, 0);
 };
 fn address-in(s: ref[held::State], n: ref[held::Node], lane: i64) -> u32 {
+  if(held::made?(n), bind {
+    # The builder has the byte stride, including for zero-sized pointees.
+    p = held::word(s, held::lane-of(s, held::operand(s, n, 0), lane));
+    index = held::lane-of(s, held::operand(s, n, 1), lane);
+  } { choose {
+    n.imm == 0 => p;
+    held::known?(s, index) and held::width(s, index.type) == 64 => to::offset(s.h, p, held::known(s, index) * n.imm);
+    else => held::emit(s, cop::OP-PTRADD, cop::T-I64, p, index-word(s, index), held::NO-WORD, n.imm, 0);
+  }; }, indexed-address(s, n, lane));
+}
+fn indexed-address(s: ref[held::State], n: ref[held::Node], lane: i64) -> u32 {
   bind {
     var at = held::word(s, held::lane-of(s, held::operand(s, n, 0), lane));
     var t = held::llvm-type(s, llvm::LLVMGetGEPSourceElementType(n.inst));
@@ -232,7 +243,7 @@ fn field-put(s: ref[held::State], n: ref[held::Node]) -> held::Held {
 # Where this thread's own variable is. On Macs: what the function its descriptor
 # starts with gives for the descriptor.
 fn thread-address(s: ref[held::State], n: ref[held::Node]) -> held::Held {
-  if(to::elf?(s.h), held::one(s, n.type, elf-thread-address(s, n)), bind { descriptor = held::operand(s, n, 0); } {
+  if(to::elf?(s.h), held::one(s, n.type, elf-thread-address(s, llvm::LLVMGetOperand(n.inst, typed[u32](0)))), bind { descriptor = held::operand(s, n, 0); } {
     bind { thunk = to::loadmem(s.h, cop::T-I64, held::word(s, descriptor), 0, 8, typed[i32](0)); } {
       calls::through1(s, thunk, n.type, descriptor);
     };
@@ -242,14 +253,12 @@ fn thread-address(s: ref[held::State], n: ref[held::Node]) -> held::Held {
 # place as a word says that the linker or the loader fills in. What may be loaded
 # later has to ask, unless the variable says it will not be.
 const MAY-BE-LATER = 2;          # of LLVM's ways, the first two
-fn elf-thread-address(s: ref[held::State], n: ref[held::Node]) -> u32 {
-  bind { g = llvm::LLVMGetOperand(n.inst, typed[u32](0)); } {
-    bind { symbol = held::symbols-get(s, llvm::address-of(g)); } {
-      if(llvm::LLVMGetValueKind(g) != llvm::LLVMGlobalVariableValueKind or symbol == held::NO-WORD, do { held::fault!(s, "thread's variable", n.inst); held::number-word(s, 0); },
-         if(as[i64](llvm::LLVMGetThreadLocalMode(g)) > MAY-BE-LATER or md::flag-number(s.context, s.module, "PIE Level") > 0 or md::flag-number(s.context, s.module, "PIC Level") <= 0,
-            held::emit(s, cop::OP-TLSADDR, cop::T-I64, held::NO-WORD, held::NO-WORD, held::NO-WORD, as[i64](symbol), 0),
-            asked-for(s, symbol)));
-    };
+fn elf-thread-address(s: ref[held::State], g: ref[llvm::LLVMOpaqueValue]) -> u32 {
+  bind { symbol = held::symbols-get(s, llvm::address-of(g)); } {
+    if(llvm::LLVMGetValueKind(g) != llvm::LLVMGlobalVariableValueKind or symbol == held::NO-WORD, do { held::fault!(s, "thread's variable", g); held::number-word(s, 0); },
+       if(as[i64](llvm::LLVMGetThreadLocalMode(g)) > MAY-BE-LATER or md::flag-number(s.context, s.module, "PIE Level") > 0 or md::flag-number(s.context, s.module, "PIC Level") <= 0,
+          held::emit(s, cop::OP-TLSADDR, cop::T-I64, held::NO-WORD, held::NO-WORD, held::NO-WORD, as[i64](symbol), 0),
+          asked-for(s, symbol)));
   };
 }
 # These very bytes: a linker that knows the place after all writes others over them.

@@ -179,7 +179,8 @@ fn shuffled(s: ref[held::State], n: ref[held::Node]) -> held::Held {
     };
   };
 }
-fn order-of(n: ref[held::Node], k: i64) -> i64 = as[i64](llvm::LLVMGetMaskValue(n.inst, as[u32](k)));
+fn order-of(n: ref[held::Node], k: i64) -> i64 =
+  if(held::made?(n), as[i64](read(offset(as[ref[i32]](n.imm), k))), as[i64](llvm::LLVMGetMaskValue(n.inst, as[u32](k))));
 fn of-first-lane(s: ref[held::State], n: ref[held::Node]) -> bool = (all k in range(0, held::lanes(s, n.type)) : order-of(n, k) <= 0);
 fn lanes-moved(s: ref[held::State], n: ref[held::Node], a: held::Held, b: held::Held) -> held::Held {
   bind { var all = list[held::Held]; per = held::lanes(s, a.type); } {

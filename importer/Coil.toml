@@ -9,6 +9,8 @@ native-backend = {path = "../../coil-stogir-declarative"}
 ".translate" = "lang.readers/reader"
 ".layout" = "lang.readers/reader"
 [modules]
+"rustc.builder-ops" = "builder.ops"
+"rustc.builder" = "builder.pass"
 "rustc.llvm-ops" = "llvm.ops"
 "rustc.held" = "held.pass"
 "rustc.constants" = "constants.pass"

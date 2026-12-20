@@ -1,0 +1,21 @@
+# Operations that rustc emits directly. Other operations use the numbers and
+# translation rules in llvm.ops. These numbers lie in the gap before its
+# named intrinsics, which start at 256.
+ops
+op jump 210
+op branch 211 (cond)
+op switch 212 (value)
+op ret 213 (values...)
+op unreachable 214
+op slot 215
+op call 217 (callee, arguments...)
+op invoke 218 (callee, arguments...)
+op resume 219 (exception, selector)
+op landing 220
+op merge 221
+op incoming 222 (value)
+op black-box 223 (pointer)
+op variable 224 (value)
+op intrinsic 225 (arguments...)
+op assembly 226 (template, inputs...)
+op result-slot 227

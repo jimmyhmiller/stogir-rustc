@@ -89,6 +89,7 @@ rule [o in fptosi, fptoui] : o(x) when whole-int and whole-real(x) => o:out(fpex
 rule [o S in sitofp sext, uitofp zext] : o(x) when whole-real and (whole-int(x) or mask(x)) and width(x) < width => o:out(S:ints(x, width)(x))
 
 # ---- lanes
+rule splat(x) when not vector                             => x
 rule splat(x) when whole-real and width == 64             => VSPLAT64(x)
 rule splat(x) when packed and width == 64                 => VSPLAT64(double-bits(x))
 rule splat(x) when whole-real and width == 32             => VSPLAT32(x)

@@ -7,6 +7,7 @@ library
 use "coil.primitive" as p;
 use "native-backend.target" as target;
 use "rustc.dwarf" as dw;
+use "rustc.builder-wire" as wire;
 use "rustc.bridge" as to;
 use "rustc.held" as held;
 use "rustc.llvm" as llvm only [LLVMOpaqueMetadata];
@@ -545,7 +546,12 @@ fn variable-key(d: ref[Debug], node: ref[LLVMOpaqueMetadata], there: u32) -> u64
   pair(scope-number(d, node), if(there == dw::NONE, dw::NONE, d.places[as[i64](there)].above));
 # Who says what record `r` of function `f` does, of the same variable by the same means.
 fn told(d: ref[Debug], s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], r: ref[llvm::LLVMOpaqueDbgRecord], v: ref[llvm::LLVMOpaqueValue], how: i64, x: Means) -> i64 {
-  bind { node = llvm::LLVMDbgVariableRecordGetVariable(r); there = place(d, llvm::LLVMDbgRecordGetDebugLoc(r)); by = if(x.direct, 0 - 1, how); } {
+  bind { node = llvm::LLVMDbgVariableRecordGetVariable(r); } {
+    description(d, f, node, place(d, llvm::LLVMDbgRecordGetDebugLoc(r)), md::address-of-record(r), how, x, wanted(d, s, v, node, x));
+  };
+}
+fn description(d: ref[Debug], f: ref[llvm::LLVMOpaqueValue], node: ref[LLVMOpaqueMetadata], there: u32, mark: u64, how: i64, x: Means, size: i64) -> i64 {
+  bind { by = if(x.direct, 0 - 1, how); } {
     bind { key = OF-TOLD | variable-key(d, node, there); } {
       bind { first = here-get(d, key); } {
         bind { var k = if(first == dw::NONE, 0 - 1, as[i64](first)); var last = 0 - 1; } {
@@ -553,8 +559,8 @@ fn told(d: ref[Debug], s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], r: re
           when(k < 0) {
             set k = len(d.told);
             push!(borrow(d.told), make Told {
-              of = llvm::address-of(f); by = md::address-of-record(r); node = node; there = there; finding = by; means = x;
-              bytes = wanted(d, s, v, node, x); next = 0 - 1;
+              of = llvm::address-of(f); by = mark; node = node; there = there; finding = by; means = x;
+              bytes = size; next = 0 - 1;
             });
             if(last < 0, here-set!(d, key, as[u32](k)), set element(address(d, told), last).next = k);
           };
@@ -612,15 +618,21 @@ const MOST = 0x1FFFFFFF;
 fn tell-of!(d: ref[Debug], s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], r: ref[llvm::LLVMOpaqueDbgRecord], v: ref[llvm::LLVMOpaqueValue], how: i64, x: Means) -> void {
   bind {
     k = told(d, s, f, r, v, how, x);
-    from = if(x.direct and x.bit > 0, x.bit / 8, 0);
     bytes = if(lost?(v), variable-bytes(d, llvm::LLVMDbgVariableRecordGetVariable(r)), wanted(d, s, v, llvm::LLVMDbgVariableRecordGetVariable(r), x));
     word = if(lost?(v), held::NO-WORD, word-of(s, v));
   } {
+    bind { literal = not(lost?(v)) and not(x.memory) and number?(s, v); } {
+      optimized-saying!(d, s, k, x, bytes, word, literal, if(literal, number(v), typed[u64](0)));
+    };
+  };
+}
+fn optimized-saying!(d: ref[Debug], s: ref[held::State], k: i64, x: Means, bytes: i64, word: u32, literal: bool, n: u64) -> void {
+  bind { from = if(x.direct and x.bit > 0, x.bit / 8, 0); } {
     known-set!(d, d.told[k].by, as[u32](k));
     when(bytes > 0 and bytes <= MOST and from <= MOST) {
       to::set-location(s.h, d.told[k].by);
       choose {
-        not(lost?(v)) and not(x.memory) and number?(s, v) => to::said(s.h, to::SAID-NUMBER, number(v), 0, from, bytes);
+        literal => to::said(s.h, to::SAID-NUMBER, n, 0, from, bytes);
         word == held::NO-WORD or x.plus > MOST => to::said(s.h, to::SAID-NOWHERE, typed[u64](0), 0, from, bytes);
         else => to::said(s.h, if(x.memory, to::SAID-MEMORY, to::SAID-VALUE), as[u64](word), x.plus, from, bytes);
       };
@@ -660,11 +672,7 @@ fn said!(d: ref[Debug], s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], r: r
           bind { how = finding(d, s, llvm::LLVMDbgVariableRecordGetExpression(r)); } {
             bind { x = means(d, d.findings[how], kind == BY-VALUE); } {
               bind { k = told(d, s, f, r, v, how, x); word = word-of(s, v); is-number = kind == BY-VALUE and not(x.memory) and number?(s, v); } {
-                say!(d, variable(d, d.told[k].node, d.told[k].there), make Saying {
-                  told = k; means = x; number? = is-number; number = if(is-number, number(v), typed[u64](0));
-                  word = if(is-number, held::NO-WORD, word); wide = value-bytes(s, v) > 8;
-                  tracked = if(is-number or word == held::NO-WORD or to::on-stack?(s.h, word), 0 - 1, followed(d, s, word)); next = 0 - 1;
-                });
+                plain-saying!(d, s, k, x, word, is-number, if(is-number, number(v), typed[u64](0)), value-bytes(s, v) > 8);
               };
             };
           };
@@ -673,6 +681,47 @@ fn said!(d: ref[Debug], s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], r: r
     };
   };
 }
+fn plain-saying!(d: ref[Debug], s: ref[held::State], k: i64, x: Means, word: u32, literal: bool, n: u64, wide: bool) -> void {
+  say!(d, variable(d, d.told[k].node, d.told[k].there), make Saying {
+    told = k; means = x; number? = literal; number = n;
+    word = if(literal, held::NO-WORD, word); wide = wide;
+    tracked = if(literal or word == held::NO-WORD or to::on-stack?(s.h, word), 0 - 1, followed(d, s, word)); next = 0 - 1;
+  });
+}
+
+# Rustc supplies offsets in bytes and fragments in bits. Build the same
+# location expression directly, without printing or parsing a DIExpression.
+fn wide-extra(unit: ref[wire::View], k: i64) -> i64 =
+  as[i64](wire::extra(unit, k)) | (as[i64](wire::extra(unit, k + 1)) << 32);
+fn plus!(d: ref[Debug], n: i64) -> void {
+  when(n != 0) { push!(borrow(d.operations), dw::OP-plus-uconst); push!(borrow(d.operations), n); };
+}
+fn direct!(d: ref[Debug], s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], unit: ref[wire::View], i: ref[wire::Instruction], v: ref[llvm::LLVMOpaqueValue], held-value: held::Held) -> void {
+  bind { a = i.imm2; by-value = wire::extra(unit, a) != typed[u32](0); count = as[i64](wire::extra(unit, a + 1));
+         lost = not(llvm::nothing?(v)) and lost?(v); } {
+    when(not(lost) or (s.level >= 2 and by-value)) {
+      bind { start = len(d.operations); delta = wide-extra(unit, a + 2); how = len(d.findings); node = md::node-at(as[u64](i.imm)); } {
+        plus!(d, delta);
+        when(by-value and delta != 0) { push!(borrow(d.operations), dw::OP-stack-value); };
+        for k in range(0, count) {
+          push!(borrow(d.operations), dw::OP-deref);
+          plus!(d, wide-extra(unit, a + 8 + 2 * k));
+        };
+        push!(borrow(d.findings), make Finding { at = start; count = len(d.operations) - start; bit = wide-extra(unit, a + 4); bits = wide-extra(unit, a + 6); });
+        bind { x = means(d, d.findings[how], by-value);
+               bytes = held::type-of-number(s, held::llvm-type(s, i.ty)).bytes;
+               size = choose { lost => variable-bytes(d, node); x.direct => if(x.bit >= 0, x.bits / 8, variable-bytes(d, node)); x.memory => 8; else => bytes; };
+               k = description(d, f, node, place(d, i.location), as[u64](i), how, x, size);
+               literal = by-value and not(x.memory) and not(lost) and not(llvm::nothing?(v)) and number?(s, v);
+               n = if(literal, number(v), typed[u64](0));
+               w = if(held::none?(held-value) or held::words(s, held-value.type) != 1, held::NO-WORD, held::word(s, held-value)); } {
+          if(s.level >= 2, optimized-saying!(d, s, k, x, size, w, literal, n), plain-saying!(d, s, k, x, w, literal, n, bytes > 8));
+        };
+      };
+    };
+  };
+}
+
 fn followed(d: ref[Debug], s: ref[held::State], word: u32) -> i64 {
   bind { key = pair(word, dw::NONE) | OF-VALUE; } {
     bind { was = here-get(d, key); } {

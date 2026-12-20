@@ -106,17 +106,31 @@ fn together(build: ref[llvm::LLVMOpaqueBuilder], all: mut[list[ref[llvm::LLVMOpa
 # The function that makes call `i`. It is given where the result goes, what is called
 # if that is not said by name, and the arguments.
 fn call!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue]) -> ref[llvm::LLVMOpaqueValue] {
+  bind { var inputs = list[ref[llvm::LLVMOpaqueType]]; } {
+    for k in range(0, as[i64](llvm::LLVMGetNumArgOperands(i))) { push!(borrow(inputs), llvm::LLVMTypeOf(llvm::LLVMGetOperand(i, as[u32](k)))); };
+    bind { f = bridge!(s, llvm::LLVMGetBasicBlockParent(llvm::LLVMGetInstructionParent(i)), llvm::LLVMGetCalledValue(i),
+                       llvm::LLVMGetCalledFunctionType(i), llvm::LLVMGetInstructionCallConv(i), i, false, borrow(inputs)); } {
+      free!(borrow(inputs));
+      f;
+    };
+  };
+}
+# The inputs are physical types, including any unnamed arguments. On the
+# direct path the call's ABI attributes come from a declaration.
+fn bridge!(s: ref[held::State], from: ref[llvm::LLVMOpaqueValue], callee: ref[llvm::LLVMOpaqueValue],
+           signature: ref[llvm::LLVMOpaqueType], how: u32, attrs: ref[llvm::LLVMOpaqueValue], direct: bool,
+           inputs: mut[list[ref[llvm::LLVMOpaqueType]]]) -> ref[llvm::LLVMOpaqueValue] {
   bind {
-    callee = llvm::LLVMGetCalledValue(i);
-    n = as[i64](llvm::LLVMGetNumArgOperands(i));
+    named = not(llvm::nothing?(callee)) and function?(callee);
+    n = len(inputs);
     name = text::numbered(CALLS, s.bridged);
     var types = list[ref[llvm::LLVMOpaqueType]];
     var args = list[ref[llvm::LLVMOpaqueValue]];
   } {
     set s.bridged = s.bridged + 1;
-    bind { before = if(function?(callee), 1, 2); from = llvm::LLVMGetBasicBlockParent(llvm::LLVMGetInstructionParent(i)); said = llvm::kept-name(name); } {
+    bind { before = if(named, 1, 2); said = llvm::kept-name(name); } {
       for k in range(0, before) { push!(borrow(types), pointer(s)); };
-      for k in range(0, n) { add-types!(s, borrow(types), llvm::LLVMTypeOf(llvm::LLVMGetOperand(i, as[u32](k)))); };
+      for k in range(0, n) { add-types!(s, borrow(types), inputs[k]); };
       bind { f = llvm::LLVMAddFunction(beside(s), said, llvm::LLVMFunctionType(llvm::LLVMVoidTypeInContext(llvm::LLVMGetModuleContext(s.module)), element(borrow(types), 0), as[u32](len(types)), typed[i32](0))); var given = list[ref[llvm::LLVMOpaqueValue]]; } {
         for k in range(0, len(types)) { push!(borrow(given), llvm::LLVMGetParam(f, as[u32](k))); };
         llvm::LLVMSetVisibility(f, llvm::LLVMHiddenVisibility);
@@ -126,13 +140,15 @@ fn call!(s: ref[held::State], i: ref[llvm::LLVMOpaqueValue]) -> ref[llvm::LLVMOp
         bind { build = builder-in(s, f); } {
           bind { var at = before; } {
             for k in range(0, n) {
-              bind { m = pieces(s, llvm::LLVMTypeOf(llvm::LLVMGetOperand(i, as[u32](k)))); } { push!(borrow(args), together(build, borrow(given), at, m)); set at = at + m; };
+              bind { m = pieces(s, inputs[k]); } { push!(borrow(args), together(build, borrow(given), at, m)); set at = at + m; };
             };
           };
-          bind { x = llvm::LLVMBuildCall2(build, llvm::LLVMGetCalledFunctionType(i), if(function?(callee), same-there(s, callee), llvm::LLVMGetParam(f, typed[u32](1))), first-of(borrow(args)), as[u32](n), llvm::no-name()); } {
-            llvm::LLVMSetInstructionCallConv(x, llvm::LLVMGetInstructionCallConv(i));
-            for k in range(0, n + 1) { llvm::same-of-call!(x, i, k); };
-            unless(void?(llvm::LLVMTypeOf(i))) { llvm::LLVMSetAlignment(llvm::LLVMBuildStore(build, x, llvm::LLVMGetParam(f, typed[u32](0))), typed[u32](1)); };
+          bind { x = llvm::LLVMBuildCall2(build, signature, if(named, same-there(s, callee), llvm::LLVMGetParam(f, typed[u32](1))), first-of(borrow(args)), as[u32](n), llvm::no-name()); } {
+            llvm::LLVMSetInstructionCallConv(x, how);
+            for k in range(0, n + 1) {
+              if(direct, llvm::same-for-call!(x, attrs, k), llvm::same-of-call!(x, attrs, k));
+            };
+            unless(void?(llvm::LLVMGetReturnType(signature))) { llvm::LLVMSetAlignment(llvm::LLVMBuildStore(build, x, llvm::LLVMGetParam(f, typed[u32](0))), typed[u32](1)); };
           };
           llvm::LLVMBuildRetVoid(build);
           llvm::LLVMDisposeBuilder(build);
@@ -181,6 +197,30 @@ fn turn!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {
     };
   };
 }
+# A direct function has no LLVM body or instruction uses to rename. Keep
+# the public symbol for function pointers and calls. Give the Stogir body a
+# private symbol and let the convention adapter enter through that symbol.
+fn body!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], symbol: u32) -> u32 {
+  if(not(foreign?(llvm::LLVMGetFunctionCallConv(f)) or wide-function?(s, f)), symbol, bind {
+    name = text::numbered(REST, as[i64](symbol));
+    type = llvm::LLVMGlobalGetValueType(f);
+    inside = between(s, type);
+    enters = same-there(s, f);
+    within = llvm::LLVMAddFunction(beside(s), llvm::kept-name(name), inside);
+    inner = to::sym(s.h, llvm::kept-name(name), typed[u8](0), typed[u8](0));
+  } {
+    llvm::LLVMSetVisibility(within, llvm::LLVMHiddenVisibility);
+    enter!(s, f, enters, within, type, inside);
+    push!(borrow(s.wrapped), make held::Wrapped { function = f; symbol = inner; name = name; });
+    push!(borrow(s.routines), make held::Routine { name = name; symbol = inner; });
+    inner;
+  });
+}
+
+fn body-symbol(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], symbol: u32) -> u32 {
+  bind { var result = symbol; } { for w in s.wrapped { when(w.function == f) { set result = w.symbol; }; }; result; };
+}
+
 # The type of the rest as the other side has it.
 fn between(s: ref[held::State], type: ref[llvm::LLVMOpaqueType]) -> ref[llvm::LLVMOpaqueType] {
   bind { n = as[i64](llvm::LLVMCountParamTypes(type)); gives = llvm::LLVMGetReturnType(type); var were = list[ref[llvm::LLVMOpaqueType]]; var are = list[ref[llvm::LLVMOpaqueType]]; } {

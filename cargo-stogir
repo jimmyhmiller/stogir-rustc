@@ -11,6 +11,15 @@ elif [[ -n ${SG_ONLY+x} ]]; then
 elif [[ -n ${SG_FORCE_LLVM+x} ]]; then
     mode=llvm
 fi
+if [[ -n ${SG_BUILDER+x} ]]; then
+    if [[ $mode == llvm || ( $SG_BUILDER != direct && $SG_BUILDER != llvm ) ]]; then
+        echo "SG_BUILDER must be direct or llvm and cannot be combined with SG_FORCE_LLVM" >&2
+        exit 2
+    fi
+    builder=direct
+    [[ $SG_BUILDER == llvm ]] && builder=import
+    if [[ $mode == strict ]]; then mode="$builder-strict"; else mode="$builder"; fi
+fi
 config="$build/$mode.toml"
 options=(--config "$config")
 if [[ -n ${SG_HOST+x} ]]; then

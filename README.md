@@ -3,8 +3,9 @@
 This experimental backend lets Cargo build Rust packages with Stogir on
 Apple silicon (`aarch64-apple-darwin`) and on Linux (`x86_64-unknown-linux-gnu`
 and `aarch64-unknown-linux-gnu`). Both Cargo's default dev profile with debug symbols
-and the release profile can run without LLVM optimization or object
-generation for the Rust crates Cargo builds, including host tools.
+and the release profile use Stogir's instruction builder by default for
+ordinary native builds. This also works for build scripts and proc macros
+when the launcher is given `SG_HOST=1`.
 
 [Debug and release measurements, including the Brotli breakdown](bench/BROTLI.md)
 
@@ -73,6 +74,17 @@ SG_ONLY=1 SG_HOST=1 ./cargo-stogir build --manifest-path /path/to/Cargo.toml
 SG_ONLY=1 SG_HOST=1 ./cargo-stogir build --release --manifest-path /path/to/Cargo.toml
 ```
 
+The packaged standard library retains LLVM bitcode for link-time optimization.
+To compile `std` and the host tools with the direct builder for a native
+project, install `rust-src` and use Cargo's `-Zbuild-std`. This example also
+requires Stogir to emit every object and prints the per-unit builder counts.
+
+```sh
+target=$(rustc "+$(cat nightly)" -vV | sed -n 's/^host: //p')
+SG_BUILDER=direct SG_ONLY=1 SG_HOST=1 SG_REPORT=1 ./cargo-stogir run \
+    -Zbuild-std --target "$target" --release --locked --manifest-path test/coverage/std/Cargo.toml
+```
+
 Profiles can ask for `lto = "fat"` or `"thin"`, `debug = true` at any level,
 and `opt-level = "s"` or `"z"` for a package.
 
@@ -105,18 +117,31 @@ target is left to LLVM, which is said, or an error with `SG_ONLY=1`.
 ## What gets compiled
 
 Rustc handles expansion, type and borrow checking, MIR optimization,
-monomorphization and ABI lowering. The nightly's LLVM builder constructs
-the IR in memory. [The backend](night/pipeline.rs) hands that original
-module to [the importer](importer/) before rustc's LLVM optimizer
-would run. There is no textual IR, bitcode round trip or additional
-compiler process on this path. The object goes directly to the path rustc
-expects. Cargo still controls caching and rustc invokes the usual linker.
+monomorphization and ABI lowering. For native code, rustc_codegen_ssa
+calls the [Stogir builder](night/direct/). It records blocks, instructions
+and their operands in tables owned by the codegen unit. The worker borrows
+those tables once. [The reader](importer/builder.pass) groups instructions
+by block, visits reachable blocks in reverse postorder and lowers the
+operations to CIR. Rust function bodies, entry wrappers and allocator
+shims take this path. Cargo still controls caching and rustc invokes the
+usual linker.
 
-The importer is written in Stogir's own languages. [llvm.ops](importer/llvm.ops)
-says what operations LLVM's IR has, with its intrinsics, and the `.translate`
-files what each is in CIR, by the types it is of. The `.pass` files walk
-functions, constants and debugging metadata, and what is written in Coil
-binds LLVM's C interface.
+The nightly still supplies the LLVM types, constants, declarations, global
+initializers and debug metadata for the unit. LLVM assembles inline and
+module assembly. A foreign calling convention or a wide x86 vector ABI can
+require a [wrapper](importer/foreign.pass). Target intrinsics without a
+Stogir rule can require a [machine-specific helper](importer/aside.pass).
+LLVM generates those in separate modules. The direct reader rejects any
+LLVM function body in the Rust unit.
+
+[The pipeline](night/pipeline.rs) selects the builder before lowering MIR.
+Requests for LLVM IR, bitcode (including embedded bitcode), saved temporaries,
+LTO, LLVM verification or LLVM pass instrumentation keep the nightly's LLVM builder.
+Both paths use the same [operation definitions](importer/llvm.ops) and
+`.translate` rules. The direct path also has [control flow and call
+operations](importer/builder.ops). For a standalone library, pass
+`-Cembed-bitcode=no` to rustc when bitcode is unnecessary. Cargo normally
+does this for native builds.
 
 * At level 0 the direct backend compiles one function at a time.
 * At levels 1, 2, 3, `s` and `z` the adapter passes a whole codegen unit to
@@ -185,8 +210,9 @@ route build scripts, procedural macros and their Rust dependencies through
 the selected backend. This uses Cargo's separate host flag configuration.
 Prebuilt libraries such as `std` stay as supplied by rustup. Native C and
 assembly build steps still use their own tools. Standalone bitcode and IR
-outputs contain rustc's original IR. A unit that has something Stogir does
-not compile uses LLVM's optimizer and writer on its original IR. `--emit=asm` is
+outputs contain rustc's original IR. A direct unit reports an error if Stogir
+cannot compile it. When the LLVM builder produced IR, the pipeline can use
+LLVM's optimizer and writer on that IR if Stogir declines the unit. `--emit=asm` is
 Stogir's own code, written out from the object ([listing.pass](importer/listing.pass)).
 For `-C instrument-coverage`, `-C passes` and the address, thread and realtime
 sanitizers LLVM's passes add their counters and checks to the IR of each crate,
@@ -201,16 +227,19 @@ that runs LTO itself needs LLVM.
 
 | Environment variable | Effect |
 | --- | --- |
+| `SG_BUILDER=direct` | Require the Stogir builder. Reject requests that need LLVM IR before emitting the unit. |
+| `SG_BUILDER=llvm` | Use the nightly's LLVM builder and pass its IR to Stogir. |
 | `SG_ONLY=1` | Fail any plugin compilation that would require LLVM optimization or object fallback. |
 | `SG_HOST=1` | Use the selected backend for Cargo host code too. Without this flag Cargo uses stock rustc for host code. |
 | `SG_FORCE_LLVM=1` | Run the original LLVM pipeline, including its usual optimization and ThinLTO policy, through the same plugin. |
-| `SG_REPORT=1` | Print per-unit import, machine code and object times, or the reason for declining. |
-| `SG_LOG=/absolute/path.tsv` | Append emitter, object path, Stogir attempt time in ms, bytes, IR instruction count, optimization level and reason. |
+| `SG_REPORT=1` | Print per-unit times and diagnostics. Direct builds report operation counts, LLVM instructions in the Rust unit, and separate counts for ABI calls, entry wrappers and target helpers. |
+| `SG_LOG=/absolute/path.tsv` | Append emitter, object path, Stogir attempt time in ms, bytes, direct operation or LLVM instruction count, optimization level and reason. |
 | `SG_TIMINGS=/absolute/path.tsv` | Append path, worker CPU ns and elapsed ns for object output. Stogir includes import and its own optimization. The LLVM writer starts after LLVM IR optimization. |
 | `SG_SURVEY=/absolute/path.tsv` | For a unit that is declined, append its path and each construct it has that Stogir does not compile. [coverage.py](test/coverage.py) sums these over programs, and [ecosystem.py](test/ecosystem.py) runs the tests that published crates come with under both compilers. |
 | `SG_PHASES=/absolute/path.tsv` | Trace one rustc process. The [breakdown tool](bench/breakdown.py) assigns separate files to each target crate. |
 
-Unset a mode variable to turn it off. The launcher keeps distinct backend
+Use `SG_BUILDER=direct SG_ONLY=1 SG_REPORT=1` together to audit a native
+build. Unset a mode variable to turn it off. The launcher keeps distinct backend
 paths for each build and mode so Cargo sees a changed flag on a switch.
 An unchanged cached build may produce no trace. To measure coverage, use
 a fresh `CARGO_TARGET_DIR` and an empty log. The tests compare the log to
@@ -242,6 +271,9 @@ cargo "+$(cat nightly)" fetch --locked --manifest-path bench/survey/Cargo.toml
 ## Tests and benchmarks
 
 `python3 tools/gates.py` runs the tests every build has to pass.
+`python3 tools/gates.py --only builder` checks the builder choice, native
+output against stock rustc, embedded bitcode, LLVM IR output, and Cargo
+cache invalidation when switching builders.
 
 The Python checks and timed builds run locked and offline. Fetch the
 examples once if needed. The differential test also needs the `brotli`
@@ -253,6 +285,7 @@ for app in cargo-demo rustc-unwind brotli corpus regex tokio; do
     cargo "+$(cat nightly)" fetch --locked --manifest-path "examples/$app/Cargo.toml"
 done
 python3 test/rustc.py --strict --out out/rustc-tests.json
+python3 test/builder.py
 python3 test/debug.py
 python3 test/differential.py
 python3 test/launcher.py

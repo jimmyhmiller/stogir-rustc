@@ -11,6 +11,7 @@
 (import "coil.string" :as str)
 (import "coil.time" :use [Instant Duration])
 (import "rustc.bridge" :as to)
+(import "rustc.builder-wire" :as wire)
 (import "rustc.foreign" :as foreign)
 (import "rustc.beside" :as beside)
 (import "rustc.held" :as held)
@@ -24,6 +25,7 @@
 (const EMITTED (: 1 i32))
 (const DECLINED (: 0 i32))
 (const FAILED (: -1 i32))
+(const DIAGNOSED (: -2 i32))
 
 (defn set? [(name (ptr i8))] (-> bool) (!= (libc/getenv name) (cast (ptr i8) 0)))
 (defn setting [(name (ptr i8))] (-> String)
@@ -70,11 +72,11 @@
       (set! f (llvm/LLVMGetNextFunction f)))
     n))
 ;;; A line of SG_LOG: what was done with a module, how long it took, and why.
-(defn record! [(what String) (path String) (ms f64) (bytes i64) (m (ptr llvm/LLVMOpaqueModule)) (level String) (why String)] (-> bool)
+(defn record! [(what String) (path String) (ms f64) (bytes i64) (m (ptr llvm/LLVMOpaqueModule)) (level String) (why String) (extra i64)] (-> bool)
   (let [log (setting c"SG_LOG")]
     (or (= (len log) 0)
         (let [reason (one-line why)
-              line (str/format (malloc-allocator) "{}\t{}\t{:.3}\t{}\t{}\t{}\t{}\n" what path ms bytes (instructions m) level reason)
+              line (str/format (malloc-allocator) "{}\t{}\t{:.3}\t{}\t{}\t{}\t{}\n" what path ms bytes (+ (instructions m) extra) level reason)
               ok (append! log line)]
           (String::free! (malloc-allocator) reason)
           (String::free! (malloc-allocator) line)
@@ -90,7 +92,7 @@
 (defn declined! [(path String) (m (ptr llvm/LLVMOpaqueModule)) (level String) (ms f64) (why String)] (-> i32)
   (let [strict (set? c"SG_ONLY")]
     (when (or strict (set? c"SG_REPORT")) (eprintln "Stogir declined {}: {}" path why))
-    (let [logged (record! (if strict "rejected" "llvm") path ms 0 m level why)]
+    (let [logged (record! (if strict "rejected" "llvm") path ms 0 m level why 0)]
       (if (or strict (not logged)) FAILED DECLINED))))
 
 (defn millis [(from Instant)] (-> f64) (* 1000.0 (Duration::as-secs-f64 (Instant::elapsed from))))
@@ -99,7 +101,7 @@
 (defn list! [(m (ptr llvm/LLVMOpaqueModule)) (s (ptr held/State)) (path String) (bytes (ptr u8)) (n i64)] (-> bool)
   (let [reader (assembler/reader (assembler/triple m) (.cpu s) (.features s))
         (mut l) (listing/listing reader)
-        size (listing/write! (mut l) bytes n)
+        size (listing/write! (mut l) (to/a (.h s)) bytes n)
         done (publish! path (elem (mut (.out l)) 0) size)]
     (listing/free-listing! (mut l))
     (assembler/free-reader! reader)
@@ -122,7 +124,7 @@
 ;;; `folding`, functions whose code is the same may be one. If debugging information
 ;;; is `in-two` parts, the one that no linker reads goes to `c-apart`, or, if that is
 ;;; null, is in the object too.
-(defn emit [(m (ptr llvm/LLVMOpaqueModule)) (cpu (ptr i8)) (features (ptr i8)) (machine (ptr u8)) (has (fnptr (cc/NativeCc::C) [(ptr u8) (ptr i8)] bool)) (c-object (ptr i8)) (c-assembly (ptr i8)) (bitcode (ptr u8)) (bitcode-size i64) (threads (ptr i64)) (in-two bool) (c-apart (ptr i8)) (folding bool) (verify bool) (c-level (ptr i8)) (unsupported (ptr i8))] (-> i32)
+(defn emit [(m (ptr llvm/LLVMOpaqueModule)) (cpu (ptr i8)) (features (ptr i8)) (machine (ptr u8)) (has (fnptr (cc/NativeCc::C) [(ptr u8) (ptr i8)] bool)) (c-object (ptr i8)) (c-assembly (ptr i8)) (bitcode (ptr u8)) (bitcode-size i64) (threads (ptr i64)) (in-two bool) (c-apart (ptr i8)) (folding bool) (verify bool) (c-level (ptr i8)) (unsupported (ptr i8)) (direct (ptr wire/View))] (-> i32)
   (let [assembly (path-at c-assembly)
         object (path-at c-object)
         apart (path-at c-apart)
@@ -136,7 +138,7 @@
     (cond
       (or (!= (len level) 1) (< asked 0) (> asked 3))
         (do (eprintln "Unknown rustc optimization level {}" level) FAILED)
-      (and verify (not (valid? m path))) FAILED
+      (and verify (not (wire/present? direct)) (not (valid? m path))) FAILED
       (set? c"SG_FORCE_LLVM") (declined! path m level 0.0 "forced LLVM")
       (!= unsupported (cast (ptr i8) 0)) (declined! path m level 0.0 (str/from-cstr unsupported))
       :else
@@ -158,10 +160,13 @@
           (when (= (len apart) 0) (to/keep-inside unit))
           (set! (.bitcode s) bitcode)
           (set! (.bitcode-size s) bitcode-size)
-          (module/import! (mut s) (mut d))
+          (module/import! (mut s) (mut d) direct)
           (if (> (len (.faults s)) 0)
               (cond
+                (wire/diagnosed? direct) DIAGNOSED
                 (not (survey! path (mut s))) FAILED
+                (wire/present? direct)
+                  (do (eprintln "Stogir rejected direct code in {}: {}" path (get (.faults s) 0)) FAILED)
                 ; What calls by a convention we follow in a way of our own.
                 (and (.ours-alone s) (not (set? c"SG_ONLY")))
                   (do (eprintln "Stogir cannot compile {}: {}\nand LLVM may not either: it calls by \"rust-cold\", \"rust-preserve-none\" or \"tail\", as which each passes arguments in its own way" path (get (.faults s) 0))
@@ -171,12 +176,16 @@
                     n (module/compile! (mut s) (mut d))
                     ms (millis start)]
                 (when (set? c"SG_REPORT")
+                  (when (wire/present? direct)
+                    (eprintln "Stogir builder=direct functions={} direct_ops={} llvm_instructions={} abi_calls={} abi_entries={} intrinsic_helpers={}"
+                              (.count direct) (wire/count-ops direct) (instructions m)
+                              (.bridged s) (len (.wrapped s)) (len (.asides s))))
                   (eprintln "Stogir functions={} instructions={} import={:.3} gen={:.3} total={:.3}"
-                            (.functions s) (instructions m) read (- ms read) ms))
+                            (.functions s) (+ (instructions m) (wire/count-ops direct)) read (- ms read) ms))
                 (if (and (or (= (len object) 0) (publish! object (to/bytes unit) n))
                          (or (= (len object) 0) (= (len apart) 0) (let [size (to/apart-object unit)] (publish! apart (to/bytes unit) size)))
                          (or (= (len assembly) 0) (let [size (if (= (len apart) 0) n (to/bring-inside unit))] (list! m (mut s) assembly (to/bytes unit) size)))
-                         (record! "stogir" path ms n m level "")) EMITTED FAILED)))))))
+                         (record! "stogir" path ms n m level "" (wire/count-ops direct))) EMITTED FAILED)))))))
 (defn valid? [(m (ptr llvm/LLVMOpaqueModule)) (path String)] (-> bool)
   (let [(mut message) (cast (ptr i8) 0)
         wrong (!= (LLVMVerifyModule m LLVMReturnStatusAction (mut message)) 0)]

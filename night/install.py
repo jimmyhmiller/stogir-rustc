@@ -29,7 +29,7 @@ for name in names:
 
 # A fresh backend path also prevents strict mode from accepting a warm
 # fallback object, or an LLVM control from reusing a native result.
-for mode in ("rustc", "strict", "llvm"):
+for mode in ("rustc", "strict", "llvm", "direct", "direct-strict", "import", "import-strict"):
     path = dest / (mode + suffix)
     if not path.exists():
         path.symlink_to(names[0])

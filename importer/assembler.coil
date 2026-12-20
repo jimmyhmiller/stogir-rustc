@@ -7,6 +7,7 @@
 (import "coil.hashmap" :use [HashMap])
 (import "coil.primitive" :as primitive)
 (import "coil.string" :as str)
+(import "rustc.builder-wire" :as wire)
 (import "rustc.llvm" :as llvm)
 (cimport "llvm-c/Core.h" :use [
   LLVMContextCreate LLVMContextDispose LLVMContextSetDiagnosticHandler LLVMGetDiagInfoDescription LLVMGetDiagInfoSeverity LLVMDSError
@@ -14,6 +15,7 @@
   LLVMCreateMemoryBufferWithMemoryRangeCopy LLVMGetBufferStart LLVMGetBufferSize LLVMDisposeMemoryBuffer
   LLVMGetInlineAsmAsmString LLVMGetInlineAsmConstraintString LLVMGetInlineAsmCanUnwind LLVMGetInlineAsmDialect LLVMInlineAsmDialectATT LLVMAppendModuleInlineAsm LLVMGetModuleContext
   LLVMGetCallBrDefaultDest LLVMGetCallBrNumIndirectDests LLVMGetCallBrIndirectDest])
+(cimport "llvm-c/Analysis.h" :use [LLVMVerifyModule LLVMReturnStatusAction])
 (cimport "llvm-c/IRReader.h" :use [LLVMParseIRInContext])
 (cimport "llvm-c/TargetMachine.h" :use [
   LLVMGetTargetFromTriple LLVMCreateTargetMachine LLVMDisposeTargetMachine LLVMTargetMachineEmitToMemoryBuffer
@@ -80,34 +82,46 @@
   (let [(mut ok) (> (len text) 0)] (for [b (cast (slice u8) text)] (when (not (digit? b)) (set! ok false))) ok))
 (defn blank? [(text String)] (-> bool) (= (len (trim text)) 0))
 
-;;; The first complaint, kept for whoever asked.
-(defstruct Complaint [(text String) (wrong bool)])
+;;; Forward diagnostics while the source manager and diagnostic are live.
+;;; The importer also keeps the first error to stop emission of the unit.
+(defstruct Origin [(unit (ptr wire/View)) (lines i64) (start i64) (end i64)])
+(defn origin [(unit (ptr wire/View)) (lines i64) (start i64) (end i64)] (-> Origin)
+  (Origin :unit unit :lines lines :start start :end end))
+(defstruct Complaint [(text String) (wrong bool) (origin Origin)])
 (defn complained :cc (cc/NativeCc::C) [(info (ptr LLVMOpaqueDiagnosticInfo)) (to (ptr i8))] (-> void)
-  (let [c (primitive/cast (ptr Complaint) to)]
+  (let [c (primitive/cast (ptr Complaint) to) src (.origin c) v (.unit src)]
+    (when (and (wire/present? v)
+               (primitive/call-ptr (.report v) (.diagnostics v) (primitive/cast (ptr u8) info) (.lines src) (.start src) (.end src)))
+      (set! (.diagnosed v) true))
     (when (and (= (LLVMGetDiagInfoSeverity info) LLVMDSError) (not (.wrong c)))
       (set! (.wrong c) true)
       (set! (.text c) (llvm/taken (LLVMGetDiagInfoDescription info))))))
 
 ;;; `text` for `triple`, with what the machine `cpu` has and `features` say, as
 ;;; an object file added to `out`. Nothing, or what is wrong with it.
-(defn assemble [(text String) (triple String) (cpu String) (features String) (out (mut (ArrayList u8)))] (-> String)
-  (object-of (cast (slice u8) text) false triple cpu features (mut out)))
+(defn assemble [(src Origin) (text String) (triple String) (cpu String) (features String) (out (mut (ArrayList u8)))] (-> String)
+  (object-of src (cast (slice u8) text) false triple cpu features (mut out)))
 ;;; The same of a module in LLVM's own language.
 (defn compile [(text (slice u8)) (triple String) (cpu String) (features String) (out (mut (ArrayList u8)))] (-> String)
-  (object-of text true triple cpu features (mut out)))
-(defn object-of [(bytes (slice u8)) (module bool) (triple String) (cpu String) (features String) (out (mut (ArrayList u8)))] (-> String)
+  (object-of (origin (wire/absent) -1 0 0) text true triple cpu features (mut out)))
+(defn object-of [(src Origin) (bytes (slice u8)) (module bool) (triple String) (cpu String) (features String) (out (mut (ArrayList u8)))] (-> String)
   (let [context (LLVMContextCreate)
         m (if module (module-read bytes context) (LLVMModuleCreateWithNameInContext c"assembly" context))]
     (unless module
       (let [for-triple (llvm/kept-name triple)] (LLVMSetTarget m for-triple) (llvm/forget for-triple))
       (LLVMSetModuleInlineAsm2 m (cast (ptr i8) (data bytes)) (cast u64 (len bytes))))
-    (let [wrong (object-from m module context triple cpu features (mut out))]
+    ; A machine intrinsic with a missing immediate can abort instruction
+    ; selection. Diagnose invalid helpers before entering the target machine.
+    (let [(mut message) (cast (ptr i8) 0)
+          wrong (if (and module (!= (LLVMVerifyModule m LLVMReturnStatusAction (mut message)) 0))
+                    (llvm/taken message)
+                    (do (LLVMDisposeMessage message) (object-from src m module context triple cpu features (mut out))))]
       (LLVMDisposeModule m)
       (LLVMContextDispose context)
       wrong)))
 ;;; Of a module alone in its context.
-(defn object-from [(m (ptr LLVMOpaqueModule)) (module bool) (context (ptr LLVMOpaqueContext)) (triple String) (cpu String) (features String) (out (mut (ArrayList u8)))] (-> String)
-  (let [(mut complaint) (Complaint :text "" :wrong false)]
+(defn object-from [(src Origin) (m (ptr LLVMOpaqueModule)) (module bool) (context (ptr LLVMOpaqueContext)) (triple String) (cpu String) (features String) (out (mut (ArrayList u8)))] (-> String)
+  (let [(mut complaint) (Complaint :text "" :wrong false :origin src)]
     (LLVMContextSetDiagnosticHandler context (fnptr-of complained) (primitive/cast (ptr i8) (mut complaint)))
     (let [wrong (emitted m module triple cpu features (mut out))]
       (if (.wrong complaint) (.text complaint) wrong))))
@@ -157,7 +171,7 @@
     place))
 ;;; The object file of module `of`'s assembly added to `out`, which gets nothing if
 ;;; there is none; and what is wrong with it, or nothing.
-(defn module-assembled [(of (ptr llvm/LLVMOpaqueModule)) (triple String) (cpu String) (features String) (out (mut (ArrayList u8)))] (-> String)
+(defn module-assembled [(direct (ptr wire/View)) (of (ptr llvm/LLVMOpaqueModule)) (triple String) (cpu String) (features String) (out (mut (ArrayList u8)))] (-> String)
   (let [from (primitive/cast (ptr LLVMOpaqueModule) of)
         place (assembly-place (LLVMGetModuleContext from))]
     (if (= (entries from place) 0) ""
@@ -168,7 +182,7 @@
           (LLVMSetTarget m for-triple) (llvm/forget for-triple)
           (store! (word-at m place) (load (word-at from place)))
           (store! (word-at m (+ place 1)) (load (word-at from (+ place 1))))
-          (let [wrong (object-from m false context triple cpu features (mut out))]
+          (let [wrong (object-from (origin direct -1 0 0) m false context triple cpu features (mut out))]
             (store! (word-at m place) own)
             (store! (word-at m (+ place 1)) none)
             (LLVMDisposeModule m)

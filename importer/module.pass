@@ -6,6 +6,8 @@ library
 use "native.asm" as asm;
 use "rustc.beside" as beside;
 use "rustc.bridge" as to;
+use "rustc.builder-wire" as wire;
+use "rustc.builder" as builder;
 use "rustc.constants" as constants;
 use "rustc.debug" as debug;
 use "rustc.metadata" as md;
@@ -58,8 +60,9 @@ fn first-count(s: ref[held::State], c: ref[llvm::LLVMOpaqueValue]) -> i64 = held
 fn first-part(c: ref[llvm::LLVMOpaqueValue], k: i64, part: i64) -> ref[llvm::LLVMOpaqueValue] = llvm::LLVMGetAggregateElement(llvm::LLVMGetAggregateElement(c, as[u32](k)), as[u32](part));
 fn first-number(c: ref[llvm::LLVMOpaqueValue], k: i64) -> i64 = as[i64](llvm::LLVMConstIntGetZExtValue(first-part(c, k, 0)));
 fn before?(c: ref[llvm::LLVMOpaqueValue], j: i64, k: i64) -> bool = let a = first-number(c, j), b = first-number(c, k) in a < b or (a == b and j < k);
-fn elsewhere?(of: ref[llvm::LLVMOpaqueValue]) -> bool =
-  not(true?(llvm::LLVMIsNull(of))) and (true?(llvm::LLVMIsDeclaration(of)) or llvm::LLVMGetLinkage(of) == llvm::LLVMAvailableExternallyLinkage);
+fn elsewhere?(of: ref[llvm::LLVMOpaqueValue], direct: ref[wire::View]) -> bool =
+  not(true?(llvm::LLVMIsNull(of))) and (llvm::LLVMGetLinkage(of) == llvm::LLVMAvailableExternallyLinkage
+    or (true?(llvm::LLVMIsDeclaration(of)) and not(wire::present?(direct) and (any k in range(0, direct.count) : wire::function(direct, k).symbol == of))));
 fn keep-calls!(s: ref[held::State], what: String) -> void {
   bind { g = llvm::named(s.module, what); } {
     unless(llvm::nothing?(g)) {
@@ -70,7 +73,7 @@ fn keep-calls!(s: ref[held::State], what: String) -> void {
     };
   };
 }
-fn list-calls!(s: ref[held::State], what: String) -> void {
+fn list-calls!(s: ref[held::State], what: String, direct: ref[wire::View]) -> void {
   bind { g = llvm::named(s.module, what); } {
     unless(llvm::nothing?(g)) {
       bind { c = llvm::LLVMGetInitializer(g); } {
@@ -78,7 +81,7 @@ fn list-calls!(s: ref[held::State], what: String) -> void {
           for place in range(0, n) {
             bind { k = first-at(c, n, place); } {
               bind { of = first-part(c, k, 2); } {
-                unless(elsewhere?(of)) {
+                unless(elsewhere?(of, direct)) {
                   bind { grouped = not(true?(llvm::LLVMIsNull(of))) and to::elf?(s.h) and llvm::grouped?(of); } {
                     bind { to-section = places::calls(s, what == FIRST, first-number(c, k), grouped); } {
                       bind { at = to::append(s.h, to-section, element(borrow(zeros), 0), 8, 8); } {
@@ -390,7 +393,7 @@ fn note-ends!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {
 fn any-apart?(s: ref[held::State]) -> bool {
   bind { var f = llvm::LLVMGetFirstFunction(s.module); var r = false; } {
     while(not(r) and not(llvm::nothing?(f))) {
-      when(not(true?(llvm::LLVMIsDeclaration(f))) and len(llvm::section-text(f)) > 0) { set r = true; };
+      when(len(llvm::section-text(f)) > 0) { set r = true; };
       set f = llvm::LLVMGetNextFunction(f);
     };
     r;
@@ -401,10 +404,10 @@ fn describe!(s: ref[held::State], d: ref[debug::Debug]) -> void {
   when(s.level >= 2) {
     bind { var f = llvm::LLVMGetFirstFunction(s.module); } {
       while(not(llvm::nothing?(f))) {
-        unless(true?(llvm::LLVMIsDeclaration(f))) {
-          bind { symbol = held::symbols-get(s, llvm::address-of(f)); } { when(to::defined?(s.h, symbol)) {
+        bind { symbol = foreign::body-symbol(s, f, held::symbols-get(s, llvm::address-of(f))); } {
+          when(symbol != held::NO-WORD and to::defined?(s.h, symbol)) {
             debug::function!(d, f, symbol, s.variables, true);
-          }; };
+          };
         };
         set f = llvm::LLVMGetNextFunction(f);
       };
@@ -415,7 +418,7 @@ fn describe!(s: ref[held::State], d: ref[debug::Debug]) -> void {
 
 # Read all of the module: what has no translation is noted, and compiled is only
 # one where nothing is.
-fn import!(s: ref[held::State], d: ref[debug::Debug]) -> void {
+fn import!(s: ref[held::State], d: ref[debug::Debug], direct: ref[wire::View]) -> void {
   unless(to::elf?(s.h)) { llvm::last-said-first!(s.module); };
   begin!(s);
   foreign::begin!(s);
@@ -426,7 +429,7 @@ fn import!(s: ref[held::State], d: ref[debug::Debug]) -> void {
   };
   unless(llvm::nothing?(llvm::LLVMGetFirstGlobalIFunc(s.module))) { held::fault!(s, "indirect function", llvm::LLVMGetFirstGlobalIFunc(s.module)); };
   keep-listed!(s, "llvm.compiler.used", KEPT);
-  embedded::read!(s);
+  embedded::read!(s, direct);
   keep-listed!(s, "llvm.used", RETAINED);
   keep-calls!(s, FIRST);
   keep-calls!(s, LAST);
@@ -446,14 +449,31 @@ fn import!(s: ref[held::State], d: ref[debug::Debug]) -> void {
   when(to::elf?(s.h)) { group-all!(s); };
   bind { var g = llvm::LLVMGetFirstGlobal(s.module); } { while(not(llvm::nothing?(g))) { define!(s, g); set g = llvm::LLVMGetNextGlobal(g); }; };
   tell-objective-c!(s);
-  list-calls!(s, FIRST);
-  list-calls!(s, LAST);
+  list-calls!(s, FIRST, direct);
+  list-calls!(s, LAST, direct);
   bind { var f = llvm::LLVMGetFirstFunction(s.module); } {
     while(not(llvm::nothing?(f))) {
-      unless(true?(llvm::LLVMIsDeclaration(f)) or llvm::LLVMGetLinkage(f) == llvm::LLVMAvailableExternallyLinkage) {
+      when(wire::present?(direct) and not(true?(llvm::LLVMIsDeclaration(f)))) {
+        held::fault!(s, "unexpected LLVM function body in a direct unit", f);
+      };
+      unless(wire::present?(direct) or true?(llvm::LLVMIsDeclaration(f)) or llvm::LLVMGetLinkage(f) == llvm::LLVMAvailableExternallyLinkage) {
         walk::function!(s, d, f, if(len(llvm::section-text(f)) > 0, said-section(s, f), 0), kept?(s, f));
       };
       set f = llvm::LLVMGetNextFunction(f);
+    };
+  };
+  when(wire::present?(direct)) {
+    bind { var body = builder::body(direct); } {
+      for k in range(0, direct.count) {
+        bind { definition = wire::function(direct, k); f = definition.symbol; } {
+          bind { end = if(k + 1 == direct.count, direct.size, as[i64](wire::function(direct, k + 1).first)); } {
+            unless(llvm::LLVMGetLinkage(f) == llvm::LLVMAvailableExternallyLinkage) {
+              builder::function!(s, d, borrow(body), definition, end, if(len(llvm::section-text(f)) > 0, said-section(s, f), 0), kept?(s, f));
+            };
+          };
+        };
+      };
+      builder::release!(borrow(body));
     };
   };
   aside::make!(s);
@@ -471,8 +491,10 @@ fn embed-bitcode!(s: ref[held::State]) -> void {
 fn fold!(s: ref[held::State]) -> void {
   bind { var which = list[u32]; var f = llvm::LLVMGetFirstFunction(s.module); } {
     while(not(llvm::nothing?(f))) {
-      when(llvm::LLVMGetUnnamedAddress(f) == llvm::LLVMGlobalUnnamedAddr and not(true?(llvm::LLVMIsDeclaration(f))) and not(weak?(f))) {
-        push!(borrow(which), held::symbols-get(s, llvm::address-of(f)));
+      when(llvm::LLVMGetUnnamedAddress(f) == llvm::LLVMGlobalUnnamedAddr and not(weak?(f))) {
+        bind { symbol = held::symbols-get(s, llvm::address-of(f)); } {
+          when(symbol != held::NO-WORD and to::compiled?(s.h, symbol)) { push!(borrow(which), symbol); };
+        };
       };
       set f = llvm::LLVMGetNextFunction(f);
     };
