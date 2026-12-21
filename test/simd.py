@@ -204,6 +204,33 @@ def x86_items(text):
         yield enabled, attrs, name, generics, args, result, body
 
 
+def x86_immediates(items):
+    """Follow const arguments passed unchanged to a checked stdarch intrinsic."""
+    functions = {name: (re.findall(r"const (\w+):", generic or ""), body)
+                 for _, _, name, generic, _, _, body in items}
+
+    def values(function, parameter, seen=()):
+        if function in seen:
+            return None
+        body = functions[function][1]
+        direct = x86_constants(body, parameter)
+        if direct is not None:
+            return direct
+        # Unmasked operations may delegate the checks to their masked forms.
+        # Match each actual argument to its formal position, even after renaming.
+        for callee, given in re.findall(r"\b(_\w+)::<([^<>]+)>\s*\(", body):
+            if callee not in functions:
+                continue
+            for formal, actual in zip(functions[callee][0], given.split(",")):
+                if actual.strip() == parameter:
+                    inherited = values(callee, formal, (*seen, function))
+                    if inherited is not None:
+                        return inherited
+        return None
+
+    return values
+
+
 def check_x86_features():
     # Catch lost requirements even on a runner with all these extensions.
     text = """#[target_feature(enable = "avx512bw,avx512vl")]
@@ -216,10 +243,24 @@ pub const fn _first() {
 #[inline]
 pub fn _second() {
 }
+#[target_feature(enable = "avx512fp16")]
+pub fn _compare<const MODE: i32, const PRED: i32>() {
+    _masked::<PRED, MODE>()
+}
+#[target_feature(enable = "avx512fp16")]
+pub fn _masked<const IMM5: i32, const SAE: i32>() {
+    static_assert_uimm_bits!(IMM5, 5);
+    static_assert_sae!(SAE);
+}
 """
-    observed = {name: enabled for enabled, _, name, *_ in x86_items(text)}
-    if observed != {"_first": {"avx512bw", "avx512vl"}, "_second": {"vpclmulqdq", "avx512f"}}:
+    items = list(x86_items(text))
+    observed = {name: enabled for enabled, _, name, *_ in items}
+    if observed != {"_first": {"avx512bw", "avx512vl"}, "_second": {"vpclmulqdq", "avx512f"},
+                    "_compare": {"avx512fp16"}, "_masked": {"avx512fp16"}}:
         raise SystemExit(f"incorrect stdarch feature discovery: {observed}")
+    values = x86_immediates(items)
+    if values("_compare", "MODE") != [4, 8] or values("_compare", "PRED") != [0, 1, 10, 20, 31]:
+        raise SystemExit("incorrect stdarch forwarded constant constraints")
 
 
 def x86_files(wanted):
@@ -235,7 +276,9 @@ def x86_functions(wanted):
     has = machine_features()
     features, out, skipped = set(), {}, {}
     for path in [arch / f"{wanted}.rs"]:
-        for enabled, attributes, name, generics, args, result, body in x86_items(path.read_text()):
+        items = list(x86_items(path.read_text()))
+        immediates = x86_immediates(items)
+        for enabled, attributes, name, generics, args, result, body in items:
             if X86_NOT.search(name):
                 skipped[name] = "a feature of memory, time or state"
                 continue
@@ -246,7 +289,7 @@ def x86_functions(wanted):
             choices, generic = [], [g for g in (generics or "").split(",") if g.strip()]
             for g in generic:
                 g = re.search(r"const (\w+):", g)[1]
-                values = x86_constants(body, g)
+                values = immediates(name, g)
                 if values is None:
                     # (One that hands it on says nothing of it.)
                     values = [0, 1, 3] if "NORM" not in g else [0, 1, 2, 3]
