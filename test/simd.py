@@ -476,7 +476,62 @@ def index_of(name, args):
     return next(k for k, t in enumerate(args) if k >= (2 if "mask" in name and "512" in name or "mmask" in name else 1 if "mask" in name else 0) and t.startswith("__m") and t.endswith("i"))
 
 
-def program(features, found, portable_source):
+# LLVM marks VFMADDCPH and VFMULCPH as commutable. Each of the two
+# FMAs rounds separately, so swapping the factors can change the imaginary
+# half. Conjugating variants are ordered. See X86InstrAVX512.td and the
+# VFMADDCPH and VFMULCPH operations in the Intel instruction reference.
+COMPLEX_HALF = re.compile(r"_mm(?:256|512)?(?:_(mask3|maskz|mask))?_(fmadd|fmul|mul)(?:_round)?_([ps]ch)")
+
+
+def complex_reference(name, choice, result, values, reverse):
+    """One scalar instruction per active complex number, with the operand order fixed."""
+    mode, op, shape = COMPLEX_HALF.fullmatch(name).groups()
+    args = list(values)
+    mask = "-1i32"
+    if mode == "maskz":
+        mask = args.pop(0)
+    elif mode == "mask3":
+        mask = args.pop()
+    elif mode == "mask":
+        mask = args.pop(1)
+    add = op == "fmadd"
+    merge = args.pop(0) if mode == "mask" and not add else args[0]
+    a, b = args[:2]
+    count = int(result[3:-1]) // 32
+    width = 1 if shape == "sch" else count
+    lanes = f"[f32; {count}]"
+    # Rust's mask3 scalar form copies the upper pairs from the accumulator.
+    upper = args[2] if mode == "mask3" else a
+    fallback = "0.0" if mode == "maskz" else "upper[i]"
+    setup = [f"let {var}: {lanes} = std::mem::transmute({v});"
+             for var, v in (("left", a), ("right", b), ("upper", upper))]
+    if mode == "mask" and not add:
+        setup.append(f"let merge: {lanes} = std::mem::transmute({merge});")
+        fallback = "merge[i]"
+    if add:
+        setup.append(f"let acc: {lanes} = std::mem::transmute({args[2]});")
+    instruction = "vfmaddcsh" if add else "vfmulcsh"
+    dst = "inout(xmm_reg) acc[i] => out[i]" if add else "out(xmm_reg) out[i]"
+    rounding = {4: "", 8: ", {{rn-sae}}", 9: ", {{rd-sae}}", 10: ", {{ru-sae}}", 11: ", {{rz-sae}}"}
+    suffix = rounding[choice[0] if choice else 4]
+    left, right = ("right", "left") if reverse else ("left", "right")
+    return f"""{{
+        {' '.join(setup)}
+        let mut out = upper;
+        for i in 0..{width} {{
+            if ({mask} >> i) & 1 == 0 {{
+                out[i] = {fallback};
+            }} else {{
+                std::arch::asm!("{instruction} {{0}}, {{1}}, {{2}}{suffix}",
+                    {dst}, in(xmm_reg) {left}[i], in(xmm_reg) {right}[i],
+                    options(nostack, nomem));
+            }}
+        }}
+        std::mem::transmute::<{lanes}, {result}>(out)
+    }}"""
+
+
+def program(features, found, portable_source, *, complex_reverse=None):
     # x86 stdarch may include half intrinsics even with portable f16 disabled.
     # Choose the input conversion from the actual signatures in this program.
     half = any(kind(t.split()[-1] if t.startswith("*") else t) == (16, True)
@@ -510,6 +565,8 @@ def program(features, found, portable_source):
                     lines.append(f"    let a{k}: {t} = r.get({bits}, {str(real).lower()});")
                     values.append(f"a{k}")
             call = f"{name}{given}({', '.join(values)})"
+            if complex_reverse is not None:
+                call = complex_reference(name, choice, result, values, complex_reverse)
             if result:
                 bits, real = kind(result)
                 lines += [f"    let x = {call};", f"    d.put(r, x, {bits}, {str(real).lower()});"]
@@ -603,7 +660,7 @@ def run(opts, title, features, found, skipped, source, stop=True):
         source = folder / "simd.rs"
         source.write_text(text)
 
-        def outcome(name, level, *flags, **env):
+        def outcome(name, level, *flags, source=source, cases=cases, **env):
             path = folder / name
             # The code generation units are declined or not each by itself.
             p = subprocess.run(["rustc", TOOLCHAIN, "-Awarnings", *NATIVE, f"-Copt-level={level}", "-Ccodegen-units=16", *flags, source, "-o", path],
@@ -626,13 +683,34 @@ def run(opts, title, features, found, skipped, source, stop=True):
         stock = outcome("stock", opts.stock)
         if stock is None:
             return False
+        allowed = {c: {stock[c]} for c in cases}
+        # Compare both implementations to independent scalar instructions.
+        # An order must explain every lane of all 60 calls, including masks.
+        complex_ops = {n: f for n, f in found.items() if COMPLEX_HALF.fullmatch(n)}
+        if complex_ops:
+            exact = {}
+            for reverse in (False, True):
+                text, names = program(features, complex_ops, "", complex_reverse=reverse)
+                path = folder / f"order{int(reverse)}.rs"
+                path.write_text(text)
+                expected = outcome(path.stem, opts.stock, source=path, cases=names)
+                if expected is None:
+                    return False
+                for c in names:
+                    exact.setdefault(c, set()).add(expected[c])
+            wrong = [c for c in names if stock[c] not in exact[c]]
+            if wrong:
+                tell(title, f"stock disagrees with both complex FP16 orders: {wrong[:12]}")
+                return False
+            allowed.update(exact)
+            print(f"{len(exact)} complex FP16 cases checked in both operand orders", flush=True)
         bad = False
         for level in opts.levels.split(","):
             got = outcome(f"stogir-{level}", level, f"-Zcodegen-backend={backend}", SG_ONLY="1")
             if got is None:
                 bad = True
                 continue
-            wrong = [c for c in cases if got[c] != stock[c]]
+            wrong = [c for c in cases if got[c] not in allowed[c]]
             bad |= bool(wrong)
             if wrong:
                 TOLD.append(f"{title} -O{level}: {len(wrong)} of {len(cases)} differ: {' '.join(wrong[:12])}")
