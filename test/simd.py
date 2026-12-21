@@ -45,7 +45,11 @@ impl Random {
         let top = 1u64 << (bits - 1);
         if real {
             let small = (x % 2001) as f64 / 8.0 - 125.0;
-            let of = |v: f64| match bits { 16 => (v as f16).to_bits() as u64, 32 => (v as f32).to_bits() as u64, _ => v.to_bits() };
+            let of = |v: f64| match bits {
+                HALF_INPUT
+                32 => (v as f32).to_bits() as u64,
+                _ => v.to_bits(),
+            };
             return match how % 8 {
                 0 => x & mask,
                 1 => [of(0.0), of(-0.0), of(f64::INFINITY), of(f64::NEG_INFINITY), of(f64::NAN), of(0.5), of(-1.5), of(1e30)][x as usize % 8],
@@ -103,7 +107,11 @@ impl Digest {
             let mut w = [0u8; 8];
             unsafe { std::ptr::copy_nonoverlapping(p.add(k * b), w.as_mut_ptr(), b) };
             let mut w = u64::from_le_bytes(w);
-            let nan = match bits { 16 => f16::from_bits(w as u16).is_nan(), 32 => f32::from_bits(w as u32).is_nan(), _ => f64::from_bits(w).is_nan() };
+            let nan = match bits {
+                16 => (w & 0x7fff) > 0x7c00,
+                32 => f32::from_bits(w as u32).is_nan(),
+                _ => f64::from_bits(w).is_nan(),
+            };
             if real && nan { w = 0x7ff8 }
             self.0 = (self.0 ^ w).wrapping_mul(0x9e3779b97f4a7c15).rotate_left(23);
         }
@@ -469,8 +477,13 @@ def index_of(name, args):
 
 
 def program(features, found, portable_source):
+    # x86 stdarch may include half intrinsics even with portable f16 disabled.
+    # Choose the input conversion from the actual signatures in this program.
+    half = any(kind(t.split()[-1] if t.startswith("*") else t) == (16, True)
+               for _, args, _, _ in found.values() for t in args)
+    prelude = PRELUDE.replace("HALF_INPUT", "16 => (v as f16).to_bits() as u64," if half else "")
     lines = [f"#![feature(f16, f16b, portable_simd, {', '.join(sorted(features))})]", "#![allow(internal_features, unused)]",
-             PRELUDE.replace("ARCH", "x86_64" if host.X64 else "aarch64"), portable_source]
+             prelude.replace("ARCH", "x86_64" if host.X64 else "aarch64"), portable_source]
     cases = []
     for name, (enabled, args, result, choices) in sorted(found.items()):
         for choice in choices:
@@ -508,6 +521,16 @@ def program(features, found, portable_source):
     lines += [f'    ("{c}", c{k}),' for k, c in enumerate(cases)]
     lines.append("""];
 fn main() {
+    // Only floating-point NaNs may lose their sign and payload.
+    let digest = |lane: u16, real| {
+        let mut d = Digest(1);
+        d.put(&Random(0, false), lane, 16, real);
+        d.0
+    };
+    assert_eq!(digest(0x7e00, true), digest(0xfc01, true));
+    assert_ne!(digest(0x7e00, false), digest(0xfc01, false));
+    assert_ne!(digest(0x7c00, true), digest(0xfc00, true));
+    assert_ne!(digest(0, true), digest(0x8000, true));
     let only = std::env::args().nth(1);
     for (name, f) in CASES {
         if only.as_ref().is_some_and(|o| o != name) { continue }
@@ -527,7 +550,8 @@ def main():
     parser.add_argument("--keep", help="a folder to leave the programs in")
     parser.add_argument("--arch", action="store_true", help="only std::arch")
     parser.add_argument("--portable", action="store_true", help="only std::simd")
-    parser.add_argument("--no-half", action="store_true", help="leave out those of 16-bit floats")
+    parser.add_argument("--no-half", action="store_true",
+                        help="omit half precision from portable SIMD and Arm tests, retaining supported x86 intrinsics")
     parser.add_argument("--files", default="", help="on x86-64, a regular expression for the files of std::arch wanted")
     parser.add_argument("--stock", default="3", help="the level stock is at")
     parser.add_argument("--much", type=int, default=3000, help="how much to say of what does not build")
@@ -577,8 +601,6 @@ def run(opts, title, features, found, skipped, source, stop=True):
         folder = Path(opts.keep or tmp)
         folder.mkdir(exist_ok=True)
         source = folder / "simd.rs"
-        if opts.no_half:
-            text = text.replace("16 => (v as f16).to_bits() as u64, ", "").replace("16 => f16::from_bits(w as u16).is_nan(), ", "")
         source.write_text(text)
 
         def outcome(name, level, *flags, **env):
