@@ -1,5 +1,6 @@
 //! What a debugger shows of these variables, optimized, is compared with what it
-//! shows where nothing is (variables.py): so each has values of its own.
+//! shows where nothing is (variables.py): so each has values of its own, and none is
+//! ever 0, which is what a debugger may show of what is nowhere (debug.py asks for that).
 use std::hint::black_box as opaque;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -28,8 +29,8 @@ fn totals(values: &[i64], bias: i64) -> (i64, i64, f64) {
     let mut sum = bias * 1001;
     let mut largest = i64::MIN + 77;
     let mut mean = 0.25f64;
-    for (index, value) in values.iter().enumerate() {
-        let weighted = value * (index as i64 + 3);
+    for (index, value) in (3i64..).zip(values) {
+        let weighted = value * index;
         sum += weighted;
         if weighted > largest {
             largest = weighted;
@@ -126,12 +127,12 @@ fn captured(limit: i64) -> i64 {
 
 #[inline(never)]
 fn table(rows: usize) -> i64 {
-    let mut cells = [[0i64; 4]; 4];
-    let mut filled = 0i64;
-    for row in 0..rows {
-        for column in 0..4 {
+    let mut cells = [[90_009i64; 4]; 4];
+    let mut filled = 80_021i64;
+    for row in 1..=rows {
+        for column in 1..=4 {
             let cell = (row * 4 + column) as i64 * 1009 + 70_001;
-            cells[row][column] = cell;
+            cells[row - 1][column - 1] = cell;
             filled += cell;
         }
     }
@@ -143,7 +144,7 @@ fn table(rows: usize) -> i64 {
 #[inline(never)]
 fn depth(left: u32, carried: u64) -> u64 {
     let next = carried.wrapping_mul(6_364_136_223).wrapping_add(u64::from(left));
-    if left == 0 {
+    if left == 1 {
         return next;
     }
     let below = depth(left - 1, next);
@@ -159,5 +160,5 @@ fn main() {
     let spilled = spill(opaque(101), opaque(202), opaque(303), opaque(404));
     let floats = real(opaque(2.75), opaque(6.5));
     println!("{sum} {spread} {mean} {end:?} {sizes:?} {spilled} {floats}");
-    println!("{} {} {}", captured(opaque(17)), table(opaque(4)), depth(opaque(5), 99));
+    println!("{} {} {}", captured(opaque(17)), table(opaque(4)), depth(opaque(6), 99));
 }

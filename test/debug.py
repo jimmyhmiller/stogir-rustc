@@ -181,15 +181,21 @@ def shown(folder, name, *how):
         raise SystemExit(f"The debugger did not go through {name}: {stops} stops, exit {status}")
     values = {}
     for _, line, path, raw, _ in rows:
-        # A part that is nowhere is shown as 0, and all of an enum's variants are shown.
-        if int(raw, 16) and "$variant" not in path and ".ty." not in path:
+        # No variable is ever 0 (below), so a 0 is wrong. But LLDB shows a part that is nowhere as
+        # 0 and does not say so: there a 0 is wrong of whole variables only, and that of parts is
+        # for GDB to find, which says so of both. All of an enum's variants are shown.
+        nowhere = host.MAC and "." in path and not int(raw, 16)
+        if not nowhere and "$variant" not in path and ".ty." not in path:
             values.setdefault((line, path), set()).add(raw)
     return values
 
 
 def partly(raw, true):
-    """Whether `raw` is the value `true`, or the words of it that are somewhere."""
-    return len(raw) == len(true) and all(raw[i:i + 16] in (true[i:i + 16], "0" * len(raw[i:i + 16])) for i in range(0, len(raw), 16))
+    """Whether `raw` is the value `true`; or, as LLDB shows one that is only in part somewhere, some words of it and 0."""
+    if raw == true or not host.MAC or len(raw) != len(true):
+        return raw == true
+    words = [(raw[i:i + 16], true[i:i + 16]) for i in range(0, len(raw), 16)]
+    return any(is_ == was and int(was, 16) for is_, was in words) and all(is_ == was or not int(is_, 16) for is_, was in words)
 
 
 # No variable has a value, optimized, that it never has where nothing is; and about
@@ -198,6 +204,9 @@ with tempfile.TemporaryDirectory(prefix="rustc-variables-", dir=build) as tmp:
     folder = Path(tmp)
     del env["SG_LOG"], env["SG_PHASES"]
     truth = shown(folder, "truth")
+    # (`iter` is the for loop's own, of what the library puts in it.)
+    if zero := [k for k, v in truth.items() if k[1].split(".")[0] != "iter" and any(not int(x, 16) for x in v)]:
+        raise SystemExit(f"variables.rs has to have no variable that is ever 0: {zero}")
     native = "-Zcodegen-backend=" + str(host.plugin(build))
     for level in range(4):
         out = folder / f"level-{level}.o"
@@ -207,7 +216,8 @@ with tempfile.TemporaryDirectory(prefix="rustc-variables-", dir=build) as tmp:
         if places == 0 or (level > 0 and told < 60):
             raise SystemExit(f"-O{level}: variables are somewhere in {told}% of the code they are of, by {places} places")
         print(f"-O{level}: variables are somewhere in {told}% of the code they are of, none in a register that a call there may write")
-    least = sum(map(len, shown(folder, "llvm", "-Copt-level=3").values())) * 9 // 10
+    # As many as there were when this was written, but for a few; and about as many as LLVM has.
+    least = max(200 if host.MAC else 160, sum(map(len, shown(folder, "llvm", "-Copt-level=3").values())) * 9 // 10)
     for how in (["-Copt-level=1"], ["-Copt-level=2"], ["-Copt-level=3"], ["-Copt-level=3", "-Clto=fat"]):
         found = shown(folder, "native", native, *how)
         wrong = {k: bad for k, v in found.items() if k in truth and (bad := {x for x in v if not any(partly(x, t) for t in truth[k])})}
