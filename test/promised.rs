@@ -188,6 +188,14 @@ pub struct Nothing;
 #[derive(Clone, Copy)]
 #[repr(C)]
 pub struct Wide { x: u128 }
+// AArch64's C has these two in a pair of registers that begins at an even one, as it has
+// 128 bits, though the first has none.
+#[derive(Clone, Copy)]
+#[repr(C, align(16))]
+pub struct Aligned { a: u64, b: u32 }
+#[derive(Clone, Copy)]
+#[repr(C)]
+pub union Either { a: u64, b: u128 }
 #[derive(Clone, Copy)]
 #[repr(transparent)]
 pub struct Only { x: u128 }
@@ -252,6 +260,10 @@ cases! {
     c_odd_wide [extern "C"] (a: u8 = 3, n: u128 = (1 << 70) | 5, b: u8 = 3, m: i128 = -6) -> () = ();
     c_in_only [extern "C"] (n: Only = Only { x: 7 }) -> Large = Large { x: [n.x as u64; 5] };
     c_in_array [extern "C"] (n: [u128; 1] = [1]) -> () = ();
+    aligned [] (n: Aligned = Aligned { a: 1, b: 2 }) -> Aligned = n;
+    c_aligned [extern "C"] (n: Aligned = Aligned { a: 1, b: 2 }) -> Aligned = n;
+    either [] (n: Either = Either { b: 3 }) -> () = ();
+    c_either [extern "C"] (n: Either = Either { b: 3 }) -> Large = Large { x: [unsafe { n.a }; 5] };
     c_records [extern "C"] (a: Wide = Wide { x: 8 }, b: WideAnd = WideAnd { a: 1, x: 2 }, c: Reals = Reals { a: 1., b: 2., c: 3. }, d: Mixed = Mixed { a: 1.5, b: 2 }, e: Large = Large { x: [1, 2, 3, 4, 5] }) -> Large = e;
     c_more_wide [extern "C"] (n: u128 = (1 << 70) | 5, m: u128 = (1 << 70) | 5, k: u128 = (1 << 70) | 5, l: u128 = (1 << 70) | 5, j: u128 = (1 << 70) | 5) -> u128 = n + j;
     c_vectors [extern "C"] (a: Half = half(), b: Full = full(), n: u128 = (1 << 70) | 5) -> Full = b;
