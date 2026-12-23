@@ -1,5 +1,6 @@
 """Verify DWARF sections, also linked, and live variables in native Rust frames, in LLDB on a Mac and elsewhere in GDB."""
 
+import json
 import os
 import re
 import subprocess
@@ -157,6 +158,13 @@ def none_in_what_a_call_writes(objects):
     return found
 
 
+def covered(path):
+    """In how much of the code of its scope a variable is said to be somewhere, in percent over them all. (How many
+    places are said tells nothing: one that goes on past a block may be said once or for each block.)"""
+    told = json.loads(run("llvm-dwarfdump", "--statistics", path))
+    return 100 * told["sum_all_variables(#bytes in parent scope covered by DW_AT_location)"] // told["sum_all_variables(#bytes in parent scope)"]
+
+
 def shown(folder, name, *how):
     """What the debugger shows of each variable of variables.rs, at every line it stops on."""
     binary, out = folder / name, folder / f"{name}.tsv"
@@ -195,9 +203,10 @@ with tempfile.TemporaryDirectory(prefix="rustc-variables-", dir=build) as tmp:
         out = folder / f"level-{level}.o"
         run("rustc", host.CHANNEL, native, "-g", "--edition=2021", f"-Copt-level={level}", "--emit=obj", root / "test/variables.rs", "-o", out)
         places = none_in_what_a_call_writes([out])
-        if places < (1 if level == 0 else 1000):
-            raise SystemExit(f"-O{level}: only {places} places of variables")
-        print(f"-O{level}: {places} places of variables, none in a register that a call there may write")
+        told = covered(out)
+        if places == 0 or (level > 0 and told < 60):
+            raise SystemExit(f"-O{level}: variables are somewhere in {told}% of the code they are of, by {places} places")
+        print(f"-O{level}: variables are somewhere in {told}% of the code they are of, none in a register that a call there may write")
     least = sum(map(len, shown(folder, "llvm", "-Copt-level=3").values())) * 9 // 10
     for how in (["-Copt-level=1"], ["-Copt-level=2"], ["-Copt-level=3"], ["-Copt-level=3", "-Clto=fat"]):
         found = shown(folder, "native", native, *how)
