@@ -261,6 +261,8 @@
 (defn position [(h u64) (bid u32)] (-> void) (cir/set-block! (f h) bid))
 (defn seldom [(h u64) (bid u32)] (-> void) (cir/mark-cold! (f h) bid))
 (defn arg [(h u64) (ty i64) (fl u32)] (-> u32) (cir/arg-flagged! (f h) ty (!= (& fl (: 256 u32)) 0) fl))
+;;; How many of the backend's parameters an argument of this type is, not passed as a copy.
+(defn parameters-in [(ty i64)] (-> i64) (a64/parameters-in ty (: 0 u32)))
 ;;; That argument `v` is the backend's parameter `at`, where an address can be promised
 ;;; something: said of another one, the promise is wrong code and nothing shows it.
 (defn counted-alike! [(h u64) (v u32) (at i64)] (-> void)
