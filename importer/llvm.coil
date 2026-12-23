@@ -250,6 +250,9 @@
     r))
 (defn rename! [(v (ptr LLVMOpaqueValue)) (name String)] (-> void)
   (let [text (kept-name name)] (LLVMSetValueName2 v text (cast u64 (len name))) (forget text)))
+(defn room-for-list [(b (ptr LLVMOpaqueBuilder)) (m (ptr LLVMOpaqueModule))] (-> (ptr LLVMOpaqueValue))
+  ; The largest there is, AArch64's record of 32 bytes.
+  (LLVMBuildAlloca b (LLVMVectorType (LLVMIntTypeInContext (LLVMGetModuleContext m) (: 64 u32)) (: 4 u32)) c""))
 (defn start-unnamed! [(b (ptr LLVMOpaqueBuilder)) (m (ptr LLVMOpaqueModule)) (room (ptr LLVMOpaqueValue))] (-> void)
   (let [(mut t) (LLVMTypeOf room)
         f (LLVMGetIntrinsicDeclaration m (intrinsic-number "llvm.va_start") (mut t) (: 1 u64))

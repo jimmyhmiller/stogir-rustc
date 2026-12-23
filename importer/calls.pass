@@ -24,6 +24,10 @@ const LAST = 64;
 # stack than the function's own (rt/graph.coil's CALL-MOVES).
 const MOVES = 128;
 
+# Whether a list of arguments without a name is a record of where they are, and not
+# just the address of the next.
+fn as-record?(s: ref[held::State]) -> bool = target::x64?() or to::elf?(s.h);
+
 const SIGNED = 0x8000;
 const RECORD-RESULT = 0x100;
 const UNNAMED = 0x200;

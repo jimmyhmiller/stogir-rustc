@@ -81,6 +81,29 @@ unsafe extern "C" fn unnamed_here(n: u32, half: f64, mut all: ...) -> f64 {
     sum * 1000.0 + unsafe { again.next_arg::<i64>() as f64 }
 }
 
+// With a vector of 256 bits, which has a register of its own there.
+#[target_feature(enable = "avx")]
+unsafe extern "C" fn unnamed_wide(n: u32, v: __m256d, x: f64, mut all: ...) -> f64 {
+    let mut again = all.clone();
+    let [a, b, c, d]: [f64; 4] = unsafe { std::mem::transmute(v) };
+    let mut sum = a + b * 2.0 + c * 4.0 + d * 8.0 + x;
+    for k in 0..n { sum += (k + 1) as f64 * if k % 2 == 0 { unsafe { all.next_arg::<u64>() as f64 } } else { unsafe { all.next_arg::<f64>() } }; }
+    sum * 1000.0 + unsafe { again.next_arg::<i64>() as f64 }
+}
+#[target_feature(enable = "avx")]
+unsafe extern "C" fn wide_of_unnamed(mut all: ...) -> __m256i { unsafe { std::mem::transmute([all.next_arg::<u64>(), all.next_arg::<u64>(), all.next_arg::<u64>(), all.next_arg::<f64>() as u64]) } }
+#[target_feature(enable = "avx")]
+unsafe fn wide_unnamed() {
+    unsafe {
+        let v = _mm256_setr_pd(1.0, 2.0, 3.0, hide(4.0));
+        println!("unnamed wide {} {}", unnamed_wide(2, v, 0.5, 1u64, 2.5f64),
+                 unnamed_wide(20, v, 0.25, 1u64, 2.5, 3u64, 4.5, 5u64, 6.5, 7u64, 8.5, 9u64, 10.5, 11u64, 12.5, 13u64, 14.5, 15u64, 16.5, 17u64, 18.5, 19u64, 20.5));
+        let f = hide(unnamed_wide as unsafe extern "C" fn(u32, __m256d, f64, ...) -> f64);
+        println!("through a pointer {}", f(3, v, 0.5, 1u64, 2.5f64, hide(3u64)));
+        println!("wide of unnamed {:?}", std::mem::transmute::<_, [u64; 4]>(wide_of_unnamed(11u64, 12u64, 13u64, 14.0f64)));
+    }
+}
+
 /// What the processor leaves on the stack for who handles an interrupt.
 #[repr(C)]
 struct Frame { at: u64, code: u64, flags: u64, stack: u64, data: u64 }
@@ -118,4 +141,5 @@ fn main() {
                  unnamed_here(20, 0.25, 1u64, 2.5, 3u64, 4.5, 5u64, 6.5, 7u64, 8.5, 9u64, 10.5, 11u64, 12.5, 13u64, 14.5, 15u64, 16.5, 17u64, 18.5, 19u64, 20.5));
     }
     println!("{:?} {:?}", caught(2), caught(9));
+    if is_x86_feature_detected!("avx") { unsafe { wide_unnamed() } }
 }

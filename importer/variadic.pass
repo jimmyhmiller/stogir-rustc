@@ -10,6 +10,7 @@ use "native.cir-ops" as cop;
 use "native-backend.target" as target;
 use "rustc.bridge" as to;
 use "rustc.calls" as calls;
+use "rustc.foreign" as foreign;
 use "rustc.held" as held;
 use "rustc.llvm" as llvm;
 use "rustc.memory" as memory;
@@ -17,8 +18,7 @@ use "rustc.memory" as memory;
 # How many registers of each kind take arguments, and the bytes of the record.
 fn whole-registers() -> i64 = if(target::x64?(), 6, 8);
 fn real-registers() -> i64 = 8;
-fn as-record?(s: ref[held::State]) -> bool = target::x64?() or to::elf?(s.h);
-fn list-bytes(s: ref[held::State]) -> i64 = choose { not(as-record?(s)) => 8; target::x64?() => 24; else => 32; };
+fn list-bytes(s: ref[held::State]) -> i64 = choose { not(calls::as-record?(s)) => 8; target::x64?() => 24; else => 32; };
 
 # How many of each the named ones are in. What is of several words is in registers
 # if all of it is.
@@ -45,9 +45,13 @@ fn taken-by-named(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> Taken {
   };
 }
 
-# After the named parameters: the rest of the registers, and where the rest is.
+# After the named parameters: the rest of the registers, and where the rest is. What is
+# only called by way of another function (foreign.pass) has the address of its list.
 fn parameters!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {
-  when(as-record?(s)) {
+  if(foreign::rest?(s, f), do { set s.variadic = to::arg(s.h, cop::T-I64, typed[u32](0)); }, own-parameters!(s, f));
+}
+fn own-parameters!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {
+  when(calls::as-record?(s)) {
     bind { named = taken-by-named(s, f); } {
       for k in range(named.whole, whole-registers()) { push!(borrow(s.unnamed-words), to::arg(s.h, cop::T-I64, typed[u32](0))); };
       for k in range(named.real, real-registers()) { push!(borrow(s.unnamed-words), to::arg(s.h, cop::T-V128, typed[u32](0))); };
@@ -58,8 +62,8 @@ fn parameters!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {
 }
 
 # As the function begins: the registers are kept, and the record made.
-fn received!(s: ref[held::State]) -> void {
-  when(as-record?(s)) {
+fn received!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {
+  when(calls::as-record?(s) and not(foreign::rest?(s, f))) {
     bind { whole = whole-registers() * 8; all = len(s.unnamed-words); } {
       bind { room = to::slot(s.h, whole + real-registers() * 16, 16); first = to::slot(s.h, list-bytes(s), 8); reals = real-registers() - (all - s.unnamed-whole); } {
         for k in range(0, s.unnamed-whole) { keep!(s, room, whole - 8 * (s.unnamed-whole - k), s.unnamed-words[k], 8); };
@@ -91,7 +95,7 @@ fn unnamed-list(s: ref[held::State]) -> u32 {
 # The argument a list is at, and the list moved past it: slots of 8 bytes. (What
 # reads a record is said in the program itself.)
 fn next-unnamed(s: ref[held::State], list-at: u32, t: u32) -> held::Held {
-  when(as-record?(s)) { held::fault!(s, "reading of a variable argument", llvm::nothing()); };
+  when(calls::as-record?(s)) { held::fault!(s, "reading of a variable argument", llvm::nothing()); };
   bind { at = to::loadmem(s.h, cop::T-I64, list-at, 0, 8, typed[i32](0)); } {
     bind { here = if(held::type-of-number(s, t).align <= 8, at, memory::word2(s, cop::OP-AND, cop::T-I64, to::offset(s.h, at, 15), held::number-word(s, 0 - 16))); } {
       bind { x = memory::loaded(s, t, here, 0); } {

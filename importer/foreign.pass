@@ -230,11 +230,12 @@ fn between(s: ref[held::State], type: ref[llvm::LLVMOpaqueType]) -> ref[llvm::LL
     for _k in range(0, n) { push!(borrow(were), gives); };
     when(n > 0) { llvm::LLVMGetParamTypes(type, element(borrow(were), 0)); };
     for t in were { add-types!(s, borrow(are), t); };
+    when(llvm::LLVMIsFunctionVarArg(type) != typed[i32](0)) { push!(borrow(are), pointer(s)); };
     bind { m = len(are); } {
       when(wide-type?(s, gives)) { add-types!(s, borrow(are), gives); };
       when(len(are) == 0) { push!(borrow(are), gives); };
       bind { r = llvm::LLVMFunctionType(if(wide-type?(s, gives), llvm::LLVMStructTypeInContext(llvm::LLVMGetModuleContext(s.module), element(borrow(are), min(m, len(are) - 1)), as[u32](pieces(s, gives)), typed[i32](0)), gives),
-                                        element(borrow(are), 0), as[u32](m), llvm::LLVMIsFunctionVarArg(type)); } {
+                                        element(borrow(are), 0), as[u32](m), typed[i32](0)); } {
         free!(borrow(were)); free!(borrow(are));
         r;
       };
@@ -247,7 +248,7 @@ fn given-itself!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], at: i64) ->
   when(calls::has?(f, s.numbers.attributes.byval, at)) { llvm::LLVMRemoveEnumAttributeAtIndex(f, as[u32](at), s.numbers.attributes.byval); };
 }
 # What has the name: it is given its arguments as it has to be, and gives them on.
-# Those without a name it has in order, and gives on where they are.
+# Those without a name it has as a list, and gives that on: its address, last of all.
 fn enter!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], how: u32, enters: ref[llvm::LLVMOpaqueValue], within: ref[llvm::LLVMOpaqueValue], type: ref[llvm::LLVMOpaqueType], inside: ref[llvm::LLVMOpaqueType]) -> void {
   bind { n = as[i64](llvm::LLVMCountParams(f)); build = builder-in(s, enters); more = llvm::LLVMIsFunctionVarArg(type) != typed[i32](0); var args = list[ref[llvm::LLVMOpaqueValue]]; } {
     bind { var at = 1; gives = llvm::LLVMGetReturnType(type); } {
@@ -266,9 +267,9 @@ fn enter!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], how: u32, enters: 
     llvm::say-value!(enters, "uwtable", UNWINDS);
     for k in range(0, n) { apart!(s, build, borrow(args), llvm::LLVMGetParam(enters, as[u32](k))); };
     when(more) {
-      bind { room = llvm::LLVMBuildAlloca(build, pointer(s), llvm::no-name()); } {
+      bind { room = llvm::room-for-list(build, beside(s)); } {
         llvm::start-unnamed!(build, beside(s), room);
-        push!(borrow(args), llvm::LLVMBuildLoad2(build, pointer(s), room, llvm::no-name()));
+        push!(borrow(args), room);
       };
     };
     bind { x = llvm::LLVMBuildCall2(build, inside, within, first-of(borrow(args)), as[u32](len(args)), llvm::no-name()); m = pieces(s, llvm::LLVMGetReturnType(type)); } {
@@ -287,6 +288,8 @@ fn enter!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], how: u32, enters: 
     free!(borrow(args));
   };
 }
+# Whether `f` is the rest of such a function: only what has its name calls it.
+fn rest?(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> bool = turned?(s, f) or (any k in range(0, len(s.wrapped)) : s.wrapped[k].function == f);
 # Whether `f` is what is left of such a function.
 fn turned?(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> bool = (any k in range(0, len(s.turned)) : s.turned[k].of == f);
 

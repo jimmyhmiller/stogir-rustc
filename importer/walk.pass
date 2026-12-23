@@ -536,7 +536,7 @@ fn received!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {
       free!(borrow(all));
     };
   };
-  when(s.variadic != held::NO-WORD) { variadic::received!(s); };
+  when(s.variadic != held::NO-WORD) { variadic::received!(s, f); };
 }
 
 fn body!(s: ref[held::State], d: ref[debug::Debug], f: ref[llvm::LLVMOpaqueValue]) -> void {
