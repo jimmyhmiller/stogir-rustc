@@ -38,6 +38,8 @@ macro_rules! every { ($($run:ident $lane:ident $signed:ident $mask:ident $n:lite
             for m in [p & q, p | q, p ^ q, !p] { asked(h, m, a, b) }
         }
         #[inline(never)] fn chosen(which: bool, a: V, b: V) -> V { if which { a } else { b + V::splat(3) } }
+        // The same without a branch, for which LLVM's `select` is given two whole vectors.
+        #[inline(never)] fn picked(which: bool, a: V, b: V) -> V { std::hint::select_unpredictable(which, a, b) }
         // Round a loop, so that what is carried is a vector.
         #[inline(never)] fn carried(list: &[[$lane; $n]]) -> V {
             let mut sum = V::splat(0);
@@ -59,6 +61,7 @@ macro_rules! every { ($($run:ident $lane:ident $signed:ident $mask:ident $n:lite
             masks(&mut h, all[0], all[2], a, b);
             masks(&mut h, all[7], all[8], b, a);
             lanes(&mut h, chosen(k % 3 == 0, a, b));
+            for which in [true, false] { lanes(&mut h, picked(black_box(which), a, b)) }
         }
         lanes(&mut h, carried(&list));
         h
