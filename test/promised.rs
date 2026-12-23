@@ -189,6 +189,9 @@ pub struct Nothing;
 #[repr(C)]
 pub struct Wide { x: u128 }
 #[derive(Clone, Copy)]
+#[repr(transparent)]
+pub struct Only { x: u128 }
+#[derive(Clone, Copy)]
 #[repr(C)]
 pub struct WideAnd { a: u8, x: u128 }
 #[derive(Clone, Copy)]
@@ -228,6 +231,7 @@ cases! {
     odd_wide [] (a: u8 = 3, n: u128 = (1 << 70) | 5, b: u8 = 3, m: u128 = (1 << 70) | 5) -> () = ();
     maybe_wide [] (n: Option<u128> = Some(4)) -> Option<u128> = n;
     in_record [] (n: Wide = Wide { x: 8 }, m: WideAnd = WideAnd { a: 1, x: 2 }) -> WideAnd = m;
+    in_only [] (n: Only = Only { x: 7 }) -> Only = n;
     in_array [] (n: [u128; 1] = [1], m: [u128; 2] = [1, 2]) -> [u128; 2] = m;
     in_pair [] (n: (u128, u8) = (1, 2), m: (u8, u128) = (1, 2)) -> (u128, u8) = n;
     half_real [] (a: f16 = 1.5) -> f16 = a;
@@ -246,6 +250,8 @@ cases! {
     located @track_caller [] (n: u128 = (1 << 70) | 5) -> u32 = std::panic::Location::caller().line() / 100000;
     c_wide [extern "C"] (n: u128 = (1 << 70) | 5) -> u128 = n;
     c_odd_wide [extern "C"] (a: u8 = 3, n: u128 = (1 << 70) | 5, b: u8 = 3, m: i128 = -6) -> () = ();
+    c_in_only [extern "C"] (n: Only = Only { x: 7 }) -> Large = Large { x: [n.x as u64; 5] };
+    c_in_array [extern "C"] (n: [u128; 1] = [1]) -> () = ();
     c_records [extern "C"] (a: Wide = Wide { x: 8 }, b: WideAnd = WideAnd { a: 1, x: 2 }, c: Reals = Reals { a: 1., b: 2., c: 3. }, d: Mixed = Mixed { a: 1.5, b: 2 }, e: Large = Large { x: [1, 2, 3, 4, 5] }) -> Large = e;
     c_more_wide [extern "C"] (n: u128 = (1 << 70) | 5, m: u128 = (1 << 70) | 5, k: u128 = (1 << 70) | 5, l: u128 = (1 << 70) | 5, j: u128 = (1 << 70) | 5) -> u128 = n + j;
     c_vectors [extern "C"] (a: Half = half(), b: Full = full(), n: u128 = (1 << 70) | 5) -> Full = b;
