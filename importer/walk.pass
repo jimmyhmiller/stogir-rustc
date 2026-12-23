@@ -502,7 +502,7 @@ fn never-call?(i: ref[llvm::LLVMOpaqueValue]) -> bool =
 fn false?(x: ref[llvm::LLVMOpaqueValue]) -> bool = llvm::LLVMGetValueKind(x) == llvm::LLVMConstantIntValueKind and llvm::LLVMConstIntGetZExtValue(x) == typed[u64](0);
 
 fn parameters!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {
-  for i in range(0, as[i64](llvm::LLVMCountParams(f))) {
+  bind { var at = 0; } { for i in range(0, as[i64](llvm::LLVMCountParams(f))) {
     bind { a = llvm::LLVMGetParam(f, as[u32](i)); var all = list[u32]; } {
       bind { t = held::llvm-type(s, llvm::LLVMTypeOf(a)); sign = attribute?(f, s.numbers.attributes.signext, i + 1); } {
         unless(calls::passable?(s, t)) { held::fault!(s, "parameter", a); };
@@ -514,11 +514,13 @@ fn parameters!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {
                                      as[u32](calls::flags-of(s, t, k, sign) | (calls::going-with(s, t, k) << 16)
                                              | if(attribute?(f, s.numbers.attributes.sret, i + 1), calls::RECORD-RESULT, 0))));
         });
+        when(held::kind(s, t) == held::K-POINTER) { to::counted-alike!(s.h, all[0], at); };
+        set at = at + calls::parameters-of(s, t);
         when(len(all) > 0) { held::values-set!(s, llvm::address-of(a), held::gather(s, t, span-of(all))); };
       };
       free!(borrow(all));
     };
-  };
+  }; };
   when(true?(llvm::LLVMIsFunctionVarArg(llvm::LLVMGlobalGetValueType(f)))) { variadic::parameters!(s, f); };
 }
 # Once there is a block for it: what came is made what it is held as.

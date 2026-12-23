@@ -564,6 +564,7 @@ with tempfile.TemporaryDirectory(prefix="rustc-test-", dir=build) as path:
         "references": check_rustc(tmp, "test/references.rs"),
         "choices": check_rustc(tmp, "test/choices.rs"),
         "vectors": check_rustc(tmp, "test/vectors.rs"),
+        "promised": check_rustc(tmp, "test/promised.rs"),
         "masks": check_rustc(tmp, "test/masks.rs", alone=True),
         "sure": check_rustc(tmp, "test/sure.rs", alone=True),
         "nans": check_rustc(tmp, "test/nans.rs", alone=True),

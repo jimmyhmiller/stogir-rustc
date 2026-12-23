@@ -8,6 +8,7 @@ use "rustc.beside" as beside;
 use "rustc.bridge" as to;
 use "rustc.builder-wire" as wire;
 use "rustc.builder" as builder;
+use "rustc.calls" as calls;
 use "rustc.constants" as constants;
 use "rustc.debug" as debug;
 use "rustc.metadata" as md;
@@ -241,7 +242,7 @@ fn promise!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {
             };
           };
         };
-        set at = at + held::words(s, t);
+        set at = at + calls::parameters-of(s, t);
       };
     };
     when((sole | lets-go) != typed[u64](0)) { to::promises(s.h, held::symbols-get(s, llvm::address-of(f)), sole, unwritten, lets-go, forgets); };

@@ -31,7 +31,7 @@ fn taken-by-named(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> Taken {
         unless(calls::elsewhere?(s, f, i + 1)) {
           while(k < held::words(s, t)) {
             bind { n = calls::going-with(s, t, k) + 1; is = calls::crosses-as(s, t, k); } {
-              bind { whole = choose { is == cop::T-I64 => n; is == cop::T-I128 => 2 * n; else => 0; }; } {
+              bind { whole = choose { is == cop::T-I64 or is == cop::T-I128 => n * calls::parameters-in(s, t, k); else => 0; }; } {
                 when(whole > 0 and r.whole + whole <= whole-registers()) { set r.whole = r.whole + whole; };
                 when(whole == 0 and r.real + n <= real-registers()) { set r.real = r.real + n; };
                 set k = k + n;

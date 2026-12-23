@@ -261,6 +261,12 @@
 (defn position [(h u64) (bid u32)] (-> void) (cir/set-block! (f h) bid))
 (defn seldom [(h u64) (bid u32)] (-> void) (cir/mark-cold! (f h) bid))
 (defn arg [(h u64) (ty i64) (fl u32)] (-> u32) (cir/arg-flagged! (f h) ty (!= (& fl (: 256 u32)) 0) fl))
+;;; That argument `v` is the backend's parameter `at`, where an address can be promised
+;;; something: said of another one, the promise is wrong code and nothing shows it.
+(defn counted-alike! [(h u64) (v u32) (at i64)] (-> void)
+  (let [bit (a64/address-parameter-bit (f h) v)]
+    (when (and (!= bit 0) (or (>= at 64) (!= bit (<< (: 1 u64) (cast u64 at)))))
+      (panic "the importer and the backend count a function's parameters differently"))))
 ;;; The flags of an address whose `bytes` bytes are passed as a copy on the stack.
 (defn copied-flags [(bytes i64) (align i64)] (-> u32) (cir/af-byval bytes align))
 (defn vaarea [(h u64)] (-> u32) (cir/arg-flagged! (f h) op/T-I64 false (| (cast u32 cir/AF-VARIADIC) (cir/af-byval 8 8))))

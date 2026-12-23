@@ -45,6 +45,13 @@ fn crosses-as(s: ref[held::State], t: u32, k: i64) -> i64 = let at = scalar-at(s
   short-vector?(s, at) => cop::T-F64;
   else => held::word-type(s, t, k);
 };
+# How many of the backend's parameters word `k` is, and all of a value: 128 bits as an
+# integer are two (adapter/machine.coil's params!), in a register for vectors one. What is
+# said of a parameter by its number is said of another one if this is not so.
+fn parameters-in(s: ref[held::State], t: u32, k: i64) -> i64 = if(crosses-as(s, t, k) == cop::T-I128, 2, 1);
+fn parameters-of(s: ref[held::State], t: u32) -> i64 = parameters-from(s, t, 0);
+fn parameters-from(s: ref[held::State], t: u32, k: i64) -> i64 =
+  if(k >= held::words(s, t), 0, parameters-in(s, t, k) + parameters-from(s, t, k + 1));
 # The scalar or vector that word `k` of a value is of.
 fn scalar-at(s: ref[held::State], t: u32, k: i64) -> u32 = let x = held::type-of-number(s, t) in choose {
   x.kind == held::K-ARRAY => scalar-at(s, x.element, k % held::words(s, x.element));
