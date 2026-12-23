@@ -506,7 +506,7 @@ fn parameters!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {
     bind { a = llvm::LLVMGetParam(f, as[u32](i)); var all = list[u32]; } {
       bind { t = held::llvm-type(s, llvm::LLVMTypeOf(a)); sign = attribute?(f, s.numbers.attributes.signext, i + 1); } {
         unless(calls::passable?(s, t)) { held::fault!(s, "parameter", a); };
-        if(attribute?(f, s.numbers.attributes.byval, i + 1),
+        if(attribute?(f, s.numbers.attributes.byval, i + 1) and not(foreign::given-itself?(s, f)),
            push!(borrow(all), to::arg(s.h, cop::T-I64, calls::copy-flags(s, llvm::LLVMGetEnumAttributeAtIndex(f, as[u32](i + 1), s.numbers.attributes.byval),
                                                                           llvm::LLVMGetEnumAttributeAtIndex(f, as[u32](i + 1), s.numbers.attributes.align)))),
         for k in range(0, held::words(s, t)) {

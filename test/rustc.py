@@ -90,6 +90,24 @@ def check_rustc(tmp, source, alone=False, like=None):
     return results
 
 
+def check_handed_over(tmp, source):
+    """A module that is refused is LLVM's to compile, as rustc made it: whatever was read
+    of it before, and changed for that, is as it was."""
+    results = {}
+    for level in ("0", "2"):
+        flags = ["rustc", channel, source, "-Awarnings", "-Zstack-protector=all", "-Copt-level=" + level, "-o", tmp / "over"]
+        execute(flags, base)
+        expected = execute([tmp / "over"], base)
+        p = subprocess.run([*map(str, flags), "-Zcodegen-backend=" + str(host.plugin(build))], env=dict(base, SG_REPORT="1"), capture_output=True, text=True)
+        if p.returncode or "Stogir declined" not in p.stderr:
+            raise SystemExit(f"{source} should have been refused at {level}, and built\n{p.stderr[-2000:]}")
+        if execute([tmp / "over"], base) != expected:
+            raise SystemExit(f"{source} at {level} is not what stock rustc makes once it is refused")
+        results[level] = len(expected.splitlines())
+    print(source, "handed over", results, flush=True)
+    return results
+
+
 def check_tails(tmp):
     """Calls that end a function, against the same by functions and calls like any others:
     LLVM cannot compile all of these on AArch64, and miscompiles some on x86-64."""
@@ -572,6 +590,7 @@ with tempfile.TemporaryDirectory(prefix="rustc-test-", dir=build) as path:
         "atomics": check_rustc(tmp, "test/atomics.rs"),
         "tails": check_tails(tmp),
         **{name.removesuffix(".rs"): check_rustc(tmp, "test/" + name) for name in SAID["assembly"]},
+        "handed over": {name: check_handed_over(tmp, "test/" + name) for name in SAID["assembly"] if name.startswith("conventions")},
         "smaller": check_smaller(tmp),
         "stops": check_stops(tmp),
         "wrong": check_wrong(tmp),

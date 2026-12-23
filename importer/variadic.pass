@@ -48,6 +48,7 @@ fn taken-by-named(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> Taken {
 # After the named parameters: the rest of the registers, and where the rest is. What is
 # only called by way of another function (foreign.pass) has the address of its list.
 fn parameters!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {
+  when(foreign::rest?(s, f) and not(calls::as-record?(s))) { held::fault!(s, "variable arguments by another convention where a list is an address", f); };
   if(foreign::rest?(s, f), do { set s.variadic = to::arg(s.h, cop::T-I64, typed[u32](0)); }, own-parameters!(s, f));
 }
 fn own-parameters!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {

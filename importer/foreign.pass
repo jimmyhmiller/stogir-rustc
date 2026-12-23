@@ -243,8 +243,11 @@ fn between(s: ref[held::State], type: ref[llvm::LLVMOpaqueType]) -> ref[llvm::LL
   };
 }
 # What is passed by value to who handles an interrupt is no copy: a change of it is one
-# of where the program goes on. So the rest has its address, as any other.
-fn given-itself!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], at: i64) -> void {
+# of where the program goes on. So the rest has its address, as any other. The module's
+# own function still says so: LLVM compiles that one, if this is not to.
+fn given-itself?(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> bool =
+  llvm::LLVMGetFunctionCallConv(f) == CONVENTION-INTERRUPT or (any k in range(0, len(s.turned)) : s.turned[k].of == f and s.turned[k].how == CONVENTION-INTERRUPT);
+fn no-copy!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], at: i64) -> void {
   when(calls::has?(f, s.numbers.attributes.byval, at)) { llvm::LLVMRemoveEnumAttributeAtIndex(f, as[u32](at), s.numbers.attributes.byval); };
 }
 # What has the name: it is given its arguments as it has to be, and gives them on.
@@ -254,10 +257,10 @@ fn enter!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], how: u32, enters: 
     bind { var at = 1; gives = llvm::LLVMGetReturnType(type); } {
       for k in range(0, n + 1) {
         llvm::same-of-function!(enters, f, k);
-        when(k > 0 and how == CONVENTION-INTERRUPT) { given-itself!(s, f, k); };
         # What is in pieces has nothing said of it.
         bind { m = pieces(s, if(k == 0, gives, llvm::LLVMTypeOf(llvm::LLVMGetParam(f, as[u32](max(k, 1) - 1))))); } {
           when(m == 1) { llvm::same-in-function!(within, if(k == 0, 0, at), f, k); };
+          when(k > 0 and how == CONVENTION-INTERRUPT) { no-copy!(s, within, at); };
           when(k > 0) { set at = at + m; };
         };
       };
