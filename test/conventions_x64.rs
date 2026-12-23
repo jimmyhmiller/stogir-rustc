@@ -81,7 +81,33 @@ unsafe extern "C" fn unnamed_here(n: u32, half: f64, mut all: ...) -> f64 {
     sum * 1000.0 + unsafe { again.next_arg::<i64>() as f64 }
 }
 
+/// What the processor leaves on the stack for who handles an interrupt.
+#[repr(C)]
+struct Frame { at: u64, code: u64, flags: u64, stack: u64, data: u64 }
+static mut SEEN: [u64; 3] = [0; 3];
+extern "x86-interrupt" fn looks(f: Frame) { unsafe { SEEN = [f.at, f.flags & 0x200, 0] } }
+/// Changes where the program goes on: after the instruction there, which has 7 bytes.
+extern "x86-interrupt" fn skips(mut f: Frame) { unsafe { let at = &raw mut f.at; SEEN[2] = f.stack; at.write_volatile(at.read_volatile() + 7) } }
+extern "x86-interrupt" fn told(mut f: Frame, error: u64) {
+    unsafe { SEEN[2] = error; let at = &raw mut f.at; at.write_volatile(at.read_volatile() + hide(7.0f64) as u64) }
+}
+/// Goes to `handler` as the processor does: 1 if the instruction it was to go back to
+/// was done, and what is left of two registers that calls may change.
+macro_rules! interrupted { ($handler:expr, $($error:literal)?) => { {
+    let (done, whole, real): (u64, u64, f64);
+    unsafe {
+        std::arch::asm!(
+            "mov {t}, rsp", "sub rsp, 256", "and rsp, -16", "mov {s:e}, ss", "push {s}", "push {t}", "pushfq", "mov {s:e}, cs", "push {s}",
+            "lea {s}, [rip + 2f]", "push {s}", $($error,)? "xor eax, eax", "jmp {h}", "2: mov rax, 1", "3:",
+            h = in(reg) $handler as *const () as usize, t = out(reg) _, s = out(reg) _, out("rax") done,
+            inout("r9") 77u64 => whole, inout("xmm3") 1.5f64 => real);
+    }
+    (done, whole, real)
+} } }
+
 fn main() {
+    println!("interrupts {:?} {:?} {:?}", interrupted!(looks,), interrupted!(skips,), interrupted!(told, "push 14"));
+    println!("{:?}", unsafe { let s = &raw const SEEN; ((*s)[0] != 0, (*s)[1], (*s)[2]) });
     let seed = hide(21);
     windows::all(seed); efi::all(seed); unix::all(seed); vectors::all(seed); plain::all(seed); system::all(seed);
     unsafe {
