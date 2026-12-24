@@ -48,6 +48,20 @@ given lacks(feature: name): test in rustc.features
 form of-avx(w: number, op: number): number            => 0x4000500 | op | (if w == 64 then 0x200000 else 0)
 rule [o O in shl 0x47, lshr 0x45] : o(x, n) when whole-int and width >= 32 and not lacks("avx2") => SIMD2(x, n, of-avx(width, O))
 rule ashr(x, n) when whole-int and width == 32 and not lacks("avx2") => SIMD2(x, n, of-avx(32, 0x46))
+# Otherwise lane by lane, unless all of them turn out to be shifted by one known number, as they are
+# once a function that shifts by a number it is given is put where it is called from: then by that.
+# (Of whole registers: what is above the lanes of a shorter vector is anything.)
+given lane-by-lane(n: node): value in rustc.held
+form low-word(n: value): value                        => lane-taken(n as lanes-of(n, 64), 0)
+form high-word(n: value): value                       => lane-taken(n as lanes-of(n, 64), 1)
+form one-count(low: value, high: value, w: number): value =>
+  and(icmp(ISCONST(low) as int(64), 0, ne), and(icmp(low, high, eq), icmp(low, mul(and(low, ones(w)), each-place(w)), eq)))
+rule [o C in shl 0x1F1, lshr 0x1D1, ashr 0x1E1] : o(x, n) when whole-int and optimized and width * lanes == 128 and (width == 16 or width == 32) =>
+  low = low-word(n) ;
+  select(one-count(low, high-word(n), width), SIMD2(x, VANY64(double-bits(and(low, ones(width)))), C + width / 32) as out, lane-by-lane(node))
+rule [o C in shl 0x1F3, lshr 0x1D3] : o(x, n) when whole-int and optimized and width * lanes == 128 and width == 64 =>
+  low = low-word(n) ;
+  select(and(icmp(ISCONST(low) as int(64), 0, ne), icmp(low, high-word(n), eq)), SIMD2(x, n, C) as out, lane-by-lane(node))
 
 form not-any(x)                                       => VXOR(x, each-half(-1))
 form bitwise(c, x, y)                                 => VOR(VAND(c, x), VANDNOT(c, y))

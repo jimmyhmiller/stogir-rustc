@@ -112,7 +112,43 @@ fn low(xs: [u32; 8]) -> i32 {
     }
 }
 
+// Every lane by one number, which is known only once the standard library's function is here: that is
+// one instruction, on any x86-64.
+#[inline(never)]
+fn known_shifts(x: __m128i) -> [__m128i; 8] {
+    unsafe {
+        [
+            _mm_slli_epi16::<3>(x),
+            _mm_slli_epi32::<11>(x),
+            _mm_slli_epi64::<45>(x),
+            _mm_srli_epi16::<15>(x),
+            _mm_srli_epi32::<1>(x),
+            _mm_srli_epi64::<63>(x),
+            _mm_srai_epi16::<7>(x),
+            _mm_srai_epi32::<31>(x),
+        ]
+    }
+}
+// By the lowest word of another vector: known and more than a lane has bits, or not known.
+#[inline(never)]
+fn counted_shifts(x: __m128i, n: i64) -> [__m128i; 12] {
+    unsafe {
+        let (n, over) = (_mm_cvtsi64_si128(n), _mm_cvtsi32_si128(70));
+        [
+            _mm_sll_epi16(x, n), _mm_sll_epi32(x, n), _mm_sll_epi64(x, n), _mm_srl_epi16(x, n), _mm_srl_epi32(x, n), _mm_srl_epi64(x, n),
+            _mm_sra_epi16(x, n), _mm_sra_epi32(x, n), _mm_sll_epi16(x, over), _mm_srl_epi64(x, over), _mm_sra_epi16(x, over), _mm_sra_epi32(x, over),
+        ]
+    }
+}
+
 fn main() {
+    for x in [0x8123_4567_89ab_cdef_7edc_ba98_f654_3210u128, 0x0001_8000_7fff_ffff_ffff_ffff_0000_0001] {
+        let x: __m128i = unsafe { std::mem::transmute(hide(x)) };
+        println!("{:x?}", unsafe { std::mem::transmute::<_, [u128; 8]>(known_shifts(x)) });
+        for n in [0, 5, 15, 16, 40, 64, i64::MIN] {
+            println!("{:x?}", unsafe { std::mem::transmute::<_, [u128; 12]>(counted_shifts(x, hide(n))) });
+        }
+    }
     let bytes: Vec<u8> = (0..200u32).map(|k| (k * 7 % 251) as u8).collect();
     for x in [0, 7, 100, 250, 251, 255] {
         assert_eq!(position(hide(&bytes), x), bytes.iter().position(|&y| y == x));

@@ -127,6 +127,9 @@ def check_features(tmp):
             wide = (wide or "%ymm" in code) and "vzeroupper" not in code
             if wide and re.search(r"\b(callq?|retq?)\b", code):
                 raise SystemExit(f"Upper halves are left in use at {level}: {line}\n{body}")
+        body = re.search(r"(?m)^[0-9a-f]+ <\w*12known_shifts\w*>:\n([^\n]+\n)+", asm).group()
+        if level in "23" and (apart := re.search(r"\b(pextr|pinsr|shl|shr|sar)\w*", body)):
+            raise SystemExit(f"Lanes are shifted one by one at {level}, by {apart.group()}\n{body}")
         if old:
             said = execute([old, "-cpu", "Nehalem", tmp / "features"], env)
             if not said or not results[level]["output"].startswith(said.strip()[:200]):
