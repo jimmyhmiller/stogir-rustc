@@ -217,7 +217,9 @@ with tempfile.TemporaryDirectory(prefix="rustc-variables-", dir=build) as tmp:
             raise SystemExit(f"-O{level}: variables are somewhere in {told}% of the code they are of, by {places} places")
         print(f"-O{level}: variables are somewhere in {told}% of the code they are of, none in a register that a call there may write")
     # As many as there were when this was written, but for a few; and about as many as LLVM has.
-    least = max(200 if host.MAC else 160, sum(map(len, shown(folder, "llvm", "-Copt-level=3").values())) * 9 // 10)
+    # (On x86-64 there were 8 more while each element's address was asked whether it is null: the
+    # debugger stopped at that, which is gone.)
+    least = max(200 if host.MAC else 155, sum(map(len, shown(folder, "llvm", "-Copt-level=3").values())) * 9 // 10)
     for how in (["-Copt-level=1"], ["-Copt-level=2"], ["-Copt-level=3"], ["-Copt-level=3", "-Clto=fat"]):
         found = shown(folder, "native", native, *how)
         wrong = {k: bad for k, v in found.items() if k in truth and (bad := {x for x in v if not any(partly(x, t) for t in truth[k])})}

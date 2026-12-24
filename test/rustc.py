@@ -255,7 +255,7 @@ def check_smaller(tmp):
             body = re.search(rf"(?m)^[0-9a-f]+ <{SAID['name']}{name}>:\n([^\n]+\n)+", asm).group()
             if body.count("memcpy") != copies:
                 raise SystemExit(f"{body.count('memcpy')} copies in {name} at -O{level}, not {copies}")
-        for name, asks in (("asked_reference", False), ("asked_inside", False), ("asked_anywhere", True), ("asked_maybe", True)):
+        for name, asks in (("asked_reference", False), ("asked_inside", False), ("asked_read", False), ("asked_vector", False), ("asked_read_maybe", True), ("asked_anywhere", True), ("asked_maybe", True)):
             body = re.search(rf"(?m)^[0-9a-f]+ <{SAID['name']}{name}>:\n([^\n]+\n)+", asm).group()
             if level != "1" and bool(re.search(r"\t(cmp|test|set|cset)", body)) != asks:
                 raise SystemExit(f"{name} {'does not ask' if asks else 'asks'} for null at -O{level} {more}:\n{body}")
