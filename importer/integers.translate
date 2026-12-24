@@ -124,6 +124,9 @@ form native(w: number): test                               => w == 8 or w == 16 
 given lacks(feature: name): test in rustc.features
 form lowest(x: word): word when lacks("bmi")               => SELECT(x, CTZ(x, 64), 64)
 form lowest(x: word): word                                 => CTZ(x, 64)
+# Where the function has SSE4.1 too, the backend counts (backend/counts.pass): what is counted
+# is often the true bytes of a comparison of vectors, which it can add up as bytes.
+form popcount(x: word): word when lacks("popcnt") and not lacks("sse4.1") => POPCNT(x, 64)
 form popcount(x: word): word when lacks("popcnt") =>
   a = SUB(x, AND(LSHR(x, 1), 0x5555555555555555)) ; b = ADD(AND(a, 0x3333333333333333), AND(LSHR(a, 2), 0x3333333333333333)) ;
   LSHR(MUL(AND(ADD(b, LSHR(b, 4)), 0x0F0F0F0F0F0F0F0F), 0x0101010101010101), 56)

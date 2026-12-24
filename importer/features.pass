@@ -2,12 +2,18 @@
 # the whole program, and a function can say more of its own, which it is called only
 # where that was asked for. So its body never goes where not all of that is said: what
 # it does could then be done before the question.
+#
+# A CPU's name says its features (cpus.coil, from LLVM's own), and a feature says the
+# ones it brings with it: +avx2 is +avx as well, and -avx takes away all that bring it.
+# LLVM, which makes the bridges to other code, reads both so; if this read them less,
+# the two would not agree on where a call's values are.
 
 library
 
 use "native-backend.target" as target;
 use "rustc.assembler" as text;
 use "rustc.bridge" as to;
+use "rustc.cpus" as cpus;
 use "rustc.held" as held;
 use "rustc.llvm" as llvm;
 
@@ -22,13 +28,13 @@ fn not-said?(s: ref[held::State], name: String) -> bool {
 
 # What the function `f` is of, before its body is read.
 fn begin!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {
-  bind { said = llvm::text-of(f, "target-features"); } {
+  bind { said = llvm::text-of(f, "target-features"); cpu = llvm::text-of(f, "target-cpu"); } {
     # What the program says, its functions say as well: those are not asked for.
     when(len(s.named-features) == 0) {
-      read!(s, s.features, true);
+      read!(s, s.cpu, s.features, true);
       for k in range(0, len(s.named-features)) { bind { x = element(address(s, named-features), k); } { set x.always = x.here; }; };
     };
-    when(not(said == s.said-features)) { read!(s, said, false); };
+    when(not(said == s.said-features and cpu == s.said-cpu)) { read!(s, cpu, said, false); };
     bind { var low = typed[u64](0); var high = typed[u64](0); } {
       for k in range(0, len(s.named-features)) {
         bind { x = element(address(s, named-features), k); } {
@@ -43,24 +49,58 @@ fn begin!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {
         };
       };
       set s.wide = target::x64?() and not(lacks(s, "avx"));
-      to::needs(s.h, low, high, lacks(s, "lzcnt"), not(target::x64?()) and not-said?(s, "lse"));
+      to::needs(s.h, low, high, lacks(s, "lzcnt"), lacks(s, "popcnt"), not(target::x64?()) and not-said?(s, "lse"),
+        target::x64?() and not(lacks(s, "sse4.1")), s.wide, s.wide and not(lacks(s, "avx2")),
+        target::x64?() and not(lacks(s, "bmi2")));
     };
   };
 }
-# Each that is said: `all` if it is for the whole program.
-fn read!(s: ref[held::State], said: String, all: bool) -> void {
+# Each that is said, the CPU's first: `all` if it is for the whole program.
+fn read!(s: ref[held::State], cpu: String, said: String, all: bool) -> void {
   for k in range(0, len(s.named-features)) { bind { x = element(address(s, named-features), k); } { set x.here = false; }; };
+  list!(s, cpus::features(cpu), all);
+  list!(s, said, all);
+  set s.said-features = said;
+  set s.said-cpu = cpu;
+}
+# A list as LLVM writes it, +a,-b: each in turn, so a later one undoes an earlier.
+fn list!(s: ref[held::State], said: String, all: bool) -> void {
   bind { var from = 0; } {
     while(from < len(said)) {
-      bind { to = text::past(said, from, 44); } {
-        when(text::at(said, from) == 43) {
-          bind { x = element(address(s, named-features), number!(s, text::piece(said, from + 1, to), all)); } { set x.here = true; };
-        };
+      bind { to = text::past(said, from, 44); name = text::piece(said, from + 1, to); } {
+        when(text::at(said, from) == 43) { add!(s, name, all); };
+        when(text::at(said, from) == 45) { remove!(s, name); };
         set from = to + 1;
       };
     };
   };
-  set s.said-features = said;
+}
+fn add!(s: ref[held::State], name: String, all: bool) -> void {
+  bind { k = number!(s, name, all); } {
+    unless(element(address(s, named-features), k).here) {
+      bind { x = element(address(s, named-features), k); } { set x.here = true; };
+      list!(s, cpus::implied(name), all);
+    };
+  };
+}
+# Without `name`, nothing that brings it is had either.
+fn remove!(s: ref[held::State], name: String) -> void {
+  for k in range(0, len(s.named-features)) {
+    bind { x = element(address(s, named-features), k); } {
+      when(x.here and (x.name == name or brings?(x.name, name, 0))) { set x.here = false; };
+    };
+  };
+}
+fn brings?(a: String, b: String, depth: i64) -> bool {
+  bind { said = cpus::implied(a); var from = 0; var found = false; } {
+    while(from < len(said) and not(found) and depth < 8) {
+      bind { to = text::past(said, from, 44); name = text::piece(said, from + 1, to); } {
+        when(name == b or brings?(name, b, depth + 1)) { set found = true; };
+        set from = to + 1;
+      };
+    };
+    found;
+  };
 }
 
 fn number!(s: ref[held::State], name: String, always: bool) -> i64 {

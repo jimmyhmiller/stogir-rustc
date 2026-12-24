@@ -43,6 +43,7 @@ rule icmp(x, y) when mask(x)                              => not-any(VANDNOT(y, 
 # Wider and narrower, a step at a time.
 rule [o in zext, sext] : o(x) when whole-int and whole-int(x) => o:out(o:ints(x, 2 * width(x))(x))
 rule trunc(x) when whole-int and whole-int(x)             => trunc:out(trunc:ints(x, width(x) / 2)(x))
+rule [o in zext, sext] : trunc(o(x)) when mask and mask(x)  => x
 rule trunc(lshr(x, const n)) when mask and whole-int(x) and n == width(x) - 1 => icmp(x, 0, slt)
 rule trunc(x) when mask and whole-int(x)                  => icmp(shl(x, width(x) - 1), 0, slt)
 rule [o in ptrtoint, inttoptr, ptrtoaddr] : o(x) when packed and packed(x) and width == width(x) => x as out

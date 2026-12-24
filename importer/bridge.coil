@@ -99,9 +99,10 @@
 (defn ask-machine [(h u64) (machine (ptr u8)) (has (fnptr (cc/NativeCc::C) [(ptr u8) (ptr i8)] bool))] (-> void)
   (set! (.machine (u h)) machine) (set! (.has (u h)) has))
 ;;; The features that the function at hand has and the whole program may not.
-(defn needs [(h u64) (low u64) (high u64) (no-lzcnt bool) (no-updates bool)] (-> void)
-  (set! (.needs-low (f h)) low) (set! (.needs-high (f h)) high) (set! (.no-lzcnt (f h)) no-lzcnt)
-  (set! (.no-updates (f h)) no-updates))
+(defn needs [(h u64) (low u64) (high u64) (no-lzcnt bool) (no-popcnt bool) (no-updates bool) (sse41 bool) (avx bool) (avx2 bool) (bmi2 bool)] (-> void)
+  (set! (.needs-low (f h)) low) (set! (.needs-high (f h)) high) (set! (.no-lzcnt (f h)) no-lzcnt) (set! (.no-popcnt (f h)) no-popcnt)
+  (set! (.no-updates (f h)) no-updates) (set! (.sse41 (f h)) sse41) (set! (.avx (f h)) avx) (set! (.avx2 (f h)) avx2)
+  (set! (.bmi2 (f h)) bmi2))
 ;;; What rustc promised of a function's parameters: see a64/module-promises!.
 (defn promises [(h u64) (s u32) (sole u64) (unwritten u64) (lets-go u64) (forgets u64)] (-> void)
   (when (>= (.level (u h)) 2) (a64/module-promises! (.module (u h)) s sole unwritten lets-go forgets)))

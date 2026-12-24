@@ -43,6 +43,12 @@ rule lshr(x, const n) when whole-int and n < width    => right(x, width, n)
 rule ashr(x, const n) when whole-int and n < width and (width == 16 or width == 32) => right-signed(x, width, n)
 rule ashr(x, const n) when whole-int and n < width    => sign = 1 << (width - 1 - n) ; sub(xor(lshr(x, n), sign), sign)
 
+# By as much as the same lane of the other says, which AVX2 has for lanes of 32 and 64 bits.
+given lacks(feature: name): test in rustc.features
+form of-avx(w: number, op: number): number            => 0x4000500 | op | (if w == 64 then 0x200000 else 0)
+rule [o O in shl 0x47, lshr 0x45] : o(x, n) when whole-int and width >= 32 and not lacks("avx2") => SIMD2(x, n, of-avx(width, O))
+rule ashr(x, n) when whole-int and width == 32 and not lacks("avx2") => SIMD2(x, n, of-avx(32, 0x46))
+
 form not-any(x)                                       => VXOR(x, each-half(-1))
 form bitwise(c, x, y)                                 => VOR(VAND(c, x), VANDNOT(c, y))
 form widened-mask(x, w: number, m: number) when w == m => x
@@ -50,6 +56,9 @@ form widened-mask(x, w, m)                            => widened-mask(by-turns(x
 form narrowed-mask(x, m: number, w: number) when m == w => x
 form narrowed-mask(x, m, w) when m == 64              => narrowed-mask(in-order32(x, 0x88), 32, w)
 form narrowed-mask(x, m, w)                           => narrowed-mask(SIMD2(x, x, wholes(if m == 32 then 0x6B else 0x63)), m / 2, w)
+
+# The low bit of each byte. (Bytes are not shifted, and backend/masks.pass knows this one.)
+rule trunc(x) when mask and whole-int(x) and width(x) == 8 => ones = each-half(0x0101010101010101) ; widened-mask(VCEQ8(VAND(x, ones), ones), 8, mask-lane)
 
 form equal(x, y, w: number) when w == 8               => VCEQ8(x, y)
 form equal(x, y, w) when w == 16                      => VCEQ16(x, y)

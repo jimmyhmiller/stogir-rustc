@@ -186,10 +186,38 @@ fn indexed-address(s: ref[held::State], n: ref[held::Node], lane: i64) -> u32 {
 fn ends-slot(s: ref[held::State], n: ref[held::Node]) -> bool = to::on-stack?(s.h, held::word-at(s, held::operand(s, n, 0), 0));
 
 # Room on the stack: the function's if its size is known, and a local's if not.
+# Whether nothing can tell where `v`, an address on the stack, is: it is only loaded
+# from, stored to, copied, filled, moved by a constant or not, or said to live.
+# Its loads and stores need no alignment here, so then neither does it, and room
+# aligned to 16 is as good: room aligned more is found by masking an address,
+# which leaves nothing to take apart or to hold in registers.
+fn unseen?(v: ref[llvm::LLVMOpaqueValue], depth: i64) -> bool {
+  bind { var u = llvm::LLVMGetFirstUse(v); var r = depth < 4; } {
+    while(r and not(llvm::no-use?(u))) {
+      bind { i = llvm::LLVMGetUser(u); } {
+        set r = llvm::LLVMGetValueKind(i) == llvm::LLVMInstructionValueKind and choose {
+          llvm::LLVMGetInstructionOpcode(i) == llvm::LLVMLoad => true;
+          llvm::LLVMGetInstructionOpcode(i) == llvm::LLVMStore => llvm::LLVMGetOperand(i, typed[u32](0)) != v;
+          llvm::LLVMGetInstructionOpcode(i) == llvm::LLVMGetElementPtr => llvm::LLVMGetOperand(i, typed[u32](0)) == v and unseen?(i, depth + 1);
+          llvm::LLVMGetInstructionOpcode(i) == llvm::LLVMCall => bind { f = llvm::LLVMGetCalledValue(i); } {
+            llvm::LLVMGetValueKind(f) == llvm::LLVMFunctionValueKind and bind { name = llvm::name-text(f); } {
+              llvm::starts?(name, "llvm.memcpy.") or llvm::starts?(name, "llvm.memmove.") or llvm::starts?(name, "llvm.memset.")
+                or llvm::starts?(name, "llvm.lifetime.");
+            };
+          };
+          else => false;
+        };
+      };
+      set u = llvm::LLVMGetNextUse(u);
+    };
+    r;
+  };
+}
 fn room(s: ref[held::State], n: ref[held::Node]) -> held::Held {
   bind {
     t = held::llvm-type(s, llvm::LLVMGetAllocatedType(n.inst));
-    align = as[i64](llvm::LLVMGetAlignment(n.inst));
+    said = as[i64](llvm::LLVMGetAlignment(n.inst));
+    align = if(said > 16 and unseen?(n.inst, 0), 16, said);
     count = llvm::LLVMGetOperand(n.inst, typed[u32](0));
   } {
     bind { each = held::type-of-number(s, t).bytes; } {

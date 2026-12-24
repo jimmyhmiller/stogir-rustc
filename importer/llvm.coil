@@ -46,7 +46,7 @@
   LLVMGetAttributeCountAtIndex LLVMGetAttributesAtIndex LLVMIsStringAttribute LLVMGetEnumAttributeKind LLVMGetEnumAttributeValue LLVMGetTypeAttributeValue
   LLVMGetStringAttributeKind LLVMGetStringAttributeValue LLVMTailCallKindMustTail LLVMHasPrefixData LLVMHasPrologueData LLVMGetGC
   LLVMAppendingLinkage LLVMCommonLinkage LLVMAvailableExternallyLinkage LLVMGetNamedMetadata LLVMInlineAsmValueKind LLVMInstructionValueKind LLVMNoUnnamedAddr LLVMGlobalUnnamedAddr
-  LLVMGetMaskValue LLVMGetNumMaskElements
+  LLVMGetMaskValue LLVMGetNumMaskElements LLVMInsertElement
   LLVMGetInstructionParent LLVMGetEntryBasicBlock LLVMGetBasicBlockParent
   LLVMGetNumIndices LLVMGetIndices LLVMGetSwitchCaseValue LLVMGetSwitchDefaultDest
   LLVMGetCalledValue LLVMGetNumArgOperands LLVMGetCalledFunctionType LLVMCountParamTypes LLVMGetInstructionCallConv
@@ -142,6 +142,7 @@
 (defn kept-name [(name String)] (-> (ptr i8)) (str/to-cstr (malloc-allocator) name))
 (defn no-name [] (-> (ptr i8)) c"")
 (defn as-text [(name (ptr i8))] (-> String) (str/from-cstr name))
+;;; The machine this runs on, for a CPU named "native": its LLVM name, and its features.
 ;;; C's copy of text, which nothing reads any more.
 (defn forget [(text (ptr i8))] (-> void)
   (String::free! (malloc-allocator) (str/from-cstr text)))

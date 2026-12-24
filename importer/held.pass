@@ -204,6 +204,7 @@ record State {
   features: String = "";
   named-features: list[Feature];
   said-features: String = "";
+  said-cpu: String = "";
   feature-bits: i64;
   embedded: object::Object = object::object();
   asides: list[Aside];
@@ -551,16 +552,48 @@ fn operand-type(s: ref[State], n: ref[Node], k: i64) -> u32 =
 
 # An operand that is a number known now, or the same one in every lane.
 fn constant?(s: ref[State], n: ref[Node], k: i64) -> bool =
-  (made?(n) or llvm::LLVMIsConstant(llvm::LLVMGetOperand(n.inst, as[u32](k))) != typed[i32](0)) and known?(s, operand(s, n, k));
+  if(made?(n), known?(s, operand(s, n, k)), spread?(s, llvm::LLVMGetOperand(n.inst, as[u32](k)), 0));
+# LLVM's own constant known in every lane, or one an instruction spreads to every lane: a
+# number put in a vector's first lane and shuffled to all of them, or two such combined.
+fn spread?(s: ref[State], v: ref[llvm::LLVMOpaqueValue], depth: i64) -> bool = choose {
+  llvm::LLVMIsConstant(v) != typed[i32](0) => constant-value?(s, v);
+  depth > 4 or llvm::LLVMGetValueKind(v) != llvm::LLVMInstructionValueKind or not(knowable?(s, llvm-type(s, llvm::LLVMTypeOf(v)))) => false;
+  else => let op = llvm::LLVMGetInstructionOpcode(v) in choose {
+    op == llvm::LLVMShuffleVector => first-everywhere?(v) and first-put?(s, llvm::LLVMGetOperand(v, typed[u32](0)));
+    combined?(op) => spread?(s, llvm::LLVMGetOperand(v, typed[u32](0)), depth + 1) and spread?(s, llvm::LLVMGetOperand(v, typed[u32](1)), depth + 1);
+    else => false;
+  };
+};
+fn combined?(op: i32) -> bool =
+  op == llvm::LLVMAnd or op == llvm::LLVMOr or op == llvm::LLVMXor or op == llvm::LLVMAdd or op == llvm::LLVMSub;
+fn first-everywhere?(v: ref[llvm::LLVMOpaqueValue]) -> bool =
+  all k in range(0, as[i64](llvm::LLVMGetNumMaskElements(v))) : llvm::LLVMGetMaskValue(v, as[u32](k)) == typed[i32](0);
+fn first-put?(s: ref[State], v: ref[llvm::LLVMOpaqueValue]) -> bool =
+  llvm::LLVMGetValueKind(v) == llvm::LLVMInstructionValueKind and llvm::LLVMGetInstructionOpcode(v) == llvm::LLVMInsertElement
+    and first-lane?(llvm::LLVMGetOperand(v, typed[u32](2))) and constant-value?(s, llvm::LLVMGetOperand(v, typed[u32](1)));
+fn first-lane?(k: ref[llvm::LLVMOpaqueValue]) -> bool =
+  llvm::LLVMGetValueKind(k) == llvm::LLVMConstantIntValueKind and llvm::LLVMConstIntGetZExtValue(k) == typed[u64](0);
+fn constant-value?(s: ref[State], x: ref[llvm::LLVMOpaqueValue]) -> bool = llvm::LLVMIsConstant(x) != typed[i32](0) and known?(s, value(s, x));
+# The number in each lane of what `spread?` accepts.
+fn spread(s: ref[State], v: ref[llvm::LLVMOpaqueValue]) -> i64 =
+  let op = llvm::LLVMGetInstructionOpcode(v) in choose {
+    llvm::LLVMIsConstant(v) != typed[i32](0) => known(s, value(s, v));
+    op == llvm::LLVMShuffleVector => spread(s, llvm::LLVMGetOperand(llvm::LLVMGetOperand(v, typed[u32](0)), typed[u32](1)));
+    else => combine(op, spread(s, llvm::LLVMGetOperand(v, typed[u32](0))), spread(s, llvm::LLVMGetOperand(v, typed[u32](1))),
+                    width(s, llvm-type(s, llvm::LLVMTypeOf(v))));
+  };
+fn combine(op: i32, a: i64, b: i64, w: i64) -> i64 =
+  as[i64](low-bits(as[u64](choose { op == llvm::LLVMAnd => a & b; op == llvm::LLVMOr => a | b; op == llvm::LLVMXor => a ^ b;
+                                    op == llvm::LLVMAdd => a + b; else => a - b; }), w));
 fn same?(s: ref[State], n: ref[Node], j: i64, k: i64) -> bool =
   if(made?(n), given-operand(n, j).at == given-operand(n, k).at, llvm::LLVMGetOperand(n.inst, as[u32](j)) == llvm::LLVMGetOperand(n.inst, as[u32](k)));
-fn constant(s: ref[State], n: ref[Node], k: i64) -> i64 = known(s, operand(s, n, k));
-fn known?(s: ref[State], x: Held) -> bool = let t = x.type in choose {
-  none?(x) => false;
-  width(s, t) > 64 or words(s, t) == 0 or (not(integer(s, t)) and not(real(s, t))) => false;
-  vector(s, t) and not(packed(s, t)) and not(mask(s, t)) => false;
-  else => (all k in range(0, words(s, t)) : same-lanes?(s, t, word-at(s, x, k), word-at(s, x, 0)));
-};
+fn constant(s: ref[State], n: ref[Node], k: i64) -> i64 =
+  if(made?(n), known(s, operand(s, n, k)), spread(s, llvm::LLVMGetOperand(n.inst, as[u32](k))));
+fn known?(s: ref[State], x: Held) -> bool =
+  not(none?(x)) and knowable?(s, x.type) and (all k in range(0, words(s, x.type)) : same-lanes?(s, x.type, word-at(s, x, k), word-at(s, x, 0)));
+# Of a type whose values can be one number known in every lane.
+fn knowable?(s: ref[State], t: u32) -> bool =
+  width(s, t) <= 64 and words(s, t) != 0 and (integer(s, t) or real(s, t)) and (not(vector(s, t)) or packed(s, t) or mask(s, t));
 fn same-lanes?(s: ref[State], t: u32, w: u32, first: u32) -> bool = let x = cir::val(s.f, w), y = cir::val(s.f, first) in
   as[i64](x.op) == cop::OP-CONST
     and (not(vector(s, t)) or (x.imm == y.imm and x.imm2 == repeated-in-word(s, t, y) and (lanes(s, t) * lane-bits(s, t) < 128 or x.imm == x.imm2)
