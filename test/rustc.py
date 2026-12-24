@@ -5,6 +5,7 @@ import collections
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -105,6 +106,32 @@ def check_handed_over(tmp, source):
             raise SystemExit(f"{source} at {level} is not what stock rustc makes once it is refused")
         results[level] = len(expected.splitlines())
     print(source, "handed over", results, flush=True)
+    return results
+
+
+def check_features(tmp):
+    """Functions that ask for more than the program has, and what is between them and the rest.
+    Where one uses 32-byte registers, what it leaves or calls finds the upper halves clean. On a
+    processor without AVX, if QEMU is here to be one, no such instruction may come to be run."""
+    source, old = "test/features_x64.rs", shutil.which("qemu-x86_64")
+    results = check_rustc(tmp, source)
+    for level in ("0", "2", "3", "s"):
+        flags = ["rustc", channel, source, "-Awarnings", "-Copt-level=" + level, "-o", tmp / "features"]
+        env = dict(base, SG_ONLY="1")
+        execute([*flags, "-Zcodegen-backend=" + str(host.plugin(build))], env)
+        asm = execute(["llvm-objdump", "--no-show-raw-insn", "-d", tmp / "features"], base)
+        body = re.search(r"(?m)^[0-9a-f]+ <\w*10over_calls\w*>:\n([^\n]+\n)+", asm).group()
+        wide = False
+        for line in body.splitlines()[1:]:
+            code = line.split(":", 1)[1]
+            wide = (wide or "%ymm" in code) and "vzeroupper" not in code
+            if wide and re.search(r"\b(callq?|retq?)\b", code):
+                raise SystemExit(f"Upper halves are left in use at {level}: {line}\n{body}")
+        if old:
+            said = execute([old, "-cpu", "Nehalem", tmp / "features"], env)
+            if not said or not results[level]["output"].startswith(said.strip()[:200]):
+                raise SystemExit(f"{source} at {level} says otherwise without AVX:\n{said}")
+    print(source, "without AVX" if old else "with no QEMU to be a processor without AVX", flush=True)
     return results
 
 
@@ -590,6 +617,7 @@ with tempfile.TemporaryDirectory(prefix="rustc-test-", dir=build) as path:
         "atomics": check_rustc(tmp, "test/atomics.rs"),
         "tails": check_tails(tmp),
         **{name.removesuffix(".rs"): check_rustc(tmp, "test/" + name) for name in SAID["assembly"]},
+        **({"features": check_features(tmp)} if SAID["source"] == "x64" else {}),
         "handed over": {name: check_handed_over(tmp, "test/" + name) for name in SAID["assembly"] if name.startswith("conventions")},
         "smaller": check_smaller(tmp),
         "stops": check_stops(tmp),
