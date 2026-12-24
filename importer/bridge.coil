@@ -289,6 +289,8 @@
   v)
 (defn loadmem [(h u64) (ty i64) (ptrv u32) (off i64) (n i64) (vol i32)] (-> u32)
   (let [v (cir/load-mem! (f h) ty ptrv off n false)] (when (!= vol 0) (cir/mark-volatile! (f h) v)) v))
+;;; Word `v`, just read, said to be an address and not null (cir/README.md, grant bit 4).
+(defn never-null [(h u64) (v u32)] (-> u32) (cir/access! (f h) v 1 1 0 8 16) v)
 (defn storemem [(h u64) (ptrv u32) (v u32) (off i64) (n i64) (vol i32)] (-> void)
   (let [st (cir/store-mem! (f h) ptrv v off n)] (when (!= vol 0) (cir/mark-volatile! (f h) st)) (do)))
 (defn emit [(h u64) (code i64) (ty i64) (x u32) (y u32) (z u32) (imm i64) (imm2 i64)] (-> u32)

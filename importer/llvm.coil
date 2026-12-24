@@ -60,7 +60,8 @@
   LLVMLookupIntrinsicID LLVMGetRawDataValues LLVMConstantDataArrayValueKind LLVMConstantDataVectorValueKind
   LLVMGetFunctionCallConv LLVMConstantAggregateZeroValueKind
   LLVMOpaqueMetadata LLVMMetadataAsValue LLVMValueAsMetadata LLVMGetMDString LLVMGetNamedMetadataNumOperands LLVMGetNamedMetadataOperands LLVMOpaqueDbgRecord LLVMGetFirstDbgRecord
-  LLVMGetNextDbgRecord LLVMDbgRecordGetKind LLVMDbgRecordGetDebugLoc LLVMDbgVariableRecordGetValue LLVMDbgVariableRecordGetVariable LLVMDbgVariableRecordGetExpression LLVMDbgRecordLabel LLVMDbgRecordDeclare LLVMDbgRecordValue LLVMGlobalCopyAllMetadata LLVMValueMetadataEntriesGetKind LLVMValueMetadataEntriesGetMetadata LLVMDisposeValueMetadataEntries LLVMConstIntOfStringAndSize])
+  LLVMGetNextDbgRecord LLVMDbgRecordGetKind LLVMDbgRecordGetDebugLoc LLVMDbgVariableRecordGetValue LLVMDbgVariableRecordGetVariable LLVMDbgVariableRecordGetExpression LLVMDbgRecordLabel LLVMDbgRecordDeclare LLVMDbgRecordValue LLVMGlobalCopyAllMetadata LLVMValueMetadataEntriesGetKind LLVMValueMetadataEntriesGetMetadata LLVMDisposeValueMetadataEntries LLVMConstIntOfStringAndSize
+  LLVMHasMetadata LLVMGetMetadata LLVMGetMDKindID])
 (cimport "llvm-c/Target.h" :use [LLVMGetModuleDataLayout LLVMABISizeOfType LLVMStoreSizeOfType LLVMOffsetOfElement LLVMABIAlignmentOfType])
 (cimport "llvm-c/DebugInfo.h" :use [LLVMGetMetadataKind LLVMGetDINodeTag LLVMGetSubprogram LLVMInstructionGetDebugLoc
   LLVMDILocationGetLine LLVMDILocationGetColumn LLVMDILocationGetScope LLVMDILocationGetInlinedAt LLVMDIScopeGetFile
@@ -169,6 +170,13 @@
   (let [text (kept-name name) kind (LLVMGetEnumAttributeKindForName text (cast u64 (len name)))]
     (forget text)
     kind))
+;;; And for a kind of what may be attached to an instruction.
+(defn attachment [(name String)] (-> u32)
+  (let [text (kept-name name) kind (LLVMGetMDKindID text (cast u32 (len name)))]
+    (forget text)
+    kind))
+(defn attached? [(i (ptr LLVMOpaqueValue)) (kind u32)] (-> bool)
+  (and (!= (LLVMHasMetadata i) (: 0 i32)) (!= (LLVMGetMetadata i kind) (cast (ptr LLVMOpaqueValue) 0))))
 ;;; What of a function's says only what may be relied on, or is done here. Any
 ;;; other is a promise to its author that would be broken without a word.
 (const UNDERSTOOD ["allockind" "allocsize" "alwaysinline" "cold" "convergent" "hot" "inlinehint" "memory" "minsize" "mustprogress" "nocallback"
