@@ -106,6 +106,9 @@
 ;;; What rustc promised of a function's parameters: see a64/module-promises!.
 (defn promises [(h u64) (s u32) (sole u64) (unwritten u64) (lets-go u64) (forgets u64)] (-> void)
   (when (>= (.level (u h)) 2) (a64/module-promises! (.module (u h)) s sole unwritten lets-go forgets)))
+;;; Those that are never null.
+(defn present [(h u64) (s u32) (which u64)] (-> void)
+  (when (>= (.level (u h)) 2) (a64/module-present! (.module (u h)) s which)))
 (defn section [(h u64) (segment (ptr i8)) (name (ptr i8)) (flags u32)] (-> i64)
   (let [id (len (.sects (a h)))]
     (push! (mut (.sects (a h)))
@@ -280,6 +283,10 @@
 (defn varread [(h u64) (var u32)] (-> u32) (cir/use-var! (f h) var))
 (defn varwrite [(h u64) (var u32) (blk u32) (v u32)] (-> void) (cir/write-var! (f h) var blk v))
 (defn offset [(h u64) (ptrv u32) (add i64)] (-> u32) (cir/addi! (f h) ptrv add))
+;;; `v`, an address made of `base`, said to be inside the object that is in unless SAID is 0.
+(defn inside [(h u64) (v u32) (base u32) (said i64)] (-> u32)
+  (when (and (!= said 0) (!= v base)) (cir/say-inside! (f h) v))
+  v)
 (defn loadmem [(h u64) (ty i64) (ptrv u32) (off i64) (n i64) (vol i32)] (-> u32)
   (let [v (cir/load-mem! (f h) ty ptrv off n false)] (when (!= vol 0) (cir/mark-volatile! (f h) v)) v))
 (defn storemem [(h u64) (ptrv u32) (v u32) (off i64) (n i64) (vol i32)] (-> void)

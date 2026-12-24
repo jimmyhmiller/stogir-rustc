@@ -91,6 +91,8 @@ record Attributes {
   readonly: u32 = llvm::attribute("readonly");
   readnone: u32 = llvm::attribute("readnone");
   captures: u32 = llvm::attribute("captures");
+  nonnull: u32 = llvm::attribute("nonnull");
+  dereferenceable: u32 = llvm::attribute("dereferenceable");
   dead-on-return: u32 = llvm::attribute("dead_on_return");
   naked: u32 = llvm::attribute("naked");
 }

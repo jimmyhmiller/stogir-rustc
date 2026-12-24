@@ -229,7 +229,7 @@ def check_instructions(objects):
 
 
 def check_smaller(tmp):
-    """Copies and functions that optimizing leaves out, and those it has to keep."""
+    """Copies, functions and tests for null that optimizing leaves out, and those it has to keep."""
     results = {}
     for level, more in (("2", []), ("3", []), ("s", []), ("3", ["-Zmerge-functions=disabled"]), ("1", [])):
         obj = tmp / "smaller.o"
@@ -255,6 +255,10 @@ def check_smaller(tmp):
             body = re.search(rf"(?m)^[0-9a-f]+ <{SAID['name']}{name}>:\n([^\n]+\n)+", asm).group()
             if body.count("memcpy") != copies:
                 raise SystemExit(f"{body.count('memcpy')} copies in {name} at -O{level}, not {copies}")
+        for name, asks in (("asked_reference", False), ("asked_inside", False), ("asked_anywhere", True), ("asked_maybe", True)):
+            body = re.search(rf"(?m)^[0-9a-f]+ <{SAID['name']}{name}>:\n([^\n]+\n)+", asm).group()
+            if level != "1" and bool(re.search(r"\t(cmp|test|set|cset)", body)) != asks:
+                raise SystemExit(f"{name} {'does not ask' if asks else 'asks'} for null at -O{level} {more}:\n{body}")
         results[" ".join([level, *more])] = at
     print("smaller: copies left out and functions folded", flush=True)
     return results

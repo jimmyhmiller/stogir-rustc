@@ -91,3 +91,22 @@ pub fn all(x: u32, y: &[u16], z: &[i16]) -> usize {
         + count_i(z)
         + triple_i(x as i32) as usize
 }
+
+// What a reference leads to is somewhere, and so is what is inside something: neither is asked.
+// What may be nothing is, and arithmetic that is not said to stay in anything.
+#[unsafe(no_mangle)]
+pub fn asked_reference(p: &u32) -> u32 {
+    if std::ptr::from_ref(p).is_null() { 7 } else { *p }
+}
+#[unsafe(no_mangle)]
+pub unsafe fn asked_inside(p: &[u32], i: usize) -> bool {
+    unsafe { p.as_ptr().add(i) }.is_null()
+}
+#[unsafe(no_mangle)]
+pub fn asked_anywhere(p: &u32, i: usize) -> bool {
+    std::ptr::from_ref(p).wrapping_add(i).is_null()
+}
+#[unsafe(no_mangle)]
+pub fn asked_maybe(p: Option<&u32>) -> bool {
+    p.is_none()
+}

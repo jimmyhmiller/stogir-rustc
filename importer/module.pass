@@ -225,11 +225,13 @@ fn declare-variables!(s: ref[held::State], nameless: bool) -> void {
 fn of-callee?(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], at: i64) -> bool =
   walk::attribute?(f, s.numbers.attributes.sret, at) or walk::attribute?(f, s.numbers.attributes.dead-on-return, at);
 fn promise!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {
-  bind { var sole = typed[u64](0); var unwritten = typed[u64](0); var lets-go = typed[u64](0); var forgets = typed[u64](0); var at = 0; } {
+  bind { var sole = typed[u64](0); var unwritten = typed[u64](0); var lets-go = typed[u64](0); var forgets = typed[u64](0); var present = typed[u64](0); var at = 0; } {
     for i in range(0, as[i64](llvm::LLVMCountParams(f))) {
       bind { t = held::llvm-type(s, llvm::LLVMTypeOf(llvm::LLVMGetParam(f, as[u32](i)))); } {
         when(held::kind(s, t) == held::K-POINTER and at < 64) {
           bind { bit = typed[u64](1) << as[u64](at); } {
+            # Of what has a size rustc says only how much may be read there, which null is not.
+            when(walk::attribute?(f, s.numbers.attributes.nonnull, i + 1) or walk::attribute?(f, s.numbers.attributes.dereferenceable, i + 1)) { set present = present | bit; };
             when(walk::attribute?(f, s.numbers.attributes.noalias, i + 1)) {
               set sole = sole | bit;
               when(walk::attribute?(f, s.numbers.attributes.readonly, i + 1) or walk::attribute?(f, s.numbers.attributes.readnone, i + 1)) { set unwritten = unwritten | bit; };
@@ -246,6 +248,7 @@ fn promise!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {
       };
     };
     when((sole | lets-go) != typed[u64](0)) { to::promises(s.h, held::symbols-get(s, llvm::address-of(f)), sole, unwritten, lets-go, forgets); };
+    when(present != typed[u64](0)) { to::present(s.h, held::symbols-get(s, llvm::address-of(f)), present); };
   };
 }
 # LLVM says in four bits each what a result keeps of a pointer, and what anything

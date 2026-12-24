@@ -155,8 +155,8 @@ fn address-in(s: ref[held::State], n: ref[held::Node], lane: i64) -> u32 {
     index = held::lane-of(s, held::operand(s, n, 1), lane);
   } { choose {
     n.imm == 0 => p;
-    held::known?(s, index) and held::width(s, index.type) == 64 => to::offset(s.h, p, held::known(s, index) * n.imm);
-    else => held::emit(s, cop::OP-PTRADD, cop::T-I64, p, index-word(s, index), held::NO-WORD, n.imm, 0);
+    held::known?(s, index) and held::width(s, index.type) == 64 => to::inside(s.h, to::offset(s.h, p, held::known(s, index) * n.imm), p, n.imm2);
+    else => to::inside(s.h, held::emit(s, cop::OP-PTRADD, cop::T-I64, p, index-word(s, index), held::NO-WORD, n.imm, 0), p, n.imm2);
   }; }, indexed-address(s, n, lane));
 }
 fn indexed-address(s: ref[held::State], n: ref[held::Node], lane: i64) -> u32 {
@@ -164,6 +164,9 @@ fn indexed-address(s: ref[held::State], n: ref[held::Node], lane: i64) -> u32 {
     var at = held::word(s, held::lane-of(s, held::operand(s, n, 0), lane));
     var t = held::llvm-type(s, llvm::LLVMGetGEPSourceElementType(n.inst));
     var offset = 0;
+    var varying = 0;
+    # Each index is added here in another order than LLVM has it, so only what one alone gives is inside.
+    said = as[i64](llvm::LLVMIsInBounds(n.inst));
   } {
     for k in range(1, n.count) {
       when(k > 1) { when(held::kind(s, t) != held::K-RECORD) { set t = held::lane-type(s, t); }; };
@@ -173,12 +176,16 @@ fn indexed-address(s: ref[held::State], n: ref[held::Node], lane: i64) -> u32 {
             bind { f = held::field-of(s, t, held::constant(s, n, k)); } { set offset = offset + f.offset; set t = f.type; };
           llvm::LLVMGetValueKind(index) == llvm::LLVMConstantIntValueKind =>
             set offset = offset + llvm::LLVMConstIntGetSExtValue(index) * held::type-of-number(s, t).bytes;
-          else => set at = held::emit(s, cop::OP-PTRADD, cop::T-I64, at, index-word(s, held::lane-of(s, held::operand(s, n, k), lane)), held::NO-WORD,
-                                      held::type-of-number(s, t).bytes, 0);
+          else => do {
+            set at = held::emit(s, cop::OP-PTRADD, cop::T-I64, at, index-word(s, held::lane-of(s, held::operand(s, n, k), lane)), held::NO-WORD,
+                                held::type-of-number(s, t).bytes, 0);
+            set varying = varying + 1;
+          };
         };
       };
     };
-    to::offset(s.h, at, offset);
+    if(varying == 0, to::inside(s.h, to::offset(s.h, at, offset), at, said),
+       to::offset(s.h, to::inside(s.h, at, held::NO-WORD, if(varying == 1 and offset == 0, said, 0)), offset));
   };
 }
 

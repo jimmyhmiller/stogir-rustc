@@ -50,6 +50,15 @@ impl<'ll, 'tcx> Builder<'_, 'll, 'tcx> {
     fn parts(&mut self, pair: Value<'ll>) -> (Value<'ll>, Value<'ll>) {
         (self.extract_value(pair, 0), self.extract_value(pair, 1))
     }
+    fn address(&self, stride: Size, p: Value<'ll>, index: Value<'ll>, inside: bool) -> Value<'ll> {
+        self.value(
+            op::GETELEMENTPTR,
+            self.val_ty(p),
+            &[p, index],
+            stride.bytes() as i64,
+            i64::from(inside),
+        )
+    }
     fn copy(&self, tag: u32, dst: Value<'ll>, src: Value<'ll>, size: Value<'ll>, flags: MemFlags) {
         let volatile = self.const_bool(flags.contains(MemFlags::VOLATILE));
         self.effect(tag, &[dst, src, size, volatile], 0, 0)
@@ -341,13 +350,10 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
         )
     }
     fn gep(&mut self, stride: Size, ptr: Self::Value, index: Self::Value) -> Self::Value {
-        self.value(
-            op::GETELEMENTPTR,
-            self.val_ty(ptr),
-            &[ptr, index],
-            stride.bytes() as i64,
-            0,
-        )
+        self.address(stride, ptr, index, false)
+    }
+    fn inbounds_gep(&mut self, stride: Size, ptr: Self::Value, index: Self::Value) -> Self::Value {
+        self.address(stride, ptr, index, true)
     }
     fn ptr_mask(&mut self, ptr: Self::Value, mask: Self::Value) -> Self::Value {
         let raw = self.ptrtoint(ptr, self.val_ty(mask));
