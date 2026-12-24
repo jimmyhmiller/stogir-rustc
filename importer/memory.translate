@@ -3,9 +3,6 @@
 # atomic (cir/cir.ops), both bits where it is both.
 
 given loaded(t: type, p: word, volatile: number): value in rustc.memory
-# Whether what is read is said to be an address and not null.
-given present(n: node): test in rustc.memory
-given address-loaded(p: word): word in rustc.memory
 given stored(p: word, x: value, volatile: number): nothing in rustc.memory
 given integer(t: type): test
 given memory-bytes(t: type): number
@@ -26,7 +23,6 @@ form lacking(how: number): number => how >> 2
 form unordered(how: number): test => (how & 2) != 0 and (how >> 2) == 7
 form word-sized(t: type): test    => memory-bytes(t) <= 8 and words(t) == 1
 
-rule load(p) when how == 0 and present(node)                => address-loaded(p)
 rule load(p) when not atomic(how)                          => loaded(out, p, how)
 rule load(p) when unordered(how) and word-sized            => loaded(out, p, 1)
 rule load(p) when word-sized and integer                   => ATOMIC-LOAD(p, lacking(how), memory-bytes)

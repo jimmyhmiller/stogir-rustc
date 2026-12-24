@@ -25,8 +25,6 @@ fn loaded(s: ref[held::State], t: u32, p: u32, volatile: i64) -> held::Held {
     bind { x = held::gather(s, t, span-of(all)); } { free!(borrow(all)); x; };
   };
 }
-fn present(s: ref[held::State], n: ref[held::Node]) -> bool = n.imm2 != 0 and held::width(s, n.type) == 64;
-fn address-loaded(s: ref[held::State], p: u32) -> u32 = to::never-null(s.h, to::loadmem(s.h, cop::T-I64, p, 0, 8, typed[i32](0)));
 # The words of what is at `p` plus `at`, onto `out`.
 fn read!(s: ref[held::State], t: u32, p: u32, at: i64, volatile: i64, out: mut[list[u32]]) -> void {
   bind { k = held::kind(s, t); w = held::width(s, t); n = held::memory-bytes(s, t); } {

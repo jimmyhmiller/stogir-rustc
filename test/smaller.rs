@@ -93,8 +93,7 @@ pub fn all(x: u32, y: &[u16], z: &[i16]) -> usize {
 }
 
 // What a reference leads to is somewhere, and so is what is inside something: neither is asked.
-// So it is with an address read from something that has one, as each round of a loop over a
-// vector would ask. What may be nothing is, and arithmetic that is not said to stay in anything.
+// What may be nothing is, and arithmetic that is not said to stay in anything.
 #[unsafe(no_mangle)]
 pub fn asked_reference(p: &u32) -> u32 {
     if std::ptr::from_ref(p).is_null() { 7 } else { *p }
@@ -106,18 +105,6 @@ pub unsafe fn asked_inside(p: &[u32], i: usize) -> bool {
 #[unsafe(no_mangle)]
 pub fn asked_anywhere(p: &u32, i: usize) -> bool {
     std::ptr::from_ref(p).wrapping_add(i).is_null()
-}
-#[unsafe(no_mangle)]
-pub fn asked_read(p: &&u32) -> u32 {
-    if std::ptr::from_ref::<u32>(*p).is_null() { 11 } else { 12 }
-}
-#[unsafe(no_mangle)]
-pub fn asked_vector(v: &Vec<u32>) -> u32 {
-    if v.as_ptr().is_null() { 13 } else { 14 }
-}
-#[unsafe(no_mangle)]
-pub fn asked_read_maybe(p: &Option<&u32>) -> bool {
-    p.is_none()
 }
 #[unsafe(no_mangle)]
 pub fn asked_maybe(p: Option<&u32>) -> bool {

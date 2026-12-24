@@ -101,7 +101,6 @@ construct Attributes as attributes();
 # module, and are found once.
 record Numbers {
   attributes: Attributes = attributes();
-  never-null: u32 = llvm::attachment("nonnull");   # what a load says of what it reads
   understood: list[u32];     # what a function may ask for (llvm::UNDERSTOOD)
   intrinsics: list[i64];     # operations by the number of the intrinsic, -1 for others
   formers: list[Former];     # and by a name that LLVM itself has only for old programs
@@ -627,8 +626,7 @@ fn instruction-node(s: ref[State], i: ref[llvm::LLVMOpaqueValue], code: i32) -> 
     choose {
       code == llvm::LLVMICmp => set n.imm = as[i64](llvm::LLVMGetICmpPredicate(i));
       code == llvm::LLVMFCmp => set n.imm = as[i64](llvm::LLVMGetFCmpPredicate(i));
-      code == llvm::LLVMLoad => do { set n.imm = access(i); set n.imm2 = if(llvm::attached?(i, s.numbers.never-null), 1, 0); };
-      code == llvm::LLVMStore => set n.imm = access(i);
+      code == llvm::LLVMLoad or code == llvm::LLVMStore => set n.imm = access(i);
       # Order between a thread and its own signal handlers is the compiler's alone.
       code == llvm::LLVMFence => set n.imm = if(llvm::LLVMIsAtomicSingleThread(i) != typed[i32](0), 16, lacks(llvm::LLVMGetOrdering(i)));
       code == llvm::LLVMAtomicCmpXchg => set n.imm = lacks(llvm::LLVMGetCmpXchgSuccessOrdering(i)) & lacks(llvm::LLVMGetCmpXchgFailureOrdering(i));

@@ -1,7 +1,7 @@
 use super::*;
 use crate::abi::FnAbiLlvmExt;
 use crate::llvm::FromGeneric;
-use rustc_abi::{Align, BackendRepr, Primitive, Scalar, Signedness, Size, WrappingRange};
+use rustc_abi::{Align, BackendRepr, Scalar, Signedness, Size, WrappingRange};
 use rustc_ast::expand::typetree::FncTree;
 use rustc_codegen_ssa::MemFlags;
 use rustc_codegen_ssa::common::{
@@ -39,12 +39,6 @@ impl<'ll, 'tcx> Builder<'_, 'll, 'tcx> {
         let bit = self.base.type_i1();
         self.vector_length(t)
             .map_or(bit, |n| self.base.type_vector(bit, n))
-    }
-    /// A scalar as its layout has it: of an address that is never null, that is said.
-    fn load_scalar(&mut self, t: Type<'ll>, p: Value<'ll>, s: Scalar) -> Value<'ll> {
-        let present = matches!(s.primitive(), Primitive::Pointer(_))
-            && !s.valid_range(self.cx()).contains(0);
-        self.value(op::LOAD, t, &[p], 0, i64::from(present))
     }
     fn mask_constant(&self, t: Type<'ll>, value: i64) -> Value<'ll> {
         if let Some((ty, n)) = self.vector_element_type_and_length(t) {
@@ -277,19 +271,18 @@ impl<'a, 'll, 'tcx> BuilderMethods<'a, 'tcx> for Builder<'a, 'll, 'tcx> {
         let val = if p.val.llextra.is_some() {
             OperandValue::Ref(p.val)
         } else if layout.backend_repr.is_scalar_or_simd() {
-            let t = self.backend_type(layout);
+            let v = self.load(self.backend_type(layout), p.val.llval, p.val.align);
             OperandValue::Immediate(if let BackendRepr::Scalar(s) = layout.backend_repr {
-                let v = self.load_scalar(t, p.val.llval, s);
                 self.to_immediate_scalar(v, s)
             } else {
-                self.load(t, p.val.llval, p.val.align)
+                v
             })
         } else if let BackendRepr::ScalarPair { a, b, b_offset } = layout.backend_repr {
             let t0 = self.scalar_pair_element_backend_type(layout, 0, false);
             let t1 = self.scalar_pair_element_backend_type(layout, 1, false);
-            let first = self.load_scalar(t0, p.val.llval, a);
+            let first = self.load(t0, p.val.llval, p.val.align);
             let second = self.ptradd(p.val.llval, self.const_usize(b_offset.bytes()));
-            let second = self.load_scalar(t1, second, b);
+            let second = self.load(t1, second, p.val.align.restrict_for_offset(b_offset));
             OperandValue::Pair(
                 self.to_immediate_scalar(first, a),
                 self.to_immediate_scalar(second, b),
