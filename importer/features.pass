@@ -58,7 +58,7 @@ fn begin!(s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -> void {
 # Each that is said, the CPU's first: `all` if it is for the whole program.
 fn read!(s: ref[held::State], cpu: String, said: String, all: bool) -> void {
   for k in range(0, len(s.named-features)) { bind { x = element(address(s, named-features), k); } { set x.here = false; }; };
-  list!(s, cpus::features(cpu), all);
+  when(target::x64?()) { list!(s, cpus::features(cpu), all); };
   list!(s, said, all);
   set s.said-features = said;
   set s.said-cpu = cpu;
@@ -75,11 +75,14 @@ fn list!(s: ref[held::State], said: String, all: bool) -> void {
     };
   };
 }
+# What a feature brings with it. The names are x86-64's, and another machine's may be one of
+# them (AArch64 has an aes of its own, without SSE2); there LLVM's text says all there is.
+fn brought-by(name: String) -> String = if(target::x64?(), cpus::implied(name), "");
 fn add!(s: ref[held::State], name: String, all: bool) -> void {
   bind { k = number!(s, name, all); } {
     unless(element(address(s, named-features), k).here) {
       bind { x = element(address(s, named-features), k); } { set x.here = true; };
-      list!(s, cpus::implied(name), all);
+      list!(s, brought-by(name), all);
     };
   };
 }
@@ -92,7 +95,7 @@ fn remove!(s: ref[held::State], name: String) -> void {
   };
 }
 fn brings?(a: String, b: String, depth: i64) -> bool {
-  bind { said = cpus::implied(a); var from = 0; var found = false; } {
+  bind { said = brought-by(a); var from = 0; var found = false; } {
     while(from < len(said) and not(found) and depth < 8) {
       bind { to = text::past(said, from, 44); name = text::piece(said, from + 1, to); } {
         when(name == b or brings?(name, b, depth + 1)) { set found = true; };
