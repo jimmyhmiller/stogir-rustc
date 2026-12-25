@@ -51,7 +51,7 @@ record Saying {
 record Variable { node: ref[LLVMOpaqueMetadata]; block: u64; said: i64; last-said: i64; first: i64; last: i64; }
 # Where a variable, or some bits of it, is from one place in the code to another:
 # `how`, `where` and `plus` are as backend/locate.pass has them.
-record Spot { from: i64; to: i64; how: i64; where: i64; plus: i64; bit: i64; bits: i64; told: i64; next: i64; }
+record Spot { from: i64; to: i64; how: i64; steps: i64; where: i64; plus: i64; bit: i64; bits: i64; told: i64; next: i64; }
 # A scope of the function that has code, and where that is.
 record Block { entry: u32; above: i64; first: i64; last: i64; }
 record Span { from: i64; to: i64; next: i64; }
@@ -86,6 +86,7 @@ record Debug {
   sayings: list[Saying];
   variables: list[Variable];
   spots: list[Spot];
+  steps: list[i64];         # what is still to be done to what is there, for those that have some (`Spot.steps`, + 1): backend/locate.pass
   moves-first: list[i64];
   moves-next: list[i64];
   of-function: list[held::Slot];
@@ -661,7 +662,7 @@ fn prepare!(d: ref[Debug], s: ref[held::State], f: ref[llvm::LLVMOpaqueValue]) -
 }
 fn forget-function!(d: ref[Debug]) -> void {
   here-reset!(d);
-  clear!(borrow(d.sayings)); clear!(borrow(d.variables)); clear!(borrow(d.spots));
+  clear!(borrow(d.sayings)); clear!(borrow(d.variables)); clear!(borrow(d.spots)); clear!(borrow(d.steps));
   set d.tracked = 0;
 }
 fn said!(d: ref[Debug], s: ref[held::State], f: ref[llvm::LLVMOpaqueValue], r: ref[llvm::LLVMOpaqueDbgRecord]) -> void {
@@ -836,7 +837,7 @@ fn place-saying!(d: ref[Debug], v: i64, x: Saying, m: Moves, size: i64) -> void 
 fn empty?(d: ref[Debug], v: ref[LLVMOpaqueMetadata]) -> bool =
   let t = operand(d, v, VARIABLE-TYPE) in not(md::none?(t)) and not(forward?(t)) and llvm::LLVMDITypeGetSizeInBits(t) == typed[u64](0);
 fn from-saying!(d: ref[Debug], v: i64, x: Saying, from: i64, to: i64, how: i64, where: i64, plus: i64) -> void {
-  spot!(d, v, make Spot { from = from; to = to; how = how; where = where; plus = plus; bit = x.means.bit; bits = x.means.bits; told = x.told; next = 0 - 1; });
+  spot!(d, v, make Spot { from = from; to = to; how = how; steps = 0; where = where; plus = plus; bit = x.means.bit; bits = x.means.bits; told = x.told; next = 0 - 1; });
 }
 
 # What the optimizer kept of what it was told, of function `f` and of those put in
@@ -845,12 +846,15 @@ fn from-saying!(d: ref[Debug], v: i64, x: Saying, from: i64, to: i64, how: i64, 
 fn place-located!(d: ref[Debug], f: ref[llvm::LLVMOpaqueValue], symbol: u32, size: i64) -> void {
   bind { var k = as[i64](known-get(d, llvm::address-of(f))); var n = 0; var pair-count = 0; } {
     while(k < len(d.told) and d.told[max(min(k, len(d.told) - 1), 0)].of == llvm::address-of(f)) { variable(d, d.told[k].node, d.told[k].there); set k = k + 1; };
+    bind { steps = to::located-steps(d.h, symbol, borrow(n)); } { for i in range(0, n) { push!(borrow(d.steps), read(offset(steps, i))); }; };
     bind { rows = to::located(d.h, symbol, borrow(n)); pairs = to::inlined-places(d.h, symbol, borrow(pair-count)); } {
       for j in range(0, n / 8) { place-row!(d, offset(rows, 8 * j), pairs, size); };
     };
   };
 }
 fn min(a: i64, b: i64) -> i64 = if(a < b, a, b);
+# How something is there is in the lowest eight bits, and what is still to be done to it above them.
+const OF-HOW = 255;
 fn place-row!(d: ref[Debug], row: ref[i64], pairs: ref[u64], size: i64) -> void {
   bind { mark = p::cast(u64, read(row)); } {
     bind { pair? = (mark & OF-PAIR) != typed[u64](0); k = as[i64](mark & (OF-PAIR - typed[u64](1))); } {
@@ -860,7 +864,7 @@ fn place-row!(d: ref[Debug], row: ref[i64], pairs: ref[u64], size: i64) -> void 
             # Only all of what something is done to is of use.
             when(all or x.means.direct) {
               spot!(d, variable(d, x.node, there), make Spot {
-                from = read(offset(row, 3)); to = min(read(offset(row, 4)), size); how = read(offset(row, 5)); where = read(offset(row, 6)); plus = read(offset(row, 7));
+                from = read(offset(row, 3)); to = min(read(offset(row, 4)), size); how = read(offset(row, 5)) & OF-HOW; steps = read(offset(row, 5)) >> 8; where = read(offset(row, 6)); plus = read(offset(row, 7));
                 bit = choose { not(x.means.direct) => x.means.bit; all => 0 - 1; else => 8 * from; };
                 bits = if(x.means.direct, 8 * bytes, x.means.bits); told = t; next = 0 - 1;
               });
@@ -888,11 +892,39 @@ fn added!(out: ref[dw::Section], n: i64) -> void { when(n != 0) { dw::byte!(out,
 # Whether there is an expression for it: a vector register has no bytes that one
 # could take out.
 fn findable?(d: ref[Debug], x: Spot) -> bool =
-  let of = d.told[x.told] in not(x.how == to::IN-REGISTER and x.where >= VECTORS and (x.plus != 0 or not(of.means.direct)));
+  let of = d.told[x.told] in not(x.how == to::IN-REGISTER and x.where >= VECTORS and (x.plus != 0 or x.steps != 0 or not(of.means.direct)));
+# What each step does (rt/retold.coil in the backend) to the number that is found, 64 bits wide.
+fn step-of(does: i64) -> i64 = choose {
+  does == 1 => dw::OP-plus;
+  does == 2 => dw::OP-mul;
+  does == 3 => dw::OP-and;
+  does == 4 => dw::OP-or;
+  does == 5 => dw::OP-xor;
+  does == 6 => dw::OP-shl;
+  does == 7 => dw::OP-shr;
+  does == 8 => dw::OP-shra;
+  else => panic("a variable is found by step {}", does);
+};
+# A number that steps make the variable's of is no place any more, wherever it is.
+fn stepped!(d: ref[Debug], x: Spot, out: ref[dw::Section]) -> void {
+  when(x.plus != 0) { panic("a variable is {} bytes on in what steps make", x.plus); };
+  choose {
+    x.how == to::IN-REGISTER => from-register!(out, x.where, 0);
+    x.how == to::IN-FRAME => do { from-frame!(out, x.where); dw::byte!(out, dw::OP-deref); };
+    x.how == to::FRAME-ADDRESS => from-frame!(out, x.where);
+    else => panic("a variable is made by steps of what is found in way {}", x.how);
+  };
+  for k in range(0, d.steps[x.steps - 1]) {
+    dw::byte!(out, dw::OP-constu); dw::unsigned!(out, dw::bits(d.steps[x.steps + 2 * k + 1]));
+    dw::byte!(out, step-of(d.steps[x.steps + 2 * k]));
+  };
+  rest!(d, d.told[x.told], true, out);
+}
 fn find!(d: ref[Debug], x: Spot, out: ref[dw::Section]) -> void {
   bind { t = d.told[x.told]; } {
     bind { direct = t.means.direct; } {
       choose {
+        x.steps != 0 => stepped!(d, x, out);
         x.how == to::IN-REGISTER and x.plus == 0 and direct => register!(out, x.where);
         x.how == to::IN-REGISTER => do {
           from-register!(out, x.where, 0);

@@ -401,6 +401,12 @@
         n (len (p/load rows))]
     (p/store! count n)
     (if (= n 0) (p/cast (ptr i64) 0) (elem rows 0))))
+;;; And what is still to be done to what is there for the variable, where that is anything (`located-steps` there).
+(defn located-steps [(h u64) (symbol u32) (count (ptr i64))] (-> (ptr i64))
+  (let [steps (field (elem (mut (.compiled (.module (u h)))) (cast i64 symbol)) said-steps)
+        n (len (p/load steps))]
+    (p/store! count n)
+    (if (= n 0) (p/cast (ptr i64) 0) (elem steps 0))))
 (defn track [(h u64) (value u32)] (-> void)
   (push! (mut (.track (.work (u h)))) value))
 (defn defined? [(h u64) (s u32)] (-> bool) (>= (.sect (asm/sym-at (a h) s)) 0))
