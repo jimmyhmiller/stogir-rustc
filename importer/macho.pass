@@ -90,7 +90,7 @@ const PLUS = 10;
 fn kind-of(kind: i64, thread: bool) -> i64 { choose {
   kind == asm::R-BRANCH26 => BRANCH;
   kind == asm::R-PAGE21 => PAGE;
-  kind == asm::R-PAGEOFF12 => PAGE-OFFSET;
+  kind == asm::R-PAGEOFF12 or (kind >= asm::R-LOW8 and kind <= asm::R-LOW64) => PAGE-OFFSET;
   kind == asm::R-GOT-PAGE21 => if(thread, THREAD-PAGE, TABLE-PAGE);
   kind == asm::R-GOT-PAGEOFF12 => if(thread, THREAD-PAGE-OFFSET, TABLE-PAGE-OFFSET);
   kind == asm::R-ABS64 or kind == asm::R-ABS32 or kind == objects::IN-SECTION => ADDRESS;

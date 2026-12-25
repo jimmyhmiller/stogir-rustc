@@ -177,7 +177,7 @@ fn a64-kind(a: ref[asm::Asm], r: asm::Reloc, thread: bool) -> i64 { bind { kind 
   kind == asm::R-PCREL32 or kind == objects::FROM-HERE => 261;
   kind == asm::R-BRANCH26 => if((word-at(a, r) >> 31) == 1, 283, 282);
   kind == asm::R-PAGE21 => 275;
-  kind == asm::R-PAGEOFF12 => offset-kind(word-at(a, r));
+  kind == asm::R-PAGEOFF12 or (kind >= asm::R-LOW8 and kind <= asm::R-LOW64) => offset-kind(word-at(a, r));
   kind == asm::R-GOT-PAGE21 => if(thread, 541, 311);
   kind == asm::R-GOT-PAGEOFF12 => if(thread, 542, 312);
   else => do { panic("no ELF relocation for AArch64 is of kind {}", kind); 0; };
